@@ -1,0 +1,501 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bb5e1418..bb498f52 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1115,6 +1115,12 @@ if (ARCHITECTURE STREQUAL "x86_64")
+              ${FIBER_LIB})
+ endif()
+ 
++if (ARCHITECTURE STREQUAL "arm64")
++    set(CORE ${CORE}
++             src/core/cpu_patches.h
++             src/core/guest_tsc_arm64.cpp)
++endif()
++
+ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+                       src/shader_recompiler/recompiler.cpp
+                       src/shader_recompiler/recompiler.h
+diff --git a/externals/libpng b/externals/libpng
+--- a/externals/libpng
++++ b/externals/libpng
+@@ -1 +1 @@
+-Subproject commit c1cc0f3f4c3d4abd11ca68c59446a29ff6f95003
++Subproject commit c1cc0f3f4c3d4abd11ca68c59446a29ff6f95003-dirty
+diff --git a/src/common/signal_context.cpp b/src/common/signal_context.cpp
+index 874b6a49..77907c80 100644
+--- a/src/common/signal_context.cpp
++++ b/src/common/signal_context.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common/arch.h"
+ #include "common/signal_context.h"
++#include "common/types.h"
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -11,10 +12,34 @@
+ #include <sys/ucontext.h>
+ #else
+ #include <sys/ucontext.h>
++#if defined(__linux__) && defined(__aarch64__)
++#include <asm/sigcontext.h>
++#endif
+ #endif
+ 
+ namespace Common {
+ 
++#if defined(__linux__) && defined(ARCH_ARM64)
++// Linux/AArch64 stores the fault syndrome (ESR_EL1) in an esr_context record inside
++// mcontext.__reserved. Returns 0 when the kernel did not provide one.
++static u64 GetLinuxArm64Esr(void* ctx) {
++    const auto& mctx = ((ucontext_t*)ctx)->uc_mcontext;
++    const u8* p = reinterpret_cast<const u8*>(mctx.__reserved);
++    const u8* end = p + sizeof(mctx.__reserved);
++    while (p + sizeof(_aarch64_ctx) <= end) {
++        const auto* head = reinterpret_cast<const _aarch64_ctx*>(p);
++        if (head->magic == 0 || head->size == 0) {
++            break;
++        }
++        if (head->magic == ESR_MAGIC) {
++            return reinterpret_cast<const esr_context*>(p)->esr;
++        }
++        p += head->size;
++    }
++    return 0;
++}
++#endif
++
+ void* GetRip(void* ctx) {
+ #if defined(_WIN32)
+     return (void*)((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip;
+@@ -26,6 +51,8 @@ void* GetRip(void* ctx) {
+     return (void*)((ucontext_t*)ctx)->uc_mcontext.mc_rip;
+ #elif defined(ARCH_X86_64)
+     return (void*)((ucontext_t*)ctx)->uc_mcontext.gregs[REG_RIP];
++#elif defined(__linux__) && defined(ARCH_ARM64)
++    return (void*)((ucontext_t*)ctx)->uc_mcontext.pc;
+ #else
+ #error "Unsupported architecture"
+ #endif
+@@ -42,6 +69,8 @@ bool IsWriteError(void* ctx) {
+     return ((ucontext_t*)ctx)->uc_mcontext.mc_err & 0x2;
+ #elif defined(ARCH_X86_64)
+     return ((ucontext_t*)ctx)->uc_mcontext.gregs[REG_ERR] & 0x2;
++#elif defined(__linux__) && defined(ARCH_ARM64)
++    return GetLinuxArm64Esr(ctx) & 0x40;
+ #else
+ #error "Unsupported architecture"
+ #endif
+@@ -56,6 +85,9 @@ bool IsExecuteError(void* ctx) {
+     return ((ucontext_t*)ctx)->uc_mcontext.mc_err & 0x10;
+ #elif defined(ARCH_X86_64)
+     return ((ucontext_t*)ctx)->uc_mcontext.gregs[REG_ERR] & 0x10;
++#elif defined(__linux__) && defined(ARCH_ARM64)
++    const u64 ec = (GetLinuxArm64Esr(ctx) >> 26) & 0x3f;
++    return ec == 0x20 || ec == 0x21;
+ #else
+ #error "Unsupported architecture"
+ #endif
+diff --git a/src/common/sx_lock.cpp b/src/common/sx_lock.cpp
+index 9181ff2b..97a6273b 100644
+--- a/src/common/sx_lock.cpp
++++ b/src/common/sx_lock.cpp
+@@ -4,8 +4,16 @@
+ // SPDX-FileCopyrightText: 2001 Jason Evans <jasone@freebsd.org>
+ // SPDX-License-Identifier: BSD-2-Clause
+ 
+-#include <xmmintrin.h>
++#include "common/arch.h"
+ #include "common/assert.h"
++#ifdef ARCH_X86_64
++#include <xmmintrin.h>
++#define SX_CPU_PAUSE() _mm_pause()
++#elif defined(_MSC_VER)
++#define SX_CPU_PAUSE() __yield()
++#else
++#define SX_CPU_PAUSE() __asm__ volatile("yield")
++#endif
+ #include "common/sx_lock.h"
+ 
+ constexpr u32 ASX_RETRIES = 10;
+@@ -62,7 +70,7 @@ void SxLock::xlock_hard(u64 tid) {
+                 if (!(x & Shared) || !Sharers()) {
+                     break;
+                 }
+-                _mm_pause();
++                SX_CPU_PAUSE();
+             }
+             if (i != ASX_LOOPS) {
+                 continue;
+diff --git a/src/core/aerolib/stubs.cpp b/src/core/aerolib/stubs.cpp
+index abcef8d6..8343100a 100644
+--- a/src/core/aerolib/stubs.cpp
++++ b/src/core/aerolib/stubs.cpp
+@@ -6,7 +6,14 @@
+ #include <string>
+ #include <vector>
+ 
++#include "common/arch.h"
++#include "common/assert.h"
++#ifdef ARCH_X86_64
+ #include <xbyak/xbyak.h>
++#else
++#include <cstring>
++#include <sys/mman.h>
++#endif
+ 
+ #include "common/logging/log.h"
+ #include "core/aerolib/aerolib.h"
+@@ -22,9 +29,50 @@ namespace Core::AeroLib {
+ struct StubEntry {
+     const NidEntry* nid = nullptr;
+     std::string nid_unknown;
++#ifdef ARCH_X86_64
+     std::unique_ptr<Xbyak::CodeGenerator> code;
++    const void* Code() const {
++        return code->getCode();
++    }
++#else
++    const void* code_ptr = nullptr;
++    const void* Code() const {
++        return code_ptr;
++    }
++#endif
+ };
+ 
++#ifdef ARCH_ARM64
++// AArch64 trampoline (32 bytes, literals 8-byte aligned):
++//   0: ldr x0, #16   ; index
++//   4: ldr x16, #20  ; &CommonStub
++//   8: br  x16
++//  12: nop
++//  16: .quad index
++//  24: .quad target
++static const void* EmitArm64Trampoline(u64 index, u64 target) {
++    static constexpr size_t SlotSize = 32;
++    static constexpr size_t ChunkSize = 64 * 1024;
++    static u8* chunk = nullptr;
++    static size_t used = ChunkSize;
++    if (used + SlotSize > ChunkSize) {
++        void* mem = mmap(nullptr, ChunkSize, PROT_READ | PROT_WRITE | PROT_EXEC,
++                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        ASSERT_MSG(mem != MAP_FAILED, "Failed to allocate ARM64 stub trampolines");
++        chunk = static_cast<u8*>(mem);
++        used = 0;
++    }
++    u8* slot = chunk + used;
++    used += SlotSize;
++    const u32 insns[4] = {0x58000080u, 0x580000B0u, 0xD61F0200u, 0xD503201Fu};
++    std::memcpy(slot, insns, sizeof(insns));
++    std::memcpy(slot + 16, &index, sizeof(index));
++    std::memcpy(slot + 24, &target, sizeof(target));
++    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + SlotSize));
++    return slot;
++}
++#endif
++
+ static std::vector<StubEntry> g_stub_entries;
+ static std::mutex g_stub_mutex;
+ 
+@@ -54,21 +102,25 @@ u64 GetStub(const char* nid) {
+         if (auto const& it = std::ranges::find_if(
+                 g_stub_entries, [entry](StubEntry const& en) { return en.nid && en.nid == entry; });
+             it != g_stub_entries.end()) {
+-            return reinterpret_cast<u64>(it->code->getCode());
++            return reinterpret_cast<u64>(it->Code());
+         }
+         e.nid = entry;
+     } else {
+         e.nid_unknown = nid;
+     }
+ 
++#ifdef ARCH_X86_64
+     e.code = std::make_unique<Xbyak::CodeGenerator>(32, Xbyak::AutoGrow);
+     e.code->mov(e.code->rdi, index);
+     e.code->mov(e.code->rax, reinterpret_cast<u64>(&CommonStub));
+     e.code->jmp(e.code->rax);
+     e.code->ready();
++#else
++    e.code_ptr = EmitArm64Trampoline(index, reinterpret_cast<u64>(&CommonStub));
++#endif
+ 
+     g_stub_entries.push_back(std::move(e));
+-    return reinterpret_cast<u64>(g_stub_entries.back().code->getCode());
++    return reinterpret_cast<u64>(g_stub_entries.back().Code());
+ }
+ 
+ } // namespace Core::AeroLib
+diff --git a/src/core/guest_tsc_arm64.cpp b/src/core/guest_tsc_arm64.cpp
+new file mode 100644
+index 00000000..5103f130
+--- /dev/null
++++ b/src/core/guest_tsc_arm64.cpp
+@@ -0,0 +1,66 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Guest TSC scaling for non-x86 hosts. On x86_64 these live in cpu_patches.cpp next to the
++// RDTSC instruction patcher; the scaling itself is host-independent and is needed by the
++// kernel time HLE and the Liverpool GPU emulation on every architecture.
++
++#include <array>
++#include <atomic>
++#include <mutex>
++#include "common/arch.h"
++#include "common/native_clock.h"
++#include "common/rdtsc.h"
++#include "common/uint128.h"
++#include "core/cpu_patches.h"
++#include "core/libraries/kernel/time.h"
++
++#ifndef ARCH_X86_64
++
++namespace Core {
++
++static std::array<GuestTscScale, 2> s_guest_tsc_scales{{
++    {.frac_multiplier = 0, .integer_part = 1},
++    {.frac_multiplier = 0, .integer_part = 1},
++}};
++static std::atomic<const GuestTscScale*> s_active_guest_tsc_scale{&s_guest_tsc_scales[0]};
++
++static void EnsureGuestTscScaleInitialized() {
++    static std::once_flag flag;
++    std::call_once(flag, [] { UpdateGuestTscMultiplier(); });
++}
++
++void UpdateGuestTscMultiplier() {
++    static std::mutex update_mutex;
++    std::unique_lock lock{update_mutex};
++
++    const u64 guest_freq = Libraries::Kernel::sceKernelGetTscFrequency();
++    const auto* kernel_clock = Libraries::Kernel::Dev::GetClock();
++    const u64 host_freq = kernel_clock != nullptr ? kernel_clock->GetTscFrequency()
++                                                  : Common::EstimateRDTSCFrequency();
++    GuestTscScale next_scale{.frac_multiplier = 0, .integer_part = 1};
++    if (host_freq != 0 && guest_freq != 0) {
++        next_scale.integer_part = guest_freq / host_freq;
++        next_scale.frac_multiplier =
++            Common::GetFixedPoint64Factor(guest_freq % host_freq, host_freq);
++    }
++
++    const size_t next_index =
++        s_active_guest_tsc_scale.load(std::memory_order_relaxed) == &s_guest_tsc_scales[0] ? 1 : 0;
++    s_guest_tsc_scales[next_index] = next_scale;
++    s_active_guest_tsc_scale.store(&s_guest_tsc_scales[next_index], std::memory_order_release);
++}
++
++GuestTscScale GetGuestTscScale() {
++    EnsureGuestTscScaleInitialized();
++    return *s_active_guest_tsc_scale.load(std::memory_order_acquire);
++}
++
++u64 ScaleHostTsc(u64 host_tsc) {
++    const auto scale = GetGuestTscScale();
++    return host_tsc * scale.integer_part + Common::MultiplyHigh(host_tsc, scale.frac_multiplier);
++}
++
++} // namespace Core
++
++#endif
+diff --git a/src/core/libraries/kernel/threads/exception.cpp b/src/core/libraries/kernel/threads/exception.cpp
+index 90521313..f136302d 100644
+--- a/src/core/libraries/kernel/threads/exception.cpp
++++ b/src/core/libraries/kernel/threads/exception.cpp
+@@ -102,6 +102,11 @@ Ucontext::Ucontext(siginfo_t const* inf, ucontext_t* raw_context) {
+     uc_mcontext.mc_rip = regs[REG_RIP];
+     uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
+ #endif
++#elif defined(ARCH_ARM64) && defined(__linux__)
++    // Native AArch64 host: there are no guest x86 registers to mirror. Expose the faulting
++    // PC and address so guest handlers can at least inspect where the fault happened.
++    uc_mcontext.mc_rip = raw_context->uc_mcontext.pc;
++    uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
+ #else
+ #error "ucontext_t conversion not implemented for current architecture."
+ #endif
+@@ -225,6 +230,8 @@ void Ucontext::SyncHostFromGuest() {
+     // regs[REG_CSGSFS] |= (greg_t{uc_mcontext.mc_gs} << 16);
+     regs[REG_RIP] = uc_mcontext.mc_rip;
+ #endif
++#elif defined(ARCH_ARM64) && defined(__linux__)
++    s_current_host_context->uc_mcontext.pc = uc_mcontext.mc_rip;
+ #else
+ #error "ucontext_t conversion not implemented for current architecture."
+ #endif
+diff --git a/src/core/signals.cpp b/src/core/signals.cpp
+index 52dfd644..6b6d51ca 100644
+--- a/src/core/signals.cpp
++++ b/src/core/signals.cpp
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <fmt/format.h>
++#if defined(__linux__) && !defined(__ANDROID__)
++#include <execinfo.h>
++#endif
+ #include "common/arch.h"
+ #include "common/assert.h"
+ #include "common/decoder.h"
+@@ -275,6 +278,13 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+             if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
+                 return;
+             }
++#if defined(__linux__) && !defined(__ANDROID__)
++            {
++                void* frames[64];
++                const int n = backtrace(frames, 64);
++                backtrace_symbols_fd(frames, n, 2);
++            }
++#endif
+             UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
+                             fmt::ptr(code_address),
+                             is_write  ? "Write to"
+@@ -296,6 +306,14 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+             return;
+         }
+ 
++#if defined(__linux__) && !defined(__ANDROID__)
++        {
++            // Debug aid: dump the host backtrace of unhandled fatal signals to stderr.
++            void* frames[64];
++            const int n = backtrace(frames, 64);
++            backtrace_symbols_fd(frames, n, 2);
++        }
++#endif
+         UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
+     }
+     case SIGSLEEP: {
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index ae8eb51a..2bd3f57a 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/div_ceil.h"
++#include "common/logging/log.h"
+ #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/ir/attribute.h"
+@@ -1072,6 +1073,24 @@ void EmitContext::DefineSharedMemory() {
+     }
+ 
+     info.shared_guest_segment.size = runtime_info.hw.cs.shared_memory_size;
++    if (info.shared_guest_segment.size == 0 &&
++        info.shared_guest_segment.used_types != IR::Type::Void) {
++        // The shader accesses LDS but the dispatch allocates none (seen in TLOU2). On AMD
++        // hardware such accesses are out of range and dropped; give them a small backing
++        // segment instead of emitting access chains on an undefined variable.
++        constexpr u32 FallbackLdsSize = 4_KB;
++        const u32 scratch = info.shared_scratch_segment.size;
++        info.shared_guest_segment.size =
++            std::min<u32>(FallbackLdsSize, profile.max_shared_memory_size > scratch
++                                               ? profile.max_shared_memory_size - scratch - 64
++                                               : 0);
++        if (info.shared_guest_segment.alignment == 0) {
++            info.shared_guest_segment.alignment = 16;
++        }
++        LOG_WARNING(Render_Recompiler,
++                    "Compute shader uses LDS but dispatch allocates 0 bytes, using {} bytes",
++                    info.shared_guest_segment.size);
++    }
+ 
+     const auto make_type = [&](IR::Type type, Id element_type, u32 element_size,
+                                std::string_view name, u32 offset, u32 segment_size) -> SharedSpv {
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 366e7012..cb9dbd9d 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -7,6 +7,7 @@
+ #include <unordered_map>
+ #include <sirit/sirit.h>
+ 
++#include "common/logging/log.h"
+ #include "shader_recompiler/backend/bindings.h"
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/ir/value.h"
+@@ -352,6 +353,16 @@ public:
+         const Id index{OpShiftRightLogical(U32[1], offset, shift_id)};
+         const SharedDefinition& def = is_scratch ? shared_scratch_def : shared_guest_def;
+         auto [shared_mem, result_type] = def.Alias(pointer_type);
++        if (!Sirit::ValidId(shared_mem)) {
++            LOG_CRITICAL(Render_Recompiler,
++                         "Shared memory alias {} undefined (scratch={}, guest size={} types={:#x}, "
++                         "scratch size={} types={:#x}, lds_dispatch={})",
++                         u32(pointer_type), is_scratch, info.shared_guest_segment.size,
++                         u64(info.shared_guest_segment.used_types),
++                         info.shared_scratch_segment.size,
++                         u64(info.shared_scratch_segment.used_types),
++                         runtime_info.hw.cs.shared_memory_size);
++        }
+         if (info.uses_aliased_shared_memory) {
+             return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
+         }
+diff --git a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+index 67d361a8..8a9e2d90 100644
+--- a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
++++ b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+@@ -559,6 +559,16 @@ static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& p
+     case IR::Opcode::BitFieldUExtract:
+         ABORT_ON_FAILURE(EmitComputeOffsetBitFieldUExtract(c, reg, pass_info, inst));
+         return true;
++    case IR::Opcode::ReadFirstLane: {
++        // SRT offsets are wave-uniform (they come from SGPRs/user data), so reading the first
++        // active lane yields the operand itself.
++        const IR::Value src = inst->Arg(0);
++        if (src.IsImmediate()) {
++            c.mov(reg, src.U32());
++            return true;
++        }
++        return ComputeOffset(c, reg, pass_info, src);
++    }
+     default:
+         LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
+                   magic_enum::enum_name(inst->GetOpcode()));
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 7b9bd2e1..a7fae0b4 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -251,7 +251,9 @@ GraphicsPipeline::GraphicsPipeline(
+         .requiredSubgroupSize = 64,
+     };
+     for (auto& stage : shader_stages) {
+-        stage.pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr;
++        // Only stages listed in requiredSubgroupSizeStages may carry a required size
++        // (Adreno/Turnip: fragment and compute, not vertex).
++        stage.pNext = instance.CanRequireSubgroupSize(stage.stage) ? &subgroup_size_ci : nullptr;
+     }
+ 
+     const auto depth_format =
+diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
+index 40e27c02..f2a8b830 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -249,7 +249,9 @@ public:
+ 
+     /// Returns true if the subgroup size can be set to match guest subgroup size
+     bool IsSubgroupSize64Supported() const {
+-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
++        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
++               vk13_props.maxSubgroupSize >= 64 &&
++               (vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute);
+     }
+ 
+     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
+@@ -352,7 +354,15 @@ public:
+ 
+     /// Returns the subgroup size of the selected physical device.
+     u32 SubgroupSize() const {
+-        return vk11_props.subgroupSize;
++        // Compute pipelines request a fixed subgroup size of 64 when supported, so the shader
++        // recompiler must assume 64 too (e.g. Adreno defaults to 128 but supports 64).
++        return IsSubgroupSize64Supported() ? 64u : vk11_props.subgroupSize;
++    }
++
++    /// Returns true if a required subgroup size can be requested for the given stage.
++    bool CanRequireSubgroupSize(vk::ShaderStageFlagBits stage) const {
++        return IsSubgroupSize64Supported() &&
++               static_cast<bool>(vk13_props.requiredSubgroupSizeStages & stage);
+     }
+ 
+     /// Returns the maximum size of compute shared memory.

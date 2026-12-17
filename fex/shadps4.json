@@ -1,0 +1,1 @@
+{"Config":{"TSOEnabled":"1","VectorTSOEnabled":"1","MemcpySetTSOEnabled":"1","HalfBarrierTSOEnabled":"0","StrictInProcessSplitLocks":"1"},"ThunksDB":{"Vulkan":0,"GL":0,"drm":0}}

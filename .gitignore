@@ -1,0 +1,27 @@
+# Never commit game data, keys or dumps
+*.pkg
+*.rar
+*.part*.rar
+*.zip
+*.7z
+eboot.bin
+sce_sys/
+sce_module/
+*.sprx
+*.prx
+*.self
+*.rif
+*.key
+*.sfo
+CUSA*/
+Games/
+game/
+# Build output and caches
+build*/
+aot_cache/
+shader_cache/
+*.bin
+!patches/*
+target/
+__pycache__/
+*.log
