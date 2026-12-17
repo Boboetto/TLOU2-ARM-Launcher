@@ -49,12 +49,21 @@ CPU translation, HLE system libraries and GPU command processing.
 ```bash
 scripts/setup-container.sh          # Fedora 44 build container + toolchain
 scripts/build-shadps4.sh x86_64     # emulator that runs games (under FEX)
-scripts/build-fex.sh                # patched FEX into ~/opt/fex
+scripts/build-fex.sh                # patched FEX into ../opt/fex
 scripts/build-shadps4.sh arm64      # optional: native build for host tools
 scripts/install-game.sh my-dump.pkg /path/to/Games/CUSAxxxxx
 ```
 
-Paths can be overridden with `WORK_DIR`, `SHADPS4_DIR`, `SYSROOT_X86_64`, `JOBS`.
+Layout (clone the repo inside a project folder):
+
+```
+TLOU2-ARM/
+├── TLOU2-ARM-Launcher/   this repo
+├── work/                 shadPS4, FEX, orbis sources + x86-64 sysroot
+└── opt/fex/              patched FEX
+```
+
+Paths can be overridden with `PROJECT_DIR`, `WORK_DIR`, `SHADPS4_DIR`, `SYSROOT_X86_64`, `FEX_PREFIX`, `JOBS`.
 
 ### Known issue: FEX Vulkan thunk
 

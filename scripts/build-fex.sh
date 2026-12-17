@@ -4,7 +4,7 @@
 # The system FEX is left untouched; the launcher runs shadPS4 with this one.
 source "$(dirname "$0")/common.sh"
 FEX_SRC="${FEX_SRC:-$WORK_DIR/fex-src}"
-PREFIX="${FEX_PREFIX:-$HOME/opt/fex}"
+PREFIX="$FEX_PREFIX"
 BASE="$(cat "$REPO_ROOT/patches/FEX_BASE_COMMIT")"
 [ -d "$FEX_SRC/.git" ] || git clone --filter=blob:none https://github.com/FEX-Emu/FEX.git "$FEX_SRC"
 cd "$FEX_SRC"
