@@ -5906,6 +5906,24 @@ index 91f2136e..dc41cf16 100644
      [[nodiscard]] bool IsOpened() const {
          return opened;
      }
+diff --git a/src/video_core/renderer_vulkan/liverpool_to_vk.h b/src/video_core/renderer_vulkan/liverpool_to_vk.h
+index 6f9260f3..fcc21e57 100644
+--- a/src/video_core/renderer_vulkan/liverpool_to_vk.h
++++ b/src/video_core/renderer_vulkan/liverpool_to_vk.h
+@@ -96,6 +96,13 @@ constexpr size_t GetSurfaceFormatTableIndex(AmdGpu::DataFormat data_format,
+     return result;
+ }
+ 
++constexpr bool IsSurfaceFormatKnown(AmdGpu::DataFormat data_format,
++                                    AmdGpu::NumberFormat num_format) noexcept {
++    return data_format == AmdGpu::DataFormat::FormatInvalid ||
++           surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)] !=
++               vk::Format::eUndefined;
++}
++
+ constexpr vk::Format SurfaceFormat(AmdGpu::DataFormat data_format,
+                                    AmdGpu::NumberFormat num_format) noexcept {
+     vk::Format result = surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 index 7b9bd2e1..a7fae0b4 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
@@ -6122,7 +6140,7 @@ index 0a9b41fe..4388f5e0 100644
      std::optional<ScreenshotReadback> pending_screenshot;
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..e0d74712 100644
+index 1c8a5123..5721c1dc 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,11 @@
@@ -6303,7 +6321,17 @@ index 1c8a5123..e0d74712 100644
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
              } else {
                  if (size != vsharp.GetSize()) {
-@@ -941,6 +1075,23 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -930,7 +1064,8 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+         }
+ 
+         if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
+-            !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
++            !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt) ||
++            !LiverpoolToVK::IsSurfaceFormatKnown(data_fmt, num_fmt)) {
+             LOG_WARNING(Render_Vulkan,
+                         "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
+                         "data_format={}, num_format={}",
+@@ -941,6 +1076,23 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              continue;
          }
  
@@ -6327,7 +6355,7 @@ index 1c8a5123..e0d74712 100644
          const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
          const u32 num_bindings = image_desc.NumBindings(stage);
  
-@@ -1416,7 +1567,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -1416,7 +1568,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
