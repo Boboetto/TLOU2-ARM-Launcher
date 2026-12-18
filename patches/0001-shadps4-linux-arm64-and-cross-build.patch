@@ -1,8 +1,23 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..e56d0694 100644
+index bb5e1418..8e77b711 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1060,6 +1060,8 @@ set(CORE src/core/aerolib/stubs.cpp
+@@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
+     list(POP_BACK CMAKE_MODULE_PATH)
+ endif()
+ 
++# zlib-ng adds "-march=armv8-a+simd" to its NEON files; clang merges that with a global
++# "-mcpu=<core>+nosve" and drops the +nosve, emitting SVE that faults where SVE is off (RP6).
++# Build every zlib-ng file with the global CPU flags instead.
++if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND CMAKE_C_FLAGS MATCHES "-mcpu=")
++    string(REGEX MATCH "-mcpu=[^ ]+" SHADPS4_ZLIB_CPU "${CMAKE_C_FLAGS}")
++    set(WITH_NATIVE_INSTRUCTIONS ON CACHE BOOL "" FORCE)
++    set(NATIVE_ARCH_OVERRIDE "${SHADPS4_ZLIB_CPU}" CACHE STRING "" FORCE)
++endif()
+ add_subdirectory(externals)
+ include_directories(src)
+ 
+@@ -1060,6 +1068,8 @@ set(CORE src/core/aerolib/stubs.cpp
           ${COMPANION_LIBS}
           ${DEV_TOOLS}
           src/core/kernel/address_space.cpp
@@ -11,7 +26,7 @@ index bb5e1418..e56d0694 100644
           src/core/kernel/address_space.h
           src/core/kernel/blockpool.cpp
           src/core/kernel/blockpool.h
-@@ -1115,6 +1117,21 @@ if (ARCHITECTURE STREQUAL "x86_64")
+@@ -1115,6 +1125,21 @@ if (ARCHITECTURE STREQUAL "x86_64")
               ${FIBER_LIB})
  endif()
  
@@ -33,7 +48,7 @@ index bb5e1418..e56d0694 100644
  set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/recompiler.cpp
                        src/shader_recompiler/recompiler.h
-@@ -1438,6 +1455,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
+@@ -1438,6 +1463,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
  target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
  target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
  target_link_libraries(shadps4 PRIVATE libprotobuf)
@@ -3680,7 +3695,7 @@ index 4e6ccae5..acb2a250 100644
          flip_status.tsc = Core::ReadGuestTsc();
          flip_status.flip_arg = req.flip_arg;
 diff --git a/src/core/signals.cpp b/src/core/signals.cpp
-index 52dfd644..700dc1e0 100644
+index 52dfd644..e3eea121 100644
 --- a/src/core/signals.cpp
 +++ b/src/core/signals.cpp
 @@ -2,6 +2,9 @@
@@ -3723,7 +3738,7 @@ index 52dfd644..700dc1e0 100644
      auto* thread = g_curthread;
      const auto* signals = Signals::Instance();
  
-@@ -275,6 +294,27 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+@@ -275,6 +294,51 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
              if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
                  return;
              }
@@ -3739,6 +3754,30 @@ index 52dfd644..700dc1e0 100644
 +                fprintf(stderr, "ARM64 fault: pc=%llx lr=%llx sp=%llx x0=%llx x1=%llx x2=%llx\n",
 +                        mc.pc, mc.regs[30], mc.sp, mc.regs[0], mc.regs[1], mc.regs[2]);
 +                backtrace_symbols_fd(lr, 1, 2);
++                // Fault inside guest code: show the guest registers and return addresses.
++                if (GuestRegs g{}; guest_cpu_signal_regs(raw_context, &g)) {
++                    fprintf(stderr,
++                            "guest: rip=%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx "
++                            "rbp=%llx rsp=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n",
++                            (unsigned long long)g.rip, (unsigned long long)g.gpr[GUEST_RAX],
++                            (unsigned long long)g.gpr[GUEST_RBX], (unsigned long long)g.gpr[GUEST_RCX],
++                            (unsigned long long)g.gpr[GUEST_RDX], (unsigned long long)g.gpr[GUEST_RSI],
++                            (unsigned long long)g.gpr[GUEST_RDI], (unsigned long long)g.gpr[GUEST_RBP],
++                            (unsigned long long)g.gpr[GUEST_RSP], (unsigned long long)g.gpr[GUEST_R12],
++                            (unsigned long long)g.gpr[GUEST_R13], (unsigned long long)g.gpr[GUEST_R14],
++                            (unsigned long long)g.gpr[GUEST_R15]);
++                    // Guest stack words that point into the executable (likely return addresses).
++                    const auto* gsp = reinterpret_cast<const u64*>(g.gpr[GUEST_RSP]);
++                    fprintf(stderr, "guest stack:");
++                    for (int i = 0, n = 0; i < 256 && n < 16; ++i) {
++                        const u64 v = gsp[i];
++                        if (v >= 0x400000 && v < 0x10000000) {
++                            fprintf(stderr, " %llx", (unsigned long long)v);
++                            ++n;
++                        }
++                    }
++                    fprintf(stderr, "\n");
++                }
 +                auto* fp = reinterpret_cast<u64*>(mc.regs[29]);
 +                for (int i = 0; i < 16 && fp && (reinterpret_cast<u64>(fp) & 7) == 0; ++i) {
 +                    void* ret[1] = {reinterpret_cast<void*>(fp[1])};
@@ -3751,7 +3790,7 @@ index 52dfd644..700dc1e0 100644
              UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
                              fmt::ptr(code_address),
                              is_write  ? "Write to"
-@@ -296,6 +336,14 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+@@ -296,6 +360,14 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
              return;
          }
  
@@ -3863,6 +3902,101 @@ index af4599bf..e28ada51 100644
      controllers = Common::Singleton<Input::GameControllers>::Instance();
      auto& process = Core::CurProc();
      auto& dl = process.p_dynlib;
+diff --git a/src/input/controller.cpp b/src/input/controller.cpp
+index 1fe9157c..e2081c5c 100644
+--- a/src/input/controller.cpp
++++ b/src/input/controller.cpp
+@@ -1,6 +1,10 @@
+ ﻿// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <vector>
++#include <string>
++#include <cstdlib>
++#include <chrono>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -63,9 +67,60 @@ void CalculateOrientation(const Libraries::Pad::OrbisFVector3& angular_velocity,
+ 
+ GameController::GameController() : m_states_queue(64) {}
+ 
++// SHADPS4_AUTO_PRESS="cross:40,cross:60,down:70": presses a button for 0.25 s that many seconds
++// after start (unattended tests). Names: cross circle square triangle options up down left right.
++static void ApplyAutoPress(State& state) {
++    struct Press {
++        u32 button;
++        double at;
++    };
++    static const std::vector<Press> presses = [] {
++        std::vector<Press> list;
++        const char* env = std::getenv("SHADPS4_AUTO_PRESS");
++        if (!env) {
++            return list;
++        }
++        static const std::pair<const char*, u32> names[] = {
++            {"cross", 0x4000},  {"circle", 0x2000}, {"square", 0x8000}, {"triangle", 0x1000},
++            {"options", 0x0008}, {"up", 0x0010},    {"down", 0x0040},   {"left", 0x0080},
++            {"right", 0x0020},
++        };
++        std::string spec{env};
++        size_t pos = 0;
++        while (pos < spec.size()) {
++            const size_t end = std::min(spec.find(',', pos), spec.size());
++            const std::string item = spec.substr(pos, end - pos);
++            const size_t colon = item.find(':');
++            if (colon != std::string::npos) {
++                for (const auto& [name, bit] : names) {
++                    if (item.compare(0, colon, name) == 0) {
++                        list.push_back({bit, std::atof(item.c_str() + colon + 1)});
++                    }
++                }
++            }
++            pos = end + 1;
++        }
++        return list;
++    }();
++    if (presses.empty()) {
++        return;
++    }
++    static const auto start = std::chrono::steady_clock::now();
++    const double t =
++        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    for (const auto& p : presses) {
++        if (t >= p.at && t < p.at + 0.25) {
++            state.buttonsState = static_cast<Libraries::Pad::OrbisPadButtonDataOffset>(
++                static_cast<u32>(state.buttonsState) | p.button);
++        }
++    }
++}
++
+ State GameController::ReadState() {
+     std::lock_guard lock{m_state_mutex};
+-    return m_state;
++    State state = m_state;
++    ApplyAutoPress(state);
++    return state;
+ }
+ 
+ int GameController::ReadStates(State* states, int states_num) {
+@@ -83,6 +138,7 @@ int GameController::ReadStates(State* states, int states_num) {
+         // Retained history can make a later multi-sample read return up to 64 stale reports, so
+         // mixed single- and multi-sample reads require dedicated tests.
+         states[0] = m_state;
++        ApplyAutoPress(states[0]);
+         return 1;
+     }
+ 
+@@ -92,7 +148,8 @@ int GameController::ReadStates(State* states, int states_num) {
+         if (!state) {
+             break;
+         }
+-        states[read_count++] = std::move(*state);
++        states[read_count] = std::move(*state);
++        ApplyAutoPress(states[read_count++]);
+     }
+     return read_count;
+ }
 diff --git a/src/main.cpp b/src/main.cpp
 index 8d1d17a6..ef487c83 100644
 --- a/src/main.cpp
@@ -5988,7 +6122,7 @@ index 0a9b41fe..4388f5e0 100644
      std::optional<ScreenshotReadback> pending_screenshot;
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..7df767c5 100644
+index 1c8a5123..e0d74712 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,11 @@
@@ -6169,7 +6303,31 @@ index 1c8a5123..7df767c5 100644
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
              } else {
                  if (size != vsharp.GetSize()) {
-@@ -1416,7 +1550,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -941,6 +1075,23 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+             continue;
+         }
+ 
++        // A T# read from stale or garbage memory can describe an absurd image (1920x1080 with
++        // 4945 layers = 41 GB was seen): reject it instead of failing to allocate it (8 GiB counted as if uncompressed).
++        if (const u64 bytes = u64{tsharp.width + 1u} * (tsharp.height + 1u) * tsharp.NumLayers() *
++                              std::max<u32>(AmdGpu::NumBitsPerBlock(data_fmt), 8u) / 8u;
++            bytes > (u64{8} << 30)) { // generous: BC formats count bits per block here
++            static u32 warned = 0;
++            if (warned++ < 8) {
++                LOG_WARNING(Render_Vulkan,
++                            "Rejecting oversized T# address={:#x} {}x{} layers {} format {} ({} MiB)",
++                            tsharp.Address(), tsharp.width + 1, tsharp.height + 1,
++                            tsharp.NumLayers(), static_cast<u32>(data_fmt), bytes >> 20);
++            }
++            image_bindings[num_images++].image_id = {};
++            write_image_descriptor(image_idx, 1, image_desc.is_written);
++            continue;
++        }
++
+         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+         const u32 num_bindings = image_desc.NumBindings(stage);
+ 
+@@ -1416,7 +1567,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
