@@ -17,7 +17,7 @@ BOX_MEM_HIGH="${BOX_MEM_HIGH:-5G}"
 BOX_MEM_MAX="${BOX_MEM_MAX:-6G}"
 BOX_SWAP_MAX="${BOX_SWAP_MAX:-3G}"
 
-if pgrep -f "build-x86_64/shadps4" >/dev/null; then
+if [ -n "$(emu_pids)" ]; then
   echo "safe-build: the emulator is running, stop it first" >&2; exit 2
 fi
 in_box true   # make sure the container is up

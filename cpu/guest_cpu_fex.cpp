@@ -1,0 +1,1022 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// guest_cpu.h through FEXCore: the game's x86-64 code runs in FEX's JIT, each host thread with its own
+// guest CPU state. Host functions are reached from the guest through stubs that end in `syscall`
+// (dispatched by HandleSyscall below); guest functions are called with Context::HandleCallback.
+#include "guest_cpu.h"
+#include "fiber_registers.h"
+
+#include <Common/Config.h>
+#include <Common/HostFeatures.h>
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/CodeCache.h>
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+#include <execinfo.h>
+#include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
+#include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/LongJump.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/Utils/Threads.h>
+
+#include <pthread.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifdef TLOU_AOT_BRIDGE_CHECK
+// AOT tool v1.3.0's GuestState layout (ABI v2). Fail at native build time
+// if the currently pinned FEXCore CPUState is incompatible; do not silently
+// reinterpret registers across AOT/FEX transitions.
+using TlouFexState = FEXCore::Core::CPUState;
+static_assert(sizeof(TlouFexState) == 1472);
+static_assert(alignof(TlouFexState) == 64);
+static_assert(offsetof(TlouFexState, rip) == 24);
+static_assert(offsetof(TlouFexState, gregs) == 32);
+static_assert(offsetof(TlouFexState, L1Pointer) == 160);
+static_assert(offsetof(TlouFexState, avx_high) == 192);
+static_assert(offsetof(TlouFexState, xmm) == 448);
+static_assert(offsetof(TlouFexState, mxcsr) == 972);
+static_assert(offsetof(TlouFexState, gs_cached) == 992);
+static_assert(offsetof(TlouFexState, flags) == 1008);
+static_assert(offsetof(TlouFexState, mm) == 1056);
+static_assert(offsetof(TlouFexState, FCW) == 1200);
+#endif
+
+extern char** environ;
+
+// cpu/host_call_arm64.S: calls `fn` with AAPCS64 arguments from `args`, stores x0, x1, v0, v1.
+struct HostArgs {
+    uint64_t x[8];
+    uint64_t stack_count;
+    const uint64_t* stack;
+    __uint128_t v[8];
+};
+struct HostResult {
+    uint64_t x[2];
+    __uint128_t v[2];
+};
+extern "C" void guestcpu_host_call(void* fn, const HostArgs* args, HostResult* result);
+static_assert(offsetof(HostArgs, stack_count) == 64 && offsetof(HostArgs, stack) == 72 && offsetof(HostArgs, v) == 80);
+static_assert(offsetof(HostResult, v) == 16);
+
+struct GuestFiberCpuState {
+    FEXCore::Core::CPUState state;
+};
+
+namespace {
+using FEXCore::Core::CPUState;
+using FEXCore::Core::InternalThreadState;
+
+[[noreturn]] void Fatal(const char* message, uint64_t a = 0, uint64_t b = 0) {
+    std::fprintf(stderr, "STOP: guest CPU: %s (%#llx, %#llx)\n", message, (unsigned long long)a, (unsigned long long)b);
+    std::fflush(nullptr);
+    _exit(21);
+}
+
+FEXCore::Context::Context* ctx;
+void* (*low_map)(size_t, int);
+bool wide_xmm;
+unsigned tsc_shift;
+FEXCore::ArchHelpers::Arm64::UnalignedHandlerType unaligned_type;
+
+// Stubs: 16 bytes each in one region; the first holds CALLBACKRET (0f 3e), the end of guest code
+// called by HandleCallback. A stub is `mov r10, rcx; syscall; ret`: syscall replaces RCX (the
+// fourth argument) with the return RIP before HandleSyscall sees the registers.
+constexpr size_t StubSize = 16;
+constexpr size_t StubBytes = 1 << 20;
+constexpr size_t SyscallOffset = 3;
+unsigned char* stubs;
+uintptr_t callback_ret;
+void* stub_functions[StubBytes / StubSize];
+std::atomic<size_t> stub_count;
+std::mutex stub_lock;
+std::unordered_map<void*, uintptr_t> stub_of;
+
+struct Hook {
+    uintptr_t address;
+    GuestHook hook;
+};
+std::array<Hook, 64> hooks;
+std::atomic<size_t> hook_count;
+
+std::shared_mutex code_lock;
+std::vector<std::pair<uintptr_t, size_t>> code_ranges;
+
+constexpr size_t CallRetAlloc = InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
+constexpr size_t DefaultStack = 1024 * 1024;
+// Above the stack top for calls not nested in guest code: host calls read a few stack argument
+// slots beyond the caller's frame.
+constexpr size_t StackHeadroom = 256;
+// Stack argument slots copied for host functions: x6, x7 and then AAPCS64 stack slots.
+constexpr unsigned HostStackSlots = 10;
+
+struct GuestThread {
+    InternalThreadState* thread;
+    uintptr_t callret_alloc;
+    uintptr_t stack_top;
+    unsigned depth;
+    // FEX 2612 keeps the GDT outside CPUState: each guest thread owns one.
+    CPUState::gdt_segment gdt[32];
+};
+thread_local GuestThread* self;
+thread_local GuestFiberCpuState* pending_fiber_switch = nullptr;
+thread_local void (*pending_fiber_release)(void*) = nullptr;
+thread_local void* pending_fiber_previous = nullptr;
+std::mutex threads_lock;
+std::vector<GuestThread*> threads;
+
+uint64_t* Xmm(CPUState& s, unsigned i) {
+    return wide_xmm ? s.xmm.avx.data[i] : s.xmm.sse.data[i];
+}
+uintptr_t DefaultCallRet(const GuestThread* t) {
+    return reinterpret_cast<uintptr_t>(t->thread->CallRetStackBase) + InternalThreadState::CALLRET_STACK_SIZE / 4;
+}
+
+GuestThread* Current() {
+    if (self) {
+        return self;
+    }
+    FEXCore::Allocator::InitializeThread();
+    auto* t = new GuestThread {};
+    t->thread = ctx->CreateThread(nullptr);
+    auto* frame = t->thread->CurrentFrame;
+    void* alloc = mmap(nullptr, CallRetAlloc, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (alloc == MAP_FAILED) {
+        Fatal("cannot allocate the call-return stack");
+    }
+    t->callret_alloc = reinterpret_cast<uintptr_t>(alloc);
+    t->thread->CallRetStackBase = static_cast<char*>(alloc) + FEXCore::Utils::FEX_PAGE_SIZE;
+    mprotect(t->thread->CallRetStackBase, InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE);
+    auto& s = frame->State;
+    s.callret_sp = DefaultCallRet(t);
+    // A flat 64-bit code segment, as the Linux kernel sets up.
+    s.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = t->gdt;
+    s.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = t->gdt;
+    s.cs_idx = CPUState::DEFAULT_USER_CS << 3;
+    auto* code = CPUState::GetSegmentFromIndex(s, s.cs_idx);
+    CPUState::SetGDTBase(code, 0);
+    CPUState::SetGDTLimit(code, 0xF'FFFFU);
+    code->L = 1;
+    s.cs_cached = 0;
+    frame->Pointers.ThunkCallbackRet = callback_ret;
+    {
+        std::lock_guard lock(threads_lock);
+        threads.push_back(t);
+    }
+    self = t;
+    return t;
+}
+
+void InvalidateCode(uint64_t start, uint64_t length) {
+    std::lock_guard lock(threads_lock);
+    auto guard = FEXCore::GuardSignalDeferringSectionWithFallback(ctx->GetCodeInvalidationMutex(), self ? self->thread : nullptr);
+    ctx->InvalidateCodeBuffersCodeRange(start, length);
+    for (auto* t : threads) {
+        ctx->InvalidateThreadCachedCodeRange(t->thread, start, length);
+    }
+}
+
+// A guest call of a host function: SysV registers in, AAPCS64 call, SysV registers out.
+void CallHost(CPUState& s, void* fn) {
+    using namespace FEXCore::X86State;
+    HostArgs args;
+    args.x[0] = s.gregs[REG_RDI];
+    args.x[1] = s.gregs[REG_RSI];
+    args.x[2] = s.gregs[REG_RDX];
+    args.x[3] = s.gregs[REG_R10];
+    args.x[4] = s.gregs[REG_R8];
+    args.x[5] = s.gregs[REG_R9];
+    const auto* stack = reinterpret_cast<const uint64_t*>(s.gregs[REG_RSP] + 8);
+    args.x[6] = stack[0];
+    args.x[7] = stack[1];
+    args.stack_count = HostStackSlots - 2;
+    args.stack = stack + 2;
+    for (unsigned i = 0; i < 8; ++i) {
+        std::memcpy(&args.v[i], Xmm(s, i), sizeof(args.v[i]));
+    }
+    HostResult result;
+    guestcpu_host_call(fn, &args, &result);
+    s.gregs[REG_RAX] = result.x[0];
+    s.gregs[REG_RDX] = result.x[1];
+    std::memcpy(Xmm(s, 0), &result.v[0], sizeof(result.v[0]));
+    std::memcpy(Xmm(s, 1), &result.v[1], sizeof(result.v[1]));
+}
+
+class Handler final : public FEXCore::HLE::SyscallHandler {
+public:
+    void HandleSyscall(FEXCore::Core::CpuStateFrame* frame) override {
+        auto& s = frame->State;
+        const uint64_t rip = s.rip;
+        const uint64_t offset = rip - reinterpret_cast<uintptr_t>(stubs);
+        if (offset < StubBytes && offset % StubSize == SyscallOffset) {
+            void* fn = stub_functions[offset / StubSize];
+            if (!fn) {
+                Fatal("call of an unregistered host stub", rip);
+            }
+            CallHost(s, fn);
+            // A libSceFiber callback may resume another suspended x86-64
+            // continuation. Apply guest registers only after the AAPCS callback
+            // has returned, so CallHost cannot clobber the selected registers.
+            if (pending_fiber_switch) {
+                auto* destination = pending_fiber_switch;
+                pending_fiber_switch = nullptr;
+                auto release = pending_fiber_release;
+                auto previous = pending_fiber_previous;
+                pending_fiber_release = nullptr;
+                pending_fiber_previous = nullptr;
+                RestoreFiberRegisters(s, destination->state);
+                // Publish Idle only once neither the callback nor dispatcher
+                // can touch the old continuation. Another worker may take it.
+                if (release) release(previous);
+            } else {
+                s.rip = rip + 2;
+            }
+            return;
+        }
+        for (size_t i = 0, n = hook_count.load(std::memory_order_acquire); i < n; ++i) {
+            if (hooks[i].address != rip) {
+                continue;
+            }
+            GuestRegs regs;
+            std::memcpy(regs.gpr, s.gregs, sizeof(regs.gpr));
+            regs.rip = rip;
+            hooks[i].hook(&regs);
+            std::memcpy(s.gregs, regs.gpr, sizeof(regs.gpr));
+            s.rip = regs.rip;
+            return;
+        }
+        Fatal("the game executed a syscall instruction (rip, rax)", rip, s.gregs[FEXCore::X86State::REG_RAX]);
+    }
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(InternalThreadState*, uint64_t address) override {
+        std::shared_lock lock(code_lock);
+        for (const auto& [base, size] : code_ranges) {
+            if (address - base < size) {
+                return {base, size, false};
+            }
+        }
+        return {0, 0, false};
+    }
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(InternalThreadState*, uint64_t) override {
+        return std::nullopt;
+    }
+    void InvalidateGuestCodeRange(InternalThreadState*, uint64_t start, uint64_t length) override {
+        InvalidateCode(start, length);
+    }
+};
+
+class Delegator final : public FEXCore::SignalDelegator {
+public:
+    uintptr_t GetThunkCallbackRET() const override {
+        return callback_ret;
+    }
+};
+
+Handler handler;
+Delegator delegator;
+
+// FEXCore starts internal threads (code cache service) through the frontend: plain pthreads here.
+class HostThread final : public FEXCore::Threads::Thread {
+public:
+    HostThread(FEXCore::Threads::ThreadFunc func, void* arg, const char* name) {
+        if (pthread_create(&handle, nullptr, func, arg) != 0) {
+            Fatal("cannot create a FEX internal thread");
+        }
+        running = true;
+        if (name) {
+            char short_name[16]{};
+            std::strncpy(short_name, name, sizeof(short_name) - 1);
+            pthread_setname_np(handle, short_name);
+        }
+    }
+    ~HostThread() override {
+        if (running) {
+            pthread_detach(handle);
+        }
+    }
+    bool joinable() override { return running; }
+    bool join(void** ret) override {
+        if (!running || pthread_join(handle, ret) != 0) return false;
+        running = false;
+        return true;
+    }
+    bool detach() override {
+        if (!running || pthread_detach(handle) != 0) return false;
+        running = false;
+        return true;
+    }
+    bool IsSelf() override { return pthread_equal(handle, pthread_self()); }
+
+private:
+    pthread_t handle{};
+    bool running{};
+};
+
+fextl::unique_ptr<FEXCore::Threads::Thread> CreateHostThread(FEXCore::Threads::ThreadFunc func, void* arg,
+                                                             FEXCore::Threads::Flags, const char* name) {
+    return fextl::make_unique<HostThread>(func, arg, name);
+}
+
+void LogMessage(LogMan::DebugLevels level, const char* message) {
+    static const bool verbose = std::getenv("SHADPS4_FEX_LOG") != nullptr;
+    if (level <= LogMan::ERROR || verbose) {
+        std::fprintf(stderr, "FEX %s: %s\n", LogMan::DebugLevelStr(level), message);
+    }
+}
+void LogAssert(const char* message) {
+    Fatal(message);
+}
+
+// Linux arm64 signal frame: records in uc_mcontext.__reserved; the FP/SIMD one holds v0-v31.
+struct FpsimdRecord {
+    uint32_t magic, size;
+    uint32_t fpsr, fpcr;
+    __uint128_t v[32];
+};
+constexpr uint32_t FpsimdMagic = 0x46508001;
+FpsimdRecord* Fpsimd(ucontext_t* uc) {
+    auto* at = reinterpret_cast<unsigned char*>(uc->uc_mcontext.__reserved);
+    auto* end = at + sizeof(uc->uc_mcontext.__reserved);
+    while (at + 8 <= end) {
+        uint32_t magic, size;
+        std::memcpy(&magic, at, 4);
+        std::memcpy(&size, at + 4, 4);
+        if (magic == FpsimdMagic) {
+            return reinterpret_cast<FpsimdRecord*>(at);
+        }
+        if (!magic || size < 8) {
+            break;
+        }
+        at += size;
+    }
+    return nullptr;
+}
+
+uint64_t ReadGuest(uintptr_t address) {
+    uint64_t value = 0;
+    iovec local {&value, sizeof(value)}, remote {reinterpret_cast<void*>(address), sizeof(value)};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(value) ? value : 0;
+}
+} // namespace
+
+extern "C" {
+void guest_cpu_init(void* (*map)(size_t size, int prot)) {
+    low_map = map;
+    // FEXCore's allocator maps its first arena on first use: before the free address space
+    // above 47 bits is listed and claimed, so that the arena does not land in a listed gap.
+    FEXCore::Allocator::free(FEXCore::Allocator::malloc(64));
+    FEXCore::Allocator::Setup48BitAllocatorIfExists(sysconf(_SC_PAGESIZE));
+    // FEXCore's allocator must outlive the static destructors that would free it.
+    std::atexit(FEXCore::Allocator::ClearHooks);
+    FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreateHostThread, .CleanupAfterFork = [] {}});
+    LogMan::Throw::InstallHandler(LogAssert);
+    LogMan::Msg::InstallHandler(LogMessage);
+    FEX::Config::LoadConfig("shadps4", environ);
+    FEXCore::Config::ReloadMetaLayer();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    // The launcher ships gow3-fex-compatible.json, but this embedded
+    // FEXCore entrypoint loads the bb-probe profile. Set the L1 policy
+    // explicitly before CreateNewContext instead of assuming the JSON was
+    // applied. DynamicL1Cache saves memory but, per FEX's option metadata,
+    // can cause JIT cache resizing stutters. This device-oriented profile
+    // keeps a fixed L1 unless SHADPS4_FEX_DYNAMIC_L1=1 is explicitly selected.
+    // Preserve FEX's default TSO barriers for guest threading correctness.
+    const bool dynamic_l1 = [] {
+        const char* value = std::getenv("SHADPS4_FEX_DYNAMIC_L1");
+        return value && value[0] == '1';
+    }();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DYNAMICL1CACHE,
+                         dynamic_l1 ? "1" : "0");
+    // The AOT compiler defaults to *different* TSO/x87 options. Log the
+    // actual FEX profile so a later hybrid runtime cannot guess.
+    std::printf("guest cpu FEX config: dynamic_l1=%d disk_cache=unchanged tso=%d "
+                "vector_tso=%d memcpy_tso=%d x87_reduced=%d\n",
+                int(dynamic_l1),
+                int(FEXCore::Config::Get_TSOENABLED()()),
+                int(FEXCore::Config::Get_VECTORTSOENABLED()()),
+                int(FEXCore::Config::Get_MEMCPYSETTSOENABLED()()),
+                int(FEXCore::Config::Get_X87REDUCEDPRECISION()()));
+    const auto features = FEX::FetchHostFeatures(true);
+    wide_xmm = features.SupportsAVX() && features.SupportsSVE256();
+    ctx = FEXCore::Context::Context::CreateNewContext(features).release();
+    ctx->SetSignalDelegator(&delegator);
+    ctx->SetSyscallHandler(&handler);
+    if (!ctx->InitCore()) {
+        Fatal("FEXCore initialization failed");
+    }
+    unaligned_type = FEXCore::Config::Get_HALFBARRIERTSOENABLED()() ? FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier :
+                                                                       FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
+    uint64_t frequency;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    if (FEXCore::Config::Get_SMALLTSCSCALE()()) {
+        // As FEXCore's ContextImpl: the counter scaled up to at least 1 GHz.
+        while (frequency && (frequency << tsc_shift) < 1'000'000'000) {
+            ++tsc_shift;
+        }
+    }
+    stubs = static_cast<unsigned char*>(map(StubBytes, PROT_READ | PROT_WRITE));
+    if (!stubs) {
+        Fatal("cannot allocate host function stubs");
+    }
+    std::memset(stubs, 0xcc, StubBytes);
+    stubs[0] = 0x0f;
+    stubs[1] = 0x3e;
+    callback_ret = reinterpret_cast<uintptr_t>(stubs);
+    stub_count = 1;
+    guest_cpu_code(reinterpret_cast<uintptr_t>(stubs), StubBytes);
+    std::printf("Guest CPU: FEXCore JIT (x86-64 guest on this host), TSC x%u\n", 1u << tsc_shift);
+}
+
+void guest_cpu_code(uintptr_t base, size_t size) {
+    if (!size) return;
+    std::unique_lock lock(code_lock);
+    for (const auto& [b, s] : code_ranges) {
+        if (base >= b && base + size <= b + s) return; // already covered
+    }
+    code_ranges.emplace_back(base, size);
+}
+
+GuestFiberCpuState* guest_cpu_fiber_create(void) {
+    return new GuestFiberCpuState {};
+}
+
+void guest_cpu_fiber_save(GuestFiberCpuState* target) {
+    if (!target || !self || !self->depth) Fatal("fiber save outside a guest callback");
+    auto& state = self->thread->CurrentFrame->State;
+    std::memcpy(&target->state, &state, sizeof(state));
+    // A guest call to our host HLE enters through an x86 syscall stub.
+    // The continuation starts at the stub's RET, not its SYSCALL.
+    target->state.rip += 2;
+    target->state.gregs[FEXCore::X86State::REG_RAX] = 0;
+}
+
+void guest_cpu_fiber_entry(GuestFiberCpuState* target, uintptr_t entry, uintptr_t stack_top,
+                           uint64_t arg0, uint64_t arg1, void* returned, int reset_fpu) {
+    if (!target || !entry || !stack_top || !returned) Fatal("invalid guest fiber entry");
+    guest_cpu_fiber_save(target);
+    auto& state = target->state;
+    const uintptr_t sp = (stack_top & ~uintptr_t(15)) - 8;
+    *reinterpret_cast<uint64_t*>(sp) = guest_cpu_host_function(returned);
+    state.gregs[FEXCore::X86State::REG_RSP] = sp;
+    state.gregs[FEXCore::X86State::REG_RBP] = 0;
+    state.gregs[FEXCore::X86State::REG_RDI] = arg0;
+    state.gregs[FEXCore::X86State::REG_RSI] = arg1;
+    state.gregs[FEXCore::X86State::REG_RAX] = 0;
+    state.rip = entry;
+    if (reset_fpu) {
+        state.FCW = 0x037f;
+        state.mxcsr = 0x9fc0;
+    }
+}
+
+void guest_cpu_fiber_switch(GuestFiberCpuState* target, void (*release)(void*), void* previous) {
+    if (!target || !self || !self->depth) Fatal("invalid fiber context switch");
+    if (pending_fiber_switch) Fatal("nested fiber switch");
+    pending_fiber_release = release;
+    pending_fiber_previous = previous;
+    pending_fiber_switch = target;
+}
+
+void guest_cpu_fiber_dispose(GuestFiberCpuState* target) {
+    delete target;
+}
+
+uint64_t guest_cpu_fiber_frame_pointer(const GuestFiberCpuState* state) {
+    return state ? state->state.gregs[FEXCore::X86State::REG_RBP] : 0;
+}
+
+
+uintptr_t guest_cpu_host_function(void* fn) {
+    {
+        // A guest code address (or one of our stubs) is already callable by the guest:
+        // wrapping it as a host function would make the host jump into x86 code.
+        const auto addr = reinterpret_cast<uintptr_t>(fn);
+        std::shared_lock lock(code_lock);
+        for (const auto& [base, size] : code_ranges) {
+            if (addr - base < size) {
+                static std::atomic<int> reported{0};
+                if (reported.fetch_add(1) < 4) {
+                    std::fprintf(stderr, "guest_cpu: guest address %#lx passed as host function\n",
+                                 static_cast<unsigned long>(addr));
+                    void* frames[32];
+                    backtrace_symbols_fd(frames, backtrace(frames, 32), 2);
+                }
+                return addr;
+            }
+        }
+    }
+    std::lock_guard lock(stub_lock);
+    if (auto found = stub_of.find(fn); found != stub_of.end()) {
+        return found->second;
+    }
+    const size_t index = stub_count.load(std::memory_order_relaxed);
+    if (index >= StubBytes / StubSize) {
+        Fatal("too many host functions");
+    }
+    unsigned char* stub = stubs + index * StubSize;
+    static constexpr unsigned char code[] = {0x49, 0x89, 0xca, 0x0f, 0x05, 0xc3}; // mov r10, rcx; syscall; ret
+    stub_functions[index] = fn;
+    std::memcpy(stub, code, sizeof(code));
+    stub_count.store(index + 1, std::memory_order_release);
+    const auto address = reinterpret_cast<uintptr_t>(stub);
+    stub_of.emplace(fn, address);
+    return address;
+}
+
+uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) {
+    return guest_cpu_call_ex(fn, count, args, 0, nullptr, nullptr);
+}
+
+static void* NativeLookupFn(uintptr_t fn);
+static uint64_t CallNativeFn(void* f, unsigned count, const uint64_t* args, unsigned vec_count,
+                             const __uint128_t* vecs, __uint128_t* vec_result);
+
+uint64_t guest_cpu_call_ex(uintptr_t fn, unsigned count, const uint64_t* args, unsigned vec_count,
+                           const __uint128_t* vecs, __uint128_t* vec_result) {
+    if (vec_count > 8) {
+        Fatal("too many vector arguments for a guest call", vec_count);
+    }
+    if (auto native_fn = NativeLookupFn(fn)) {
+        return CallNativeFn(native_fn, count, args, vec_count, vecs, vec_result);
+    }
+    using namespace FEXCore::X86State;
+    static constexpr int arg_regs[6] = {REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9};
+    GuestThread* t = Current();
+    auto& s = t->thread->CurrentFrame->State;
+    uint64_t saved[16];
+    std::memcpy(saved, s.gregs, sizeof(saved));
+    __uint128_t saved_xmm[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        std::memcpy(&saved_xmm[i], Xmm(s, i), sizeof(saved_xmm[i]));
+    }
+    for (unsigned i = 0; i < vec_count; ++i) {
+        std::memcpy(Xmm(s, i), &vecs[i], sizeof(vecs[i]));
+    }
+    const uint64_t saved_rip = s.rip;
+    uintptr_t sp;
+    if (t->depth) {
+        sp = s.gregs[REG_RSP] - 128; // below the red zone of the guest code that called the host
+    } else {
+        if (!t->stack_top) {
+            auto* stack = static_cast<unsigned char*>(low_map(DefaultStack, PROT_READ | PROT_WRITE));
+            if (!stack) {
+                Fatal("cannot allocate a guest stack");
+            }
+            t->stack_top = reinterpret_cast<uintptr_t>(stack) + DefaultStack;
+        }
+        sp = t->stack_top - StackHeadroom;
+    }
+    const unsigned stack_args = count > 6 ? count - 6 : 0;
+    sp = (sp - stack_args * 8) & ~uintptr_t(15);
+    for (unsigned i = 0; i < stack_args; ++i) {
+        reinterpret_cast<uint64_t*>(sp)[i] = args[6 + i];
+    }
+    // HandleCallback pushes its return trampoline at RSP - 16: the callee finds its return
+    // address at sp - 8 and its stack arguments from sp, as after a call.
+    s.gregs[REG_RSP] = sp + 8;
+    for (unsigned i = 0; i < count && i < 6; ++i) {
+        s.gregs[arg_regs[i]] = args[i];
+    }
+    s.gregs[REG_RAX] = 0;
+    ++t->depth;
+    ctx->HandleCallback(t->thread, fn);
+    --t->depth;
+    const uint64_t result = s.gregs[REG_RAX];
+    if (vec_result) {
+        std::memcpy(vec_result, Xmm(s, 0), sizeof(*vec_result));
+    }
+    std::memcpy(s.gregs, saved, sizeof(saved));
+    for (unsigned i = 0; i < 8; ++i) {
+        std::memcpy(Xmm(s, i), &saved_xmm[i], sizeof(saved_xmm[i]));
+    }
+    s.rip = saved_rip;
+    return result;
+}
+
+void guest_cpu_thread_stack(void* top, size_t size) {
+    (void)size;
+    Current()->stack_top = reinterpret_cast<uintptr_t>(top) & ~uintptr_t(15);
+}
+
+void guest_cpu_set_fp_control(uint32_t mxcsr, uint16_t fcw) {
+    auto& s = Current()->thread->CurrentFrame->State;
+    s.mxcsr = mxcsr;
+    s.FCW = fcw;
+}
+
+void guest_cpu_set_gs(void* base) {
+    auto& s = Current()->thread->CurrentFrame->State;
+    s.gs_cached = reinterpret_cast<uint64_t>(base);
+    s.fs_cached = reinterpret_cast<uint64_t>(base);
+}
+
+void guest_cpu_abandon(void) {
+    if (self) {
+        self->depth = 0;
+    }
+}
+
+void guest_cpu_thread_end(void) {
+    GuestThread* t = self;
+    if (!t) {
+        return;
+    }
+    {
+        std::lock_guard lock(threads_lock);
+        std::erase(threads, t);
+    }
+    self = nullptr;
+    ctx->DestroyThread(t->thread);
+    munmap(reinterpret_cast<void*>(t->callret_alloc), CallRetAlloc);
+    delete t;
+}
+
+uintptr_t guest_cpu_return_address(uintptr_t native) {
+    (void)native;
+    if (!self || !self->depth) {
+        return 0;
+    }
+    return ReadGuest(self->thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP]);
+}
+
+uintptr_t guest_cpu_stack_pointer(void) {
+    return self && self->depth ? self->thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] : 0;
+}
+
+int guest_cpu_signal_regs(const void* ucontext, GuestRegs* regs) {
+    const auto& m = static_cast<const ucontext_t*>(ucontext)->uc_mcontext;
+    GuestThread* t = self;
+    if (t) {
+        const auto& s = t->thread->CurrentFrame->State;
+        if (ctx->IsAddressInCodeBuffer(t->thread, m.pc)) {
+            std::memcpy(regs->gpr, s.gregs, sizeof(regs->gpr));
+            const auto& config = delegator.GetConfig();
+            for (unsigned i = 0; i < config.SRAGPRCount; ++i) {
+                regs->gpr[i] = m.regs[config.SRAGPRMapping[i]];
+            }
+            regs->rip = ctx->RestoreRIPFromHostPC(t->thread, m.pc);
+            return GUEST_CPU_IN_GUEST;
+        }
+        if (t->depth) {
+            std::memcpy(regs->gpr, s.gregs, sizeof(regs->gpr));
+            regs->rip = ReadGuest(s.gregs[FEXCore::X86State::REG_RSP]);
+            return GUEST_CPU_IN_HOST_CALL;
+        }
+    }
+    std::memset(regs, 0, sizeof(*regs));
+    regs->rip = m.pc;
+    regs->gpr[GUEST_RSP] = m.sp;
+    return 0;
+}
+
+uintptr_t guest_cpu_host_pc(const void* ucontext) {
+    return static_cast<const ucontext_t*>(ucontext)->uc_mcontext.pc;
+}
+
+int guest_cpu_handle_fault(int sig, siginfo_t* info, void* ucontext) {
+    GuestThread* t = self;
+    if (!t) {
+        return 0;
+    }
+    auto* uc = static_cast<ucontext_t*>(ucontext);
+    auto& m = uc->uc_mcontext;
+    const auto address = reinterpret_cast<uintptr_t>(info->si_addr);
+    InternalThreadState* thread = t->thread;
+    if (sig == SIGSEGV) {
+        // Call-return stack overflow or underflow: the stack is only a prediction, start it again.
+        if (address - t->callret_alloc < CallRetAlloc) {
+            m.regs[25] = DefaultCallRet(t);
+            return 1;
+        }
+        // The JIT's code buffer filled up while compiling: FEXCore restarts the compilation.
+        if (thread->JITGuardPage && address - thread->JITGuardPage < FEXCore::Utils::FEX_PAGE_SIZE) {
+            FpsimdRecord* fp = Fpsimd(uc);
+            if (!fp) {
+                return 0;
+            }
+            FEXCore::UncheckedLongJump::ManuallyLoadJumpBuf(thread->RestartJump, thread->JITGuardOverflowArgument, reinterpret_cast<uint64_t*>(m.regs), fp->v,
+                                                            reinterpret_cast<uint64_t*>(&m.pc));
+            return 1;
+        }
+    }
+    // Unaligned atomics of guest code (x86 allows them): FEXCore rewrites the access.
+    if (sig == SIGBUS && info->si_code == BUS_ADRALN && ctx->IsAddressInCodeBuffer(thread, m.pc)) {
+        if (const auto skip = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(thread, unaligned_type, m.pc,
+                                                                                   reinterpret_cast<uint64_t*>(m.regs))) {
+            m.pc += *skip;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int guest_cpu_hook(uintptr_t address, size_t size, GuestHook hook) {
+    if (size < 2) {
+        return 0;
+    }
+    const size_t index = hook_count.load(std::memory_order_relaxed);
+    if (index >= hooks.size()) {
+        return 0;
+    }
+    const long page_size = sysconf(_SC_PAGESIZE);
+    auto* page = reinterpret_cast<void*>(address & ~uintptr_t(page_size - 1));
+    const size_t span = address + 2 - reinterpret_cast<uintptr_t>(page);
+    if (mprotect(page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    hooks[index] = {address, hook};
+    hook_count.store(index + 1, std::memory_order_release);
+    auto* code = reinterpret_cast<unsigned char*>(address);
+    code[0] = 0x0f; // syscall
+    code[1] = 0x05;
+    mprotect(page, span, PROT_READ | PROT_EXEC);
+    InvalidateCode(address, size);
+    return 1;
+}
+
+uint64_t guest_cpu_tsc(void) {
+    uint64_t value;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(value));
+    return value << tsc_shift;
+}
+
+uint64_t guest_cpu_tsc_frequency(void) {
+    uint64_t frequency;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency << tsc_shift;
+}
+} // extern "C"
+
+// ---------------------------------------------------------------------------------------------
+// Ahead-of-time translated guest code (RecompileX `rx`). A translated function F(ctx) runs the
+// x86-64 function natively on a GuestContext: guest memory is addressed directly (guest
+// addresses are host addresses), the caller pushes the return address on the guest stack and
+// the callee pops it, as x86 call/ret do. Calls to targets without a translation go through
+// rx::Dispatch: host stubs run the host function, other guest code runs on the JIT.
+// ---------------------------------------------------------------------------------------------
+#include <dlfcn.h>
+#include "rx/Runtime.hpp"
+
+namespace {
+
+struct NativeModule {
+    rx::GuestFunction (*lookup)(std::uint64_t);
+    const std::uint64_t* base;
+};
+std::vector<NativeModule> native_modules;
+std::atomic<bool> native_enabled{false};
+
+struct NativeThread {
+    rx::GuestContext* ctx = nullptr;
+    unsigned depth = 0;
+};
+thread_local NativeThread native;
+
+rx::GuestContext* NativeContext() {
+    if (!native.ctx) {
+        native.ctx = new rx::GuestContext{};
+        native.ctx->mxcsr = 0x9fc0;
+        native.ctx->x87Control = 0x037f;
+    }
+    return native.ctx;
+}
+
+rx::GuestFunction NativeLookup(uint64_t address) {
+    if (!native_enabled.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    for (const auto& m : native_modules) {
+        if (auto f = m.lookup(address)) {
+            return f;
+        }
+    }
+    return nullptr;
+}
+
+// FEX state <-> native context (registers, vectors, fp control, segment bases).
+void StateToContext(const CPUState& s, rx::GuestContext* c) {
+    std::memcpy(c->gpr, s.gregs, sizeof(c->gpr));
+    for (unsigned i = 0; i < 16; ++i) {
+        std::memcpy(c->vector[i], Xmm(const_cast<CPUState&>(s), i), wide_xmm ? 32 : 16);
+    }
+    c->mxcsr = s.mxcsr;
+    c->x87Control = s.FCW;
+    c->fsBase = s.fs_cached;
+    c->gsBase = s.gs_cached;
+}
+void ContextToState(const rx::GuestContext* c, CPUState& s) {
+    std::memcpy(s.gregs, c->gpr, sizeof(c->gpr));
+    for (unsigned i = 0; i < 16; ++i) {
+        std::memcpy(Xmm(s, i), c->vector[i], wide_xmm ? 32 : 16);
+    }
+    s.mxcsr = c->mxcsr;
+    s.FCW = c->x87Control;
+    s.fs_cached = c->fsBase;
+    s.gs_cached = c->gsBase;
+}
+
+// Runs guest code at `target` on the JIT for a translated caller that has just pushed its return
+// address at ctx rsp; returns with that address popped, like the native callee would.
+void RunOnJit(rx::GuestContext* c, uint64_t target) {
+    GuestThread* t = Current();
+    auto& s = t->thread->CurrentFrame->State;
+    // An outer JIT frame may be suspended in a host call: keep its state (as the fiber code does).
+    alignas(alignof(CPUState)) unsigned char saved[sizeof(CPUState)];
+    std::memcpy(saved, &s, sizeof(CPUState));
+    const uint64_t rsp = c->gpr[rx::Rsp];
+    const uint64_t return_address = *reinterpret_cast<uint64_t*>(rsp);
+    ContextToState(c, s);
+    // ExecuteJITCallback lowers RSP by 16 and stores its return trampoline there: the trampoline
+    // takes the slot of the caller's return address, so the callee sees the same stack.
+    s.gregs[FEXCore::X86State::REG_RSP] = rsp + 16;
+    ++t->depth;
+    ctx->HandleCallback(t->thread, target);
+    --t->depth;
+    StateToContext(s, c); // RSP is now rsp + 8: the callee returned through the trampoline
+    *reinterpret_cast<uint64_t*>(rsp) = return_address;
+    std::memcpy(&s, saved, sizeof(CPUState));
+}
+
+// rx::Dispatch target for host stubs: HostLookup leaves the stub address in ctx->rip.
+void NativeHostCall(rx::GuestContext* c) {
+    const uint64_t offset = c->rip - reinterpret_cast<uintptr_t>(stubs);
+    void* fn = stub_functions[offset / StubSize];
+    if (!fn) {
+        Fatal("native call of an unregistered host stub", c->rip);
+    }
+    HostArgs args;
+    args.x[0] = c->gpr[rx::Rdi];
+    args.x[1] = c->gpr[rx::Rsi];
+    args.x[2] = c->gpr[rx::Rdx];
+    args.x[3] = c->gpr[rx::Rcx];
+    args.x[4] = c->gpr[rx::R8];
+    args.x[5] = c->gpr[rx::R9];
+    const auto* stack = reinterpret_cast<const uint64_t*>(c->gpr[rx::Rsp] + 8);
+    args.x[6] = stack[0];
+    args.x[7] = stack[1];
+    args.stack_count = HostStackSlots - 2;
+    args.stack = stack + 2;
+    for (unsigned i = 0; i < 8; ++i) {
+        std::memcpy(&args.v[i], c->vector[i], sizeof(args.v[i]));
+    }
+    HostResult result;
+    guestcpu_host_call(fn, &args, &result);
+    if (pending_fiber_switch) {
+        Fatal("fiber switch requested from translated code (not supported yet)", c->rip);
+    }
+    c->gpr[rx::Rax] = result.x[0];
+    c->gpr[rx::Rdx] = result.x[1];
+    std::memcpy(c->vector[0], &result.v[0], 16);
+    std::memcpy(c->vector[1], &result.v[1], 16);
+    c->gpr[rx::Rsp] += 8; // the stub's ret
+}
+
+// guest_cpu_call_ex for a translated function.
+uint64_t CallNative(rx::GuestFunction f, unsigned count, const uint64_t* args, unsigned vec_count,
+                    const __uint128_t* vecs, __uint128_t* vec_result) {
+    static constexpr int arg_regs[6] = {rx::Rdi, rx::Rsi, rx::Rdx, rx::Rcx, rx::R8, rx::R9};
+    GuestThread* t = Current();
+    rx::GuestContext* c = NativeContext();
+    // A host function called from translated code may call the guest again: keep the outer
+    // registers (the translated caller reloads some of them from the context afterwards).
+    const rx::GuestContext saved = *c;
+    uintptr_t sp;
+    if (native.depth || t->depth) {
+        const auto& s = t->thread->CurrentFrame->State;
+        const uint64_t outer = native.depth ? c->gpr[rx::Rsp] : s.gregs[FEXCore::X86State::REG_RSP];
+        sp = outer - 128; // below the red zone of the guest code that called the host
+    } else {
+        if (!t->stack_top) {
+            auto* stack = static_cast<unsigned char*>(low_map(DefaultStack, PROT_READ | PROT_WRITE));
+            if (!stack) {
+                Fatal("cannot allocate a guest stack");
+            }
+            t->stack_top = reinterpret_cast<uintptr_t>(stack) + DefaultStack;
+        }
+        sp = t->stack_top - StackHeadroom;
+    }
+    if (!native.depth) {
+        // Segment bases and fp control live in the JIT state (tls.cpp, thread.cpp set them there).
+        const auto& s = t->thread->CurrentFrame->State;
+        c->fsBase = s.fs_cached;
+        c->gsBase = s.gs_cached;
+        c->mxcsr = s.mxcsr;
+        c->x87Control = s.FCW;
+    }
+    const unsigned stack_args = count > 6 ? count - 6 : 0;
+    sp = (sp - stack_args * 8) & ~uintptr_t(15);
+    for (unsigned i = 0; i < stack_args; ++i) {
+        reinterpret_cast<uint64_t*>(sp)[i] = args[6 + i];
+    }
+    sp -= 8;
+    *reinterpret_cast<uint64_t*>(sp) = callback_ret; // never jumped to: the callee returns in C++
+    c->gpr[rx::Rsp] = sp;
+    for (unsigned i = 0; i < count && i < 6; ++i) {
+        c->gpr[arg_regs[i]] = args[i];
+    }
+    c->gpr[rx::Rax] = 0;
+    for (unsigned i = 0; i < vec_count; ++i) {
+        std::memcpy(c->vector[i], &vecs[i], 16);
+    }
+    ++native.depth;
+    f(c);
+    --native.depth;
+    const uint64_t result = c->gpr[rx::Rax];
+    if (vec_result) {
+        std::memcpy(vec_result, c->vector[0], sizeof(*vec_result));
+    }
+    *c = saved;
+    return result;
+}
+
+} // namespace
+
+// Runtime functions the translated code calls (declared in rx/Runtime.hpp, rx/Cpu.hpp).
+#define RX_EXPORT __attribute__((visibility("default")))
+namespace rx {
+RX_EXPORT void RegisterGuestModule(GuestFunction (*lookup)(std::uint64_t), const std::uint64_t* base) {
+    native_modules.push_back({lookup, base});
+}
+RX_EXPORT GuestFunction HostLookup(std::uint64_t address) {
+    const uint64_t offset = address - reinterpret_cast<uintptr_t>(stubs);
+    if (offset < StubBytes && offset % StubSize == 0 && offset != 0) {
+        NativeContext()->rip = address;
+        return &NativeHostCall;
+    }
+    return nullptr;
+}
+RX_EXPORT void UnknownTarget(GuestContext* context, std::uint64_t source, std::uint64_t target) {
+    // Dispatch calls this for guest code without a translation: run it on the JIT, then return
+    // to the translated caller, which reloads the registers from the context.
+    (void)source;
+    RunOnJit(context, target);
+}
+RX_EXPORT GuestContext* CurrentContext() {
+    return NativeContext();
+}
+RX_EXPORT void Unimplemented(GuestContext* context, std::uint64_t address, const char* instruction) {
+    std::fprintf(stderr, "STOP: translated code reached an untranslated instruction '%s' at %#llx (rsp %#llx)\n",
+                 instruction, (unsigned long long)address, (unsigned long long)context->gpr[Rsp]);
+    Fatal("untranslated instruction", address);
+}
+RX_EXPORT void Trap(GuestContext* context, std::uint64_t address) {
+    (void)context;
+    Fatal("guest trap (int3/ud2) in translated code", address);
+}
+RX_EXPORT void DivideError(GuestContext* context, std::uint64_t address) {
+    (void)context;
+    Fatal("guest divide error in translated code", address);
+}
+RX_EXPORT std::uint64_t GuestReadTsc() {
+    return guest_cpu_tsc();
+}
+RX_EXPORT std::uint64_t GuestXgetbv(std::uint32_t index) {
+    return index == 0 ? 0x7 : 0; // x87, SSE and AVX state
+}
+} // namespace rx
+
+long guest_cpu_load_native(const char* path, uintptr_t module_base) {
+    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        std::fprintf(stderr, "guest_cpu: cannot load %s: %s\n", path, dlerror());
+        return -1;
+    }
+    auto* base = static_cast<uint64_t*>(dlsym(handle, "rx_module_base"));
+    auto* lookup = reinterpret_cast<rx::GuestFunction (*)(uint64_t)>(dlsym(handle, "rx_lookup"));
+    if (!base || !lookup) {
+        std::fprintf(stderr, "guest_cpu: %s is not a translated module\n", path);
+        return -1;
+    }
+    *base = module_base;
+    // Count the translated functions: the table is sorted and rx_lookup bisects it.
+    std::fprintf(stderr, "Guest CPU: translated module %s at %#lx\n", path, (unsigned long)module_base);
+    native_enabled.store(std::getenv("SHADPS4_NATIVE") == nullptr || std::getenv("SHADPS4_NATIVE")[0] != '0');
+    return 1;
+}
+
+static void* NativeLookupFn(uintptr_t fn) {
+    return reinterpret_cast<void*>(NativeLookup(fn));
+}
+static uint64_t CallNativeFn(void* f, unsigned count, const uint64_t* args, unsigned vec_count,
+                             const __uint128_t* vecs, __uint128_t* vec_result) {
+    return CallNative(reinterpret_cast<rx::GuestFunction>(f), count, args, vec_count, vecs, vec_result);
+}

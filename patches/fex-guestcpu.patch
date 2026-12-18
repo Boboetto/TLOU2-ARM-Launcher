@@ -1,0 +1,102 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 138d7ffa6..d0ee27a03 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -766,6 +766,7 @@ if (BUILD_THUNKS)
+     BUILD_ALWAYS ON
+     DEPENDS thunkgen)
+ 
++  if (NOT FEX_SKIP_GUEST_THUNKS_32)
+   ExternalProject_Add(guest-libs-32
+     PREFIX guest-libs-32
+     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThunkLibs/GuestLibs"
+@@ -783,6 +784,7 @@ if (BUILD_THUNKS)
+     INSTALL_COMMAND ""
+     BUILD_ALWAYS ON
+     DEPENDS thunkgen)
++  endif()
+ 
+   install(
+     CODE "message(\"-- Installing: guest-libs\")"
+@@ -791,12 +793,14 @@ if (BUILD_THUNKS)
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest)"
+     COMPONENT Runtime)
+ 
++  if (NOT FEX_SKIP_GUEST_THUNKS_32)
+   install(
+     CODE "message(\"-- Installing: guest-libs-32\")"
+     CODE "
+       execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest_32)"
+     COMPONENT Runtime)
++  endif()
+ 
+   add_custom_target(uninstall_guest-libs
+     COMMAND ${CMAKE_COMMAND} "--build" "." "--target" "uninstall"
+@@ -807,7 +811,9 @@ if (BUILD_THUNKS)
+     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest_32)
+ 
+   add_dependencies(uninstall uninstall_guest-libs)
+-  add_dependencies(uninstall uninstall_guest-libs-32)
++  if (NOT FEX_SKIP_GUEST_THUNKS_32)
++    add_dependencies(uninstall uninstall_guest-libs-32)
++  endif()
+ endif()
+ 
+ if (BUILD_STEAM_SUPPORT)
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 345f4d834..f1aa348bb 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -279,6 +279,14 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+   // Reset the guest state
+   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+ 
++  if (Type != RestoreType::TYPE_PAUSE) {
++    // Backport of StonkGuy/FEX#16: a guest rt_sigreturn is itself a syscall, so the dispatcher has set InSyscallInfo to
++    // 0xFFFF (every register spilled). Returning to interrupted JIT code with that stale value makes every SpillSRA until
++    // the next syscall skip all registers, so nested signals / SMC faults see and reload stale callee-saved registers.
++    // Give the interrupted code back the value it had when the signal arrived (0 if it was not in a syscall).
++    Thread->CurrentFrame->InSyscallInfo = Context->InSyscallInfo;
++  }
++
+   if (Context->UContextLocation) {
+     auto Frame = Thread->CurrentFrame;
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index fa6260954..d2a02cb75 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -130,8 +130,8 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // The interrupted code is abandoned and the dispatcher refills every register from the frame.
++    Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -210,8 +210,8 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // The interrupted code is abandoned and the dispatcher refills every register from the frame.
++    Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -289,8 +289,8 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // The interrupted code is abandoned and the dispatcher refills every register from the frame.
++    Frame->InSyscallInfo = 0;
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it

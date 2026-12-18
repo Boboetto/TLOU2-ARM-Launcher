@@ -33,7 +33,7 @@ OUTLOG="$LOG_DIR/run-$STAMP.out.log"
 UNIT="tlou2-game-$STAMP"
 
 busy() {
-  pgrep -f "build-x86_64/shadps4" >/dev/null && { echo "emulator already running"; return 0; }
+  [ -n "$(emu_pids)" ] && { echo "emulator already running"; return 0; }
   pgrep -x "ninja|ld.lld|clang\+\+|clang|cc1plus" >/dev/null && { echo "a build is running"; return 0; }
   return 1
 }
@@ -43,13 +43,29 @@ if [ "$(avail)" -lt 4000 ]; then
   echo "safe-run: only $(avail) MiB available, close something first" >&2; exit 2
 fi
 
+# FEX_BIN=none: a native ARM64 shadPS4 (guest code runs in its embedded FEX), with its
+# libshadguestcpu.so next to the binary.
+if [ "$FEX_BIN" = none ]; then
+  RUNNER=(env LD_LIBRARY_PATH="$(dirname "$SHADPS4_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+else
+  RUNNER=("$FEX_BIN")
+fi
+
+# dma-heap guest memory: enable /dev/dma_heap/system for this session only (one pkexec prompt);
+# game-session.sh undoes it when this script exits, however it exits.
+if [ "${SHADPS4_DMAHEAP:-0}" = 1 ] && [ ! -w /dev/dma_heap/system ]; then
+  coproc SESSION { pkexec "$(cd "$(dirname "$0")" && pwd)/game-session.sh" hold $$ "$(id -un)"; }
+  read -r -t 60 ready <&"${SESSION[0]}" || ready=""
+  [ "$ready" = ready ] || { echo "safe-run: dma_heap session not available, running without it" >&2; export SHADPS4_DMAHEAP=0; }
+fi
+
 log "Starting $UNIT (limit ${LIMIT}s, RAM cap $GAME_MEM_MAX + swap $GAME_SWAP_MAX); logs in $LOG_DIR"
 START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 cd "$HOME/.local/share/shadPS4"
 systemd-run --user --scope --quiet --unit="$UNIT" \
   -p MemoryHigh="$GAME_MEM_HIGH" -p MemoryMax="$GAME_MEM_MAX" -p MemorySwapMax="$GAME_SWAP_MAX" \
   env FEX_ROOTFS="${FEX_ROOTFS:-/usr/share/guestos/fex-mesa}" FEX_X87REDUCEDPRECISION=1 FEX_MULTIBLOCK=0 \
-  "$FEX_BIN" "$SHADPS4_BIN" -g "$GAME_DIR" "$@" >"$OUTLOG" 2>&1 &
+  ${RUNNER[@]+"${RUNNER[@]}"} "$SHADPS4_BIN" -g "$GAME_DIR" "$@" >"$OUTLOG" 2>&1 &
 LAUNCH=$!
 
 stop_game() {
@@ -61,11 +77,25 @@ stop_game() {
 }
 trap 'stop_game "interrupted"; exit 130' INT TERM
 
+# Per-process split: anonymous RAM, shared (guest memfd backing) and GPU buffer objects.
+proc_mem() {
+  local pid; pid=$(emu_pids | head -1); [ -n "$pid" ] || return 0
+  awk '/^RssAnon/{a=$2} /^RssShmem/{s=$2} END{printf "anon=%dM shmem=%dM ", a/1024, s/1024}' "/proc/$pid/status" 2>/dev/null
+  # dma-heap guest memory is not charged to the scope's memory cap: show it separately.
+  for f in /proc/$pid/fdinfo/*; do grep -sq '^exp_name:.*system' "$f" && grep -s '^size:' "$f"; done 2>/dev/null |
+    awk '{t+=$2} END{if (t) printf "dmaheap=%dM ", t/1048576}' 
+  # drm fdinfo repeats per fd of the same client: count each client id once.
+  for f in /proc/$pid/fdinfo/*; do grep -sE '^drm-(client-id|total-memory|resident-memory)' "$f"; done 2>/dev/null |
+    awk '/client-id/{id=$2; next} id!="" && !(id SUBSEP $1 in seen){seen[id SUBSEP $1]=1; v=$2; u=$3;
+         if(u=="KiB")v/=1024; else if(u=="GiB")v*=1024; else if(u=="" )v/=1048576; t[$1]+=v}
+         END{for(k in t){n=k; sub(/^drm-/,"",n); sub(/-memory.*/,"",n); printf "gpu_%s=%dM ", n, t[k]}}'
+}
 low=0; t0=$SECONDS; reason=""
 while kill -0 $LAUNCH 2>/dev/null; do
   sleep 3
   A=$(avail); SW=$(free -m | awk '/Swap/{print $3}')
-  echo "$(date +%T) avail=$A swap=$SW scope=$(( $(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null || echo 0) / 1048576 ))M" >>"$MEMLOG"
+  SC=$(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null); [[ "$SC" =~ ^[0-9]+$ ]] || SC=0
+  echo "$(date +%T) avail=$A swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
   if [ "$A" -lt "$MIN_AVAIL_MB" ]; then low=$((low+1)); else low=0; fi
   if [ $low -ge 2 ]; then reason="low memory (${A} MiB available)"; break; fi
   if [ "$STOP_ON_GPU_HANG" = 1 ] && journalctl -k --since "$START_TS" --no-pager -q 2>/dev/null | grep -q "hangcheck detected gpu lockup"; then
@@ -77,7 +107,7 @@ done
 wait $LAUNCH 2>/dev/null || true
 
 # Make sure nothing of the game is left before anything else (like a build) starts.
-for _ in $(seq 30); do pgrep -f "build-x86_64/shadps4" >/dev/null || break; sleep 1; done
+for _ in $(seq 30); do [ -z "$(emu_pids)" ] && break; sleep 1; done
 pkill -KILL -f "build-x86_64/shadps4" 2>/dev/null || true
 for _ in $(seq 30); do [ "$(avail)" -ge 4000 ] && break; sleep 1; done
 log "Done: ${reason:-game exited by itself}. $(avail) MiB available."

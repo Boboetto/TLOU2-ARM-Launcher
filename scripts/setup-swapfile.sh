@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Adds a disk swap file below ZRAM so heavy games slow down instead of being OOM-killed.
+# (The DMA-BUF system heap is enabled per game session by game-session.sh, not here.)
 # Usage: sudo scripts/setup-swapfile.sh [size, default 12g]
 set -euo pipefail
 SIZE="${1:-12g}"

@@ -15,3 +15,14 @@ export SYSROOT_X86_64
 
 in_box() { distrobox enter "$CONTAINER" -- "$@"; }
 log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+
+# PIDs of running emulators: argv[0] (native) or argv[1] (under FEX) is a shadps4 binary.
+# shadPS4 renames its threads (shadPS4:Main), so pgrep -x misses it, and pgrep -f matches shells.
+emu_pids() {
+  local p a0 a1
+  for p in /proc/[0-9]*; do
+    { IFS= read -r -d '' a0 && IFS= read -r -d '' a1; } <"$p/cmdline" 2>/dev/null || a1=""
+    [ "${a0##*/}" = shadps4 ] || [ "${a1##*/}" = shadps4 ] && echo "${p#/proc/}"
+  done
+  return 0
+}
