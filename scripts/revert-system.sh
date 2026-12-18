@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Undoes every system-level change made by setup-swapfile.sh. Usage: sudo scripts/revert-system.sh
+set -uo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "Run with sudo" >&2; exit 1; }
+FILE=/var/swap/swapfile
+swapoff "$FILE" 2>/dev/null
+sed -i "\|^$FILE |d" /etc/fstab
+rm -f "$FILE"
+[ -d /var/swap ] && { btrfs subvolume delete /var/swap 2>/dev/null || rmdir /var/swap 2>/dev/null; }
+rm -f /etc/sysctl.d/90-tlou2-arm-memory.conf /etc/modprobe.d/90-tlou2-arm-msm.conf
+[ -w /sys/module/msm/parameters/enable_eviction ] && echo 0 > /sys/module/msm/parameters/enable_eviction
+sysctl -q --system || true
+echo "System settings restored (defaults apply fully after a reboot)."

@@ -25,7 +25,16 @@ grep -q "^$FILE " /etc/fstab || echo "$FILE none swap defaults,pri=10,nofail 0 0
 cat > /etc/sysctl.d/90-tlou2-arm-memory.conf <<'SYSCTL'
 vm.swappiness = 150
 vm.page-cluster = 0
-vm.watermark_scale_factor = 125
+vm.watermark_scale_factor = 400
+vm.min_free_kbytes = 262144
 SYSCTL
-sysctl -q --system
+sysctl -q --system || true   # unrelated distro keys may fail
+
+# Optional (MSM_EVICTION=1): let the msm GPU driver swap out idle GPU buffers. Off by default:
+# in testing it did not lower the memory peak of shadPS4.
+if [ "${MSM_EVICTION:-0}" = 1 ] && [ -w /sys/module/msm/parameters/enable_eviction ]; then
+  echo 1 > /sys/module/msm/parameters/enable_eviction
+  echo "options msm enable_eviction=1" > /etc/modprobe.d/90-tlou2-arm-msm.conf
+  echo "msm enable_eviction=$(cat /sys/module/msm/parameters/enable_eviction)"
+fi
 swapon --show
