@@ -911,10 +911,10 @@ index e0c9b530..c6d500b2 100644
      u8* backing_base{};
 diff --git a/src/core/kernel/dmaheap_backing.cpp b/src/core/kernel/dmaheap_backing.cpp
 new file mode 100644
-index 00000000..ecfc5e93
+index 00000000..e4230da6
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.cpp
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,367 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -929,6 +929,8 @@ index 00000000..ecfc5e93
 +#include <map>
 +#include <memory>
 +#include <mutex>
++#include <utility>
++#include <vector>
 +#include <fcntl.h>
 +#include <linux/dma-heap.h>
 +#include <linux/fs.h>
@@ -1029,8 +1031,13 @@ index 00000000..ecfc5e93
 +    return fd;
 +}
 +
++std::vector<std::pair<u64, u64>> changed_views; // ranges whose physical pages changed
++std::atomic<bool> views_changed{false};
++
 +void ForgetViews(u64 addr, u64 size) {
 +    const u64 end = addr + size;
++    changed_views.emplace_back(addr, size);
++    views_changed.store(true, std::memory_order_release);
 +    auto it = views.lower_bound(addr);
 +    if (it != views.begin()) {
 +        --it;
@@ -1135,6 +1142,75 @@ index 00000000..ecfc5e93
 +    return Materialize(phys / ChunkSize);
 +}
 +
++u64 AllocatedChunks() {
++    return allocated_chunks.load(std::memory_order_acquire);
++}
++
++std::vector<std::pair<u64, u64>> TakeChangedViews() {
++    if (!views_changed.load(std::memory_order_acquire)) {
++        return {};
++    }
++    std::scoped_lock lk{lock};
++    views_changed.store(false, std::memory_order_relaxed);
++    return std::exchange(changed_views, {});
++}
++
++bool Translate(u64 virtual_addr, u64 size, u64* phys) {
++    if (!enabled || size == 0) {
++        return false;
++    }
++    std::scoped_lock lk{lock};
++    auto it = views.upper_bound(virtual_addr);
++    if (it == views.begin()) {
++        return false;
++    }
++    --it;
++    const u64 va = it->first;
++    const View& view = it->second;
++    if (virtual_addr + size > va + view.size) {
++        return false;
++    }
++    const u64 p = view.phys + (virtual_addr - va);
++    if (p / ChunkSize != (p + size - 1) / ChunkSize) {
++        return false;
++    }
++    *phys = p;
++    return true;
++}
++
++#ifdef __aarch64__
++static u64 CacheLine() {
++    static const u64 line = [] {
++        u64 ctr;
++        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        return u64{4} << ((ctr >> 16) & 0xf);
++    }();
++    return line;
++}
++#endif
++
++void CleanCache(const void* addr, u64 size) {
++#ifdef __aarch64__
++    const u64 line = CacheLine();
++    const u64 end = reinterpret_cast<u64>(addr) + size;
++    for (u64 a = reinterpret_cast<u64>(addr) & ~(line - 1); a < end; a += line) {
++        asm volatile("dc cvac, %0" ::"r"(a) : "memory");
++    }
++    asm volatile("dsb sy" ::: "memory");
++#endif
++}
++
++void FlushCache(const void* addr, u64 size) {
++#ifdef __aarch64__
++    const u64 line = CacheLine();
++    const u64 end = reinterpret_cast<u64>(addr) + size;
++    for (u64 a = reinterpret_cast<u64>(addr) & ~(line - 1); a < end; a += line) {
++        asm volatile("dc civac, %0" ::"r"(a) : "memory");
++    }
++    asm volatile("dsb sy" ::: "memory");
++#endif
++}
++
 +bool HandleFault(void* fault_address) {
 +    if (!enabled) {
 +        return false;
@@ -1189,6 +1265,17 @@ index 00000000..ecfc5e93
 +bool HandleFault(void*) {
 +    return false;
 +}
++bool Translate(u64, u64, u64*) {
++    return false;
++}
++std::vector<std::pair<u64, u64>> TakeChangedViews() {
++    return {};
++}
++u64 AllocatedChunks() {
++    return 0;
++}
++void CleanCache(const void*, u64) {}
++void FlushCache(const void*, u64) {}
 +int ChunkFd(u64) {
 +    return -1;
 +}
@@ -1197,15 +1284,17 @@ index 00000000..ecfc5e93
 +#endif
 diff --git a/src/core/kernel/dmaheap_backing.h b/src/core/kernel/dmaheap_backing.h
 new file mode 100644
-index 00000000..34ca6dea
+index 00000000..6539d116
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,64 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
++#include <utility>
++#include <vector>
 +#include "common/types.h"
 +
 +namespace Core {
@@ -1245,6 +1334,21 @@ index 00000000..34ca6dea
 +
 +/// dma-buf fd of the chunk holding phys, allocating it if needed (-1 when disabled).
 +int ChunkFd(u64 phys);
++
++/// Physical offset behind guest [virtual_addr, virtual_addr + size) when that range is one
++/// contiguous piece of a single chunk; false otherwise (or when disabled).
++bool Translate(u64 virtual_addr, u64 size, u64* phys);
++
++/// Number of chunks allocated so far (grows when a hole is first touched).
++u64 AllocatedChunks();
++
++/// Guest ranges whose physical pages changed (unmapped or remapped) since the last call.
++std::vector<std::pair<u64, u64>> TakeChangedViews();
++
++/// Writes CPU cache lines of [addr, addr + size) back to memory (before the GPU reads it).
++void CleanCache(const void* addr, u64 size);
++/// Writes back and invalidates (before the CPU reads what the GPU wrote).
++void FlushCache(const void* addr, u64 size);
 +
 +} // namespace DmaHeapBacking
 +} // namespace Core
@@ -3920,6 +4024,40 @@ index 366e7012..3f4f1749 100644
      // For ordered count
      Id emulated_workgroup_id{};
      Id current_counter_var{};
+diff --git a/src/shader_recompiler/frontend/format.cpp b/src/shader_recompiler/frontend/format.cpp
+index 8ef46801..3ed3d1da 100644
+--- a/src/shader_recompiler/frontend/format.cpp
++++ b/src/shader_recompiler/frontend/format.cpp
+@@ -467,13 +467,11 @@ constexpr std::array<InstFormat, 32> InstructionFormatSMRD = {{
+     {},
+     {},
+     // 29 = S_DCACHE_INV_VOL
+-    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 1, 1, ScalarType::Undefined,
+-     ScalarType::Undefined},
++    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 0, ScalarType::Any, ScalarType::Any},
+     // 30 = S_MEMTIME
+     {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 1, ScalarType::Any, ScalarType::Uint64},
+     // 31 = S_DCACHE_INV
+-    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 1, 1, ScalarType::Undefined,
+-     ScalarType::Undefined},
++    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 0, ScalarType::Any, ScalarType::Any},
+ }};
+ 
+ constexpr std::array<InstFormat, 59> InstructionFormatVOP2 = {{
+diff --git a/src/shader_recompiler/frontend/translate/scalar_memory.cpp b/src/shader_recompiler/frontend/translate/scalar_memory.cpp
+index 235ca33f..e2f8302f 100644
+--- a/src/shader_recompiler/frontend/translate/scalar_memory.cpp
++++ b/src/shader_recompiler/frontend/translate/scalar_memory.cpp
+@@ -32,6 +32,9 @@ void Translator::EmitScalarMemory(const GcnInst& inst) {
+         return S_BUFFER_LOAD_DWORD(16, inst);
+     case Opcode::S_MEMTIME:
+         return S_MEMTIME(inst);
++    case Opcode::S_DCACHE_INV:
++        // Scalar data cache invalidate: scalar loads are not cached separately on the host.
++        return;
+     default:
+         LogMissingOpcode(inst);
+     }
 diff --git a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
 index 67d361a8..fbb048fd 100644
 --- a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
@@ -4769,10 +4907,25 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..d27c4e27 100644
+index 1f7ffc05..bbb842c9 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
-@@ -92,6 +92,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+@@ -2,11 +2,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <unistd.h>
+ #include <magic_enum/magic_enum.hpp>
+ #include <xxhash.h>
+ 
+ #include "common/alignment.h"
+ #include "core/debug_state.h"
++#include "core/kernel/dmaheap_backing.h"
+ #include "core/kernel/kernel.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/buffer_cache/buffer.h"
+@@ -92,11 +95,18 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 block_size);
      block_shift = std::bit_width(block_size) - 1;
      blocks_per_arena_page = ARENA_PAGE_SIZE / block_size;
@@ -4780,29 +4933,59 @@ index 1f7ffc05..d27c4e27 100644
      blocks_per_arena_page_shift = ARENA_PAGE_BITS - block_shift;
      arena_memory_type_index =
          FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
-@@ -118,6 +119,7 @@ void BufferCache::TickFrame() {
+                        reqs.memoryTypeBits)
+             .value();
++    arena_memory_type_bits = reqs.memoryTypeBits;
++    // SHADPS4_ZERO_COPY=0 turns it off; needs SHADPS4_DMAHEAP=1 guest memory.
++    const char* zc_env = std::getenv("SHADPS4_ZERO_COPY");
++    zero_copy = Core::DmaHeapBacking::Enabled() && instance.IsDmaBufImportSupported() &&
++                Core::DmaHeapBacking::ChunkSize % block_size == 0 && !(zc_env && zc_env[0] == '0');
++    LOG_INFO(Render, "Zero-copy guest buffers: {}", zero_copy ? "on" : "off");
+ 
+     const u64 bda_pagetable_size =
+         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
+@@ -118,6 +128,14 @@ void BufferCache::TickFrame() {
      if (std::exchange(fault_process_pending, false)) {
          fault_manager->ProcessFaultBuffer();
      }
 +    ReclaimArenaMemory();
++    static auto next_report = std::chrono::steady_clock::now();
++    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
++        next_report = now + std::chrono::seconds(5);
++        LOG_INFO(Render, "GPU memory: arenas {} MiB in {} chunks, zero copy {} MiB ({} chunks imported)",
++                 resident_bytes >> 20, residency_chunks.size(), zero_copy_bytes >> 20,
++                 imported_memories.size());
++    }
  }
  
  void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
-@@ -228,6 +230,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+@@ -228,7 +246,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
      const u64 first_block = device_addr >> block_shift;
      const u64 last_block = (device_addr + size - 1) >> block_shift;
      const auto* arena = GetArena(first_block, last_block);
+-    EnsureResident(arena, first_block, last_block);
 +    if (size >= 128_MB) {
 +        LOG_INFO(Render, "Large buffer binding {:#x} size {} MiB written={} texel={}", device_addr,
 +                 size >> 20, is_written, is_texel_buffer);
 +    }
-     EnsureResident(arena, first_block, last_block);
++    if (is_written && zero_copy &&
++        zero_copy_blocks.Overlaps(first_block, last_block + 1)) {
++        // The GPU will write here: move it off the guest pages (rebound just below), with the
++        // guest's data uploaded again.
++        ForgetZeroCopy(device_addr, size, false);
++        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
++    }
++    // Zero copy only for large buffers the GPU reads (geometry and streaming pools): GPU writes
++    // into guest pages are not coherent with the CPU caches.
++    EnsureResident(arena, first_block, last_block, !is_written && size >= ZERO_COPY_MIN_SIZE);
      if (is_written) {
          texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
-@@ -381,7 +387,200 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+     }
+@@ -381,7 +412,351 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      return new_arena;
  }
  
+-void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
 +void BufferCache::AllocateArenaBlocks(u64 num_blocks, auto&& func) {
 +    // First fit in the existing chunks: memory given back by ReclaimArenaMemory is reused
 +    // before new memory is allocated.
@@ -4851,7 +5034,138 @@ index 1f7ffc05..d27c4e27 100644
 +    }
 +}
 +
++bool BufferCache::ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block) {
++    using namespace Core::DmaHeapBacking;
++    u64 phys;
++    if (!Translate(block << block_shift, block_size, &phys) || (phys % block_size) != 0) {
++        return false;
++    }
++    // SHADPS4_ZERO_COPY=2 (diagnostic): only blocks at the start of their chunk.
++    static const bool chunk_start_only = [] {
++        const char* env = std::getenv("SHADPS4_ZERO_COPY");
++        return env && env[0] == '2';
++    }();
++    if (chunk_start_only && (phys % ChunkSize) != 0) {
++        return false;
++    }
++    const u64 chunk = phys / ChunkSize;
++    auto [it, inserted] = imported_chunks.try_emplace(chunk);
++    if (inserted) {
++        const int fd = ChunkFd(chunk * ChunkSize);
++        const int import_fd = fd >= 0 ? dup(fd) : -1;
++        if (import_fd >= 0) {
++            const auto device = instance.GetDevice();
++            const auto props = device.getMemoryFdPropertiesKHR(
++                vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, import_fd);
++            const u32 bits = props.result == vk::Result::eSuccess
++                                 ? props.value.memoryTypeBits & arena_memory_type_bits
++                                 : 0;
++            const auto type = FindMemoryType(instance.GetMemoryProperties(),
++                                             vk::MemoryPropertyFlagBits::eDeviceLocal, bits);
++            if (type) {
++                const vk::MemoryAllocateFlagsInfo flags_info = {
++                    .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
++                };
++                const vk::ImportMemoryFdInfoKHR import_info = {
++                    .pNext = instance.IsBufferDeviceAddressSupported() ? &flags_info : nullptr,
++                    .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
++                    .fd = import_fd,
++                };
++                const vk::MemoryAllocateInfo alloc_info = {
++                    .pNext = &import_info,
++                    .allocationSize = ChunkSize,
++                    .memoryTypeIndex = *type,
++                };
++                auto result = device.allocateMemory(alloc_info);
++                if (result.result == vk::Result::eSuccess) {
++                    it->second = result.value; // the driver owns import_fd now
++                    imported_memories.insert(static_cast<VkDeviceMemory>(result.value));
++                } else {
++                    close(import_fd);
++                }
++            } else {
++                close(import_fd);
++            }
++            if (!it->second) {
++                static u32 warned = 0;
++                if (warned++ < 4) {
++                    LOG_WARNING(Render, "Zero copy: cannot import guest memory chunk {:#x}",
++                                chunk * ChunkSize);
++                }
++            }
++        }
++    }
++    if (!it->second) {
++        return false;
++    }
++    *memory = it->second;
++    *mem_block = (phys % ChunkSize) >> block_shift;
++    return true;
++}
++
++void BufferCache::SplitZeroCopy(VAddr addr, u64 size, auto&& func) {
++    if (!zero_copy || zero_copy_blocks.Empty()) {
++        func(addr, size, false);
++        return;
++    }
++    const VAddr end = addr + size;
++    const u64 first = addr >> block_shift;
++    const u64 last = ((end - 1) >> block_shift) + 1;
++    const auto clamp = [&](u64 a, u64 b, bool zc) {
++        const VAddr start = std::max<VAddr>(addr, a << block_shift);
++        const VAddr stop = std::min<VAddr>(end, b << block_shift);
++        if (start < stop) {
++            func(start, stop - start, zc);
++        }
++    };
++    zero_copy_blocks.ForEachInRange(first, last, [&](const Interval& iv) {
++        clamp(std::max(first, iv.start), std::min(last, iv.end), true);
++    });
++    zero_copy_blocks.ForEachGap(first, last, [&](u64 a, u64 b) { clamp(a, b, false); });
++}
++
++void BufferCache::ForgetZeroCopy(VAddr addr, u64 size, bool unbind) {
++    if (!zero_copy || zero_copy_blocks.Empty() || size == 0) {
++        return;
++    }
++    const u64 first = addr >> block_shift;
++    const u64 last = ((addr + size - 1) >> block_shift) + 1;
++    boost::container::small_vector<Interval, 8> pieces;
++    zero_copy_blocks.ForEachInRange(first, last, [&](const Interval& iv) {
++        pieces.push_back({std::max(first, iv.start), std::min(last, iv.end)});
++    });
++    const bool has_bda = instance.IsBufferDeviceAddressSupported();
++    for (const Interval& piece : pieces) {
++        // A piece may cross arena pages: unbind page by page.
++        for (u64 b = piece.start; unbind && b < piece.end;) {
++            const u64 page = b >> blocks_per_arena_page_shift;
++            const u64 page_end = std::min(piece.end, (page + 1) << blocks_per_arena_page_shift);
++            const Buffer* arena = address_space[page];
++            if (arena) {
++                BindsForArena(arena)->binds.push_back(vk::SparseMemoryBind{
++                    .resourceOffset = (b << block_shift) - arena->cpu_addr,
++                    .size = (page_end - b) << block_shift,
++                    .memory = vk::DeviceMemory{},
++                    .memoryOffset = 0,
++                });
++            }
++            b = page_end;
++        }
++        if (has_bda && unbind) {
++            runtime.FillBuffer(bda_pagetable_buffer.get(), piece.start * sizeof(vk::DeviceAddress),
++                               (piece.end - piece.start) * sizeof(vk::DeviceAddress), 0u);
++        }
++        resident_ranges.Subtract(piece.start, piece.end);
++        zero_copy_blocks.Subtract(piece.start, piece.end);
++        zero_copy_bytes -= (piece.end - piece.start) << block_shift;
++    }
++    ++residency_epoch;
++}
++
 +void BufferCache::FreeArenaBlocks(vk::DeviceMemory memory, u64 offset, u64 num_blocks) {
++    if (imported_memories.contains(static_cast<VkDeviceMemory>(memory))) {
++        return; // the guest's own pages: nothing to give back
++    }
 +    const auto it = std::ranges::find_if(residency_chunks, [&](const ResidencyChunk& chunk) {
 +        return chunk.memory == memory;
 +    });
@@ -4962,6 +5276,9 @@ index 1f7ffc05..d27c4e27 100644
 +            pieces.push_back(backing.SubRange(start, end));
 +        });
 +        for (const Backing& piece : pieces) {
++            if (imported_memories.contains(static_cast<VkDeviceMemory>(piece.memory))) {
++                continue; // zero copy: costs nothing, stays bound
++            }
 +            const u64 page = piece.start >> blocks_per_arena_page_shift;
 +            const Buffer* arena = address_space[page];
 +            const u64 bytes = (piece.end - piece.start) << block_shift;
@@ -4982,8 +5299,9 @@ index 1f7ffc05..d27c4e27 100644
 +                FreeArenaBlocks(memory, offset, count);
 +            });
 +            resident_bytes -= bytes;
++            resident_ranges.Subtract(piece.start, piece.end);
++            ++residency_epoch;
 +        }
-+        resident_ranges.Subtract(first, last);
 +        // The guest copy is complete: upload it again on the next use.
 +        memory_tracker->MarkRegionAsCpuModified(w << RECLAIM_WINDOW_SHIFT,
 +                                                u64{1} << RECLAIM_WINDOW_SHIFT);
@@ -4994,13 +5312,29 @@ index 1f7ffc05..d27c4e27 100644
 +    }
 +}
 +
- void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
++void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
++                                 bool allow_zero_copy) {
++    if (zero_copy) {
++        // Guest pages remapped since the last call: their old pages must not stay bound.
++        for (const auto& [addr, size] : Core::DmaHeapBacking::TakeChangedViews()) {
++            ForgetZeroCopy(addr, size);
++        }
++    }
++    const u64 epoch = (Core::DmaHeapBacking::AllocatedChunks() << 20) + residency_epoch;
++    if (zero_copy && allow_zero_copy) {
++        auto& scan = hole_scans[first_block];
++        if (scan.first == last_block && scan.second == epoch) {
++            TouchArenaWindows(first_block, last_block);
++            return; // nothing new since the last scan: the remaining gaps are holes
++        }
++        scan = {last_block, epoch};
++    }
 +    TouchArenaWindows(first_block, last_block);
 +
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -394,52 +593,46 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -394,52 +769,96 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      }
  
      const bool has_bda = instance.IsBufferDeviceAddressSupported();
@@ -5040,33 +5374,35 @@ index 1f7ffc05..d27c4e27 100644
 -        });
 -        memory_offset += bind.size;
 +        u64 block = range.start;
-+        AllocateArenaBlocks(range.end - range.start, [&](vk::DeviceMemory memory, u64 mem_block,
-+                                                         u64 count) {
++        bool zero_copy_piece = false;
++        const auto bind_blocks = [&](vk::DeviceMemory memory, u64 mem_block, u64 count) {
 +            Backing backing;
 +            backing.start = block;
 +            backing.end = block + count;
 +            backing.memory = memory;
 +            backing.offset = mem_block;
 +            resident_ranges.Add(backing);
-+
-+            const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
-+                .resourceOffset = (block << block_shift) - arena->cpu_addr,
-+                .size = count << block_shift,
-+                .memory = memory,
-+                .memoryOffset = mem_block << block_shift,
-+            });
-+            resident_bytes += bind.size;
-+            block += count;
  
 -        if (!has_bda) {
 -            continue;
 -        }
 -        for (u32 block = 0; block < bind.size; block += block_size) {
 -            *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
--        }
--        const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
--        copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
--        offset += copy_size;
++            const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
++                .resourceOffset = (block << block_shift) - arena->cpu_addr,
++                .size = count << block_shift,
++                .memory = memory,
++                .memoryOffset = mem_block << block_shift,
++            });
++            if (zero_copy_piece) {
++                // The guest's pages: costs no memory, so it does not count for reclaim.
++                zero_copy_blocks.Add({block, block + count});
++                zero_copy_bytes += bind.size;
++            } else {
++                resident_bytes += bind.size;
++            }
++            block += count;
++
 +            if (!has_bda) {
 +                return;
 +            }
@@ -5076,14 +5412,61 @@ index 1f7ffc05..d27c4e27 100644
 +            const u64 copy_size = count * sizeof(vk::DeviceAddress);
 +            copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
 +            offset += copy_size;
-+        });
++        };
++        const auto is_hole = [&](u64 b) {
++            u64 phys;
++            return Core::DmaHeapBacking::Translate(b << block_shift, block_size, &phys) &&
++                   Core::DmaHeapBacking::IsHole(phys);
++        };
++        while (block < range.end) {
++            vk::DeviceMemory memory;
++            u64 mem_block;
++            if (zero_copy && allow_zero_copy && is_hole(block)) {
++                // Never written: leave it unbound (reads zero), bind it once written.
++                u64 count = 1;
++                while (block + count < range.end && is_hole(block + count)) {
++                    ++count;
++                }
++                block += count;
++                continue;
++            }
++            if (zero_copy && allow_zero_copy && ZeroCopyBlock(block, &memory, &mem_block)) {
++                // Extend over the following blocks backed by the same chunk, contiguously.
++                u64 count = 1;
++                vk::DeviceMemory next_memory;
++                u64 next_block;
++                while (block + count < range.end && mem_block + count < (Core::DmaHeapBacking::ChunkSize >> block_shift) &&
++                       ZeroCopyBlock(block + count, &next_memory, &next_block) &&
++                       next_memory == memory && next_block == mem_block + count) {
++                    ++count;
++                }
++                zero_copy_piece = true;
++                bind_blocks(memory, mem_block, count);
++                continue;
++            }
++            u64 count = 1;
++            if (zero_copy && allow_zero_copy) {
++                vk::DeviceMemory m;
++                u64 mb;
++                while (block + count < range.end && !ZeroCopyBlock(block + count, &m, &mb)) {
++                    ++count;
++                }
++            } else {
++                count = range.end - block;
++            }
++            zero_copy_piece = false;
++            AllocateArenaBlocks(count, bind_blocks);
+         }
+-        const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
+-        copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
+-        offset += copy_size;
      }
 +    LOG_DEBUG(Render, "Arena residency +{} KiB, total {} MiB",
 +              (u64{resident_blocks} << block_shift) >> 10, resident_bytes >> 20);
  
      if (has_bda) {
          staging.Flush();
-@@ -451,11 +644,26 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +870,33 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -5094,7 +5477,13 @@ index 1f7ffc05..d27c4e27 100644
 +        // Guest memory nobody ever wrote is zero: clear the arena on the GPU instead of reading
 +        // it, which would also make the kernel allocate it (a 1.2 GiB GPU-written buffer of
 +        // TLOU Part II doubled its RAM cost that way).
-+        memory->ForEachWrittenRange(addr, size, [&](VAddr part, u64 part_size, bool unwritten) {
++        SplitZeroCopy(addr, size, [&](VAddr zc_addr, u64 zc_size, bool zc) {
++        if (zc) {
++            // The GPU reads the guest's own pages: write the CPU caches back, nothing to copy.
++            Core::DmaHeapBacking::CleanCache(reinterpret_cast<const void*>(zc_addr), zc_size);
++            return;
++        }
++        memory->ForEachWrittenRange(zc_addr, zc_size, [&](VAddr part, u64 part_size, bool unwritten) {
 +            if (unwritten && (part % 4) == 0 && (part_size % 4) == 0) {
 +                runtime.FillBuffer(arena, part - arena->cpu_addr, part_size, 0u);
 +                zero_filled_bytes += part_size;
@@ -5102,6 +5491,7 @@ index 1f7ffc05..d27c4e27 100644
 +            }
 +            copies.emplace_back(total_size_bytes, part, part_size);
 +            total_size_bytes += part_size;
++        });
 +        });
      });
 -    if (!copies.empty()) {
@@ -5113,7 +5503,7 @@ index 1f7ffc05..d27c4e27 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +672,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +905,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
@@ -5163,32 +5553,50 @@ index 1f7ffc05..d27c4e27 100644
      if (is_texel_buffer && !is_written) {
          return SynchronizeMemoryFromImage(arena, device_addr, size);
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index a3ba3cb7..fa5a3122 100644
+index a3ba3cb7..223f8eb0 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
-@@ -3,6 +3,7 @@
+@@ -3,7 +3,10 @@
  
  #pragma once
  
 +#include <chrono>
  #include <deque>
++#include <unordered_map>
++#include <unordered_set>
  #include <boost/container/small_vector.hpp>
  
-@@ -51,8 +52,9 @@ class BufferCache {
+ #include "common/enum.h"
+@@ -51,8 +54,10 @@ class BufferCache {
      static constexpr u64 ARENA_PAGE_BITS = 32;
      static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
      static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
 -    static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
++    static constexpr u64 ZERO_COPY_MIN_SIZE = 16_MB;
 +    static constexpr u64 MIN_BLOCK_SIZE = 64_KB; // 16 KiB made the BDA page table 512 MiB
      static constexpr u64 STREAM_THRESHOLD = 16_KB;
 +    static constexpr u64 MAX_UPLOAD_CHUNK = 64_MB;
  
  public:
      explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-@@ -144,6 +146,19 @@ private:
+@@ -120,6 +125,9 @@ public:
+     /// Mark region as modified from the GPU
+     void MarkRegionAsGpuModified(VAddr addr, size_t size);
  
-     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
++    /// Zero copy: unbinds the guest pages of an unmapped range from the arenas.
++    void ForgetZeroCopy(VAddr addr, u64 size, bool unbind = true);
++
+     /// Synchronizes all buffers needed for DMA.
+     void SynchronizeDmaBuffers();
  
+@@ -142,7 +150,28 @@ private:
+ 
+     const Buffer* GetArena(u64 first_block, u64 last_block);
+ 
+-    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
++    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
++                        bool allow_zero_copy = false);
++
 +    /// Hands out arena memory from shared 64 MiB residency chunks, calling func(memory,
 +    /// offset_in_blocks, num_blocks) for each piece.
 +    void AllocateArenaBlocks(u64 num_blocks, auto&& func);
@@ -5196,16 +5604,22 @@ index a3ba3cb7..fa5a3122 100644
 +    /// Returns blocks of a residency chunk once the GPU is done with them.
 +    void FreeArenaBlocks(vk::DeviceMemory memory, u64 offset, u64 num_blocks);
 +
++    /// Zero copy (dma-heap guest memory): the device memory of the guest pages behind `block`
++    /// and the block offset in it, importing their chunk on first use.
++    bool ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block);
++
++    /// Calls func(addr, size, zero_copy) for the pieces of [addr, addr + size).
++    void SplitZeroCopy(VAddr addr, u64 size, auto&& func);
++
 +    /// Records that the GPU uses these blocks now (arena reclaim ages).
 +    void TouchArenaWindows(u64 first_block, u64 last_block);
 +
 +    /// Gives back arena memory unused for a while once residency exceeds its limit.
 +    void ReclaimArenaMemory();
-+
+ 
      void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
  
-     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
-@@ -186,6 +201,25 @@ private:
+@@ -186,6 +215,37 @@ private:
      };
      IntervalList<Backing> resident_ranges;
  
@@ -5227,6 +5641,18 @@ index a3ba3cb7..fa5a3122 100644
 +    std::array<u64, RECLAIM_EPOCH_RING> epoch_start_tick{};
 +    u16 reclaim_epoch{1};
 +    std::chrono::steady_clock::time_point next_reclaim_epoch{};
++
++    // Zero copy: arena blocks bound to the guest's own dma-heap pages.
++    bool zero_copy{};
++    u32 arena_memory_type_bits{};
++    std::unordered_map<u64, vk::DeviceMemory> imported_chunks; // chunk -> memory (null: failed)
++    std::unordered_set<VkDeviceMemory> imported_memories;
++    IntervalList<Interval> zero_copy_blocks;
++    u64 zero_copy_bytes{};
++    // Holes (never-written guest pages) of zero-copy bindings stay unbound: the GPU reads zero
++    // there. A binding is scanned again only when chunks were allocated or blocks unbound.
++    u64 residency_epoch{};
++    std::unordered_map<u64, std::pair<u64, u64>> hole_scans; // first block -> (last, epoch)
 +
      u32 arena_memory_type_index{};
      u32 block_size{};
@@ -5362,10 +5788,19 @@ index 7b9bd2e1..a7fae0b4 100644
  
      const auto depth_format =
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a7740988..5bc1a292 100644
+index a7740988..10425b73 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
-@@ -661,6 +661,9 @@ void Instance::CreateAllocator() {
+@@ -360,6 +360,8 @@ bool Instance::CreateDevice() {
+     }
+     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
++    external_memory_dma_buf = add_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
++                              add_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+     shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+     if (shader_clock) {
+         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+@@ -661,6 +663,9 @@ void Instance::CreateAllocator() {
                                                    : VmaAllocatorCreateFlags{},
          .physicalDevice = physical_device,
          .device = *device,
@@ -5375,7 +5810,7 @@ index a7740988..5bc1a292 100644
          .pVulkanFunctions = &functions,
          .instance = *instance,
          .vulkanApiVersion = TargetVulkanApiVersion,
-@@ -798,6 +801,15 @@ void Instance::CollectToolingInfo() const {
+@@ -798,6 +803,15 @@ void Instance::CollectToolingInfo() const {
      }
  }
  
@@ -5392,11 +5827,18 @@ index a7740988..5bc1a292 100644
      vk::PhysicalDeviceMemoryBudgetPropertiesEXT memory_budget_props{};
      vk::PhysicalDeviceMemoryProperties2 props = {
 diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
-index 40e27c02..06a069b1 100644
+index 40e27c02..2ae2745a 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.h
 +++ b/src/video_core/renderer_vulkan/vk_instance.h
-@@ -249,7 +249,9 @@ public:
+@@ -247,9 +247,16 @@ public:
+         return vk12_features.bufferDeviceAddress;
+     }
  
++    /// Returns true when dma-bufs can be imported as device memory (zero-copy guest memory).
++    bool IsDmaBufImportSupported() const {
++        return external_memory_dma_buf;
++    }
++
      /// Returns true if the subgroup size can be set to match guest subgroup size
      bool IsSubgroupSize64Supported() const {
 -        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
@@ -5406,7 +5848,7 @@ index 40e27c02..06a069b1 100644
      }
  
      /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
-@@ -352,7 +354,15 @@ public:
+@@ -352,7 +359,15 @@ public:
  
      /// Returns the subgroup size of the selected physical device.
      u32 SubgroupSize() const {
@@ -5423,7 +5865,7 @@ index 40e27c02..06a069b1 100644
      }
  
      /// Returns the maximum size of compute shared memory.
-@@ -471,6 +481,8 @@ public:
+@@ -471,6 +486,8 @@ public:
  
      /// Returns the amount of memory used.
      [[nodiscard]] u64 GetDeviceMemoryUsage() const;
@@ -5432,6 +5874,14 @@ index 40e27c02..06a069b1 100644
  
      /// Returns the total memory budget available to the device.
      [[nodiscard]] u64 GetTotalMemoryBudget() const {
+@@ -527,6 +544,7 @@ private:
+     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
+     TracyVkCtx profiler_context{};
+     u32 queue_family_index{0};
++    bool external_memory_dma_buf{};
+     bool custom_border_color{};
+     bool fragment_shader_barycentric{};
+     bool amd_shader_explicit_vertex_parameter{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 index e54270f7..85b574a1 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
@@ -5513,8 +5963,32 @@ index 3ca3e2de..47e5d253 100644
      }
  }
  
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
+index 0a9b41fe..4388f5e0 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -701,6 +701,19 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
+     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+ 
++    // SHADPS4_AUTO_SCREENSHOT=<seconds>: save the guest output periodically (tests on devices
++    // where the window cannot be captured).
++    static const int auto_shot = [] {
++        const char* env = std::getenv("SHADPS4_AUTO_SCREENSHOT");
++        return env ? std::atoi(env) : 0;
++    }();
++    if (auto_shot > 0) {
++        static auto next_shot = std::chrono::steady_clock::now() + std::chrono::seconds(auto_shot);
++        if (const auto now = std::chrono::steady_clock::now(); now >= next_shot) {
++            next_shot = now + std::chrono::seconds(auto_shot);
++            VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
++        }
++    }
+     const u32 capture_game_only_count = VideoCore::ConsumeGameOnlyScreenshotRequests();
+     std::optional<ScreenshotReadback> pending_screenshot;
+ 
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..57c28527 100644
+index 1c8a5123..7df767c5 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,11 @@
@@ -5695,6 +6169,18 @@ index 1c8a5123..57c28527 100644
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
              } else {
                  if (size != vsharp.GetSize()) {
+@@ -1416,7 +1550,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+ 
+ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+     buffer_cache.InvalidateMemory(addr, size);
+-    liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
++    liverpool->SendCommand<true>([this, addr, size] {
++        texture_cache.UnmapMemory(addr, size);
++        buffer_cache.ForgetZeroCopy(addr, size);
++    });
+     {
+         std::scoped_lock lock{mapped_ranges_mutex};
+         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
 diff --git a/src/video_core/renderer_vulkan/vk_runtime.cpp b/src/video_core/renderer_vulkan/vk_runtime.cpp
 index e6feb7be..7ef8ebbd 100644
 --- a/src/video_core/renderer_vulkan/vk_runtime.cpp
@@ -5716,7 +6202,7 @@ index e6feb7be..7ef8ebbd 100644
          }
      } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
 diff --git a/src/video_core/texture_cache/image.cpp b/src/video_core/texture_cache/image.cpp
-index b8247abb..c8b6f1cb 100644
+index b8247abb..94bba0d0 100644
 --- a/src/video_core/texture_cache/image.cpp
 +++ b/src/video_core/texture_cache/image.cpp
 @@ -1,6 +1,8 @@
@@ -5728,7 +6214,17 @@ index b8247abb..c8b6f1cb 100644
  #include <memory>
  #include "common/alignment.h"
  #include "common/assert.h"
-@@ -125,10 +127,24 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
+@@ -120,15 +122,32 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
+                                      &allocation, &alloc_info);
+     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+         alloc_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+-        LOG_WARNING(Render_Vulkan, "Allocating image of size {} bytes over budget.",
+-                    alloc_info.size);
++        LOG_WARNING(Render_Vulkan,
++                    "Allocating image over budget: {}x{}x{} layers {} mips {} samples {} format {}",
++                    image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth,
++                    image_ci.arrayLayers, image_ci.mipLevels, u32(image_ci.samples),
++                    vk::to_string(image_ci.format));
          result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
                                  &alloc_info);
      }
@@ -5754,7 +6250,7 @@ index b8247abb..c8b6f1cb 100644
  
  Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index 03484d6d..39b6ae50 100644
+index 03484d6d..c0bae106 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
 @@ -1,6 +1,8 @@
@@ -5802,7 +6298,7 @@ index 03484d6d..39b6ae50 100644
  }
  
  TextureCache::~TextureCache() = default;
-@@ -963,6 +994,11 @@ void TextureCache::RegisterImage(ImageId image_id) {
+@@ -963,6 +994,31 @@ void TextureCache::RegisterImage(ImageId image_id) {
      image.flags |= ImageFlagBits::Registered;
      image.memory_usage_counter = &total_used_memory;
      total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
@@ -5810,11 +6306,31 @@ index 03484d6d..39b6ae50 100644
 +        last_logged_mib = total_used_memory >> 20;
 +        LOG_INFO(Render, "Texture cache memory {} MiB", last_logged_mib);
 +        instance.LogMemoryBreakdown("texture");
++        // What the cache holds: GPU-written images (render targets, storage), compressed
++        // images uploaded from guest memory, other uploaded images.
++        u64 gpu_bytes = 0, block_bytes = 0, other_bytes = 0, count = 0, big = 0;
++        image_lru_cache.ForEachItemBelow(u64{1} << 62, [&](Image& img) {
++            const u64 size = Common::AlignUp(img.SizeBytes(), 1024);
++            ++count;
++            big += size >= 16_MB;
++            if (img.HasGpuValidData()) {
++                gpu_bytes += size;
++            } else if (img.info.props.is_block) {
++                block_bytes += size;
++            } else {
++                other_bytes += size;
++            }
++            return false;
++        });
++        LOG_INFO(Render,
++                 "Texture cache: {} images ({} >= 16 MiB): GPU-written {} MiB, compressed "
++                 "uploads {} MiB, other uploads {} MiB",
++                 count, big, gpu_bytes >> 20, block_bytes >> 20, other_bytes >> 20);
 +    }
      image_lru_cache.Insert(image, gc_tick);
      const auto& info = image.info;
      ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
-@@ -1114,9 +1150,12 @@ void TextureCache::GarbageCollectImages() {
+@@ -1114,9 +1170,12 @@ void TextureCache::GarbageCollectImages() {
      const auto configure = [&](bool allow_aggressive) {
          pressured = memory_usage >= pressure_gc_memory;
          aggresive = allow_aggressive && memory_usage >= critical_gc_memory;

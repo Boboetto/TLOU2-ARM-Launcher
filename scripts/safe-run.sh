@@ -70,6 +70,10 @@ LAUNCH=$!
 
 stop_game() {
   echo "$(date +%T) WATCHDOG: $1" | tee -a "$MEMLOG"
+  case "$1" in
+    low\ memory*) # no time for a clean exit
+      systemctl --user kill --signal=KILL "$UNIT.scope" 2>/dev/null; return 0 ;;
+  esac
   systemctl --user kill --signal=TERM "$UNIT.scope" 2>/dev/null
   for _ in $(seq 20); do kill -0 $LAUNCH 2>/dev/null || return 0; sleep 1; done
   echo "$(date +%T) WATCHDOG: still alive, SIGKILL" | tee -a "$MEMLOG"
@@ -92,7 +96,15 @@ proc_mem() {
 }
 low=0; t0=$SECONDS; reason=""
 while kill -0 $LAUNCH 2>/dev/null; do
-  sleep 3
+  # Fast check every 0.5 s: dma-heap and GPU memory escape the cgroup cap, so a sudden spike
+  # must stop the game before the kernel runs out of memory.
+  crit=0
+  for _ in 1 2 3 4 5 6; do
+    sleep 0.5
+    A=$(avail)
+    if [ "$A" -lt $((MIN_AVAIL_MB * 3 / 2)) ]; then crit=1; break; fi
+  done
+  if [ $crit = 1 ]; then reason="low memory (${A} MiB available)"; break; fi
   A=$(avail); SW=$(free -m | awk '/Swap/{print $3}')
   SC=$(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null); [[ "$SC" =~ ^[0-9]+$ ]] || SC=0
   echo "$(date +%T) avail=$A swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
