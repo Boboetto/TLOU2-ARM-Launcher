@@ -1680,7 +1680,7 @@ index 5476742c..eb58070d 100644
      __builtin_unreachable();
  }
 diff --git a/src/core/kernel/kernel.h b/src/core/kernel/kernel.h
-index 26f62cd4..ad808726 100644
+index 26f62cd4..b4bffb6d 100644
 --- a/src/core/kernel/kernel.h
 +++ b/src/core/kernel/kernel.h
 @@ -11,6 +11,7 @@
@@ -1691,12 +1691,18 @@ index 26f62cd4..ad808726 100644
  #include "common/types.h"
  #include "core/kernel/address_space.h"
  #include "core/kernel/blockpool.h"
-@@ -126,6 +127,40 @@ public:
+@@ -126,6 +127,46 @@ public:
  
      void CopySparseMemory(VAddr source, u8* dest, u64 size);
  
 +    /// Calls func(addr, size, unwritten) over a guest range: unwritten parts are backed by
 +    /// never-written memory (zero) or not mapped, so their contents need not be read.
++    /// True when the guest page holding addr is mapped to physical memory.
++    bool HasBacking(VAddr addr) {
++        const auto* entry = impl.BackingPages().find(addr >> AddressSpace::Traits::PAGE_BITS);
++        return entry && *entry;
++    }
++
 +    void ForEachWrittenRange(VAddr addr, u64 size, auto&& func) {
 +        const auto& pages = impl.BackingPages();
 +        u8* const base = impl.BackingBase();
@@ -1733,7 +1739,7 @@ index 26f62cd4..ad808726 100644
                                     bool use_extended_mem2);
  
 diff --git a/src/core/kernel/self.cpp b/src/core/kernel/self.cpp
-index dfddf4dc..a4d0d45c 100644
+index dfddf4dc..ea1a1a8a 100644
 --- a/src/core/kernel/self.cpp
 +++ b/src/core/kernel/self.cpp
 @@ -14,6 +14,10 @@
@@ -1747,7 +1753,62 @@ index dfddf4dc..a4d0d45c 100644
  #include "core/libraries/kernel/kernel.h"
  #include "core/loader/dwarf.h"
  
-@@ -681,6 +685,14 @@ KernelError ExecSelfImgact(Proc& process, const std::filesystem::path& path, Exe
+@@ -21,6 +25,44 @@
+ 
+ namespace Core {
+ 
++/// TLOU2 (CUSA10249 eboot): Naughty Dog's static memory map, a table of 0x20-byte entries
++/// {u32 id, u32 pad, u64 size, u64 alignment, const char* name} copied at boot into the
++/// allocator. SHADPS4_TLOU2_POOLS="id=MiB,..." (ids in hex, e.g. "a8=1024" for
++/// ALLOCATION_TEXTURE) resizes pools in the loaded image only - the game files are untouched.
++static void ApplyTlou2PoolOverrides(u64 relocbase) {
++    const char* env = std::getenv("SHADPS4_TLOU2_POOLS");
++    if (!env || !env[0]) {
++        return;
++    }
++    constexpr u64 TableVaddr = 0x2e80330;
++    constexpr u32 TableEntries = 0x18c0 / 0x20;
++    auto* table = reinterpret_cast<u8*>(relocbase + TableVaddr);
++    const auto id_at = [&](u32 i) { return *reinterpret_cast<u32*>(table + i * 0x20); };
++    const auto size_at = [&](u32 i) { return reinterpret_cast<u64*>(table + i * 0x20 + 8); };
++    // Signature: entry 0 is id 1 with 10 MiB, entry 1 id 2 (APP_CPU_LARGE_PAGE) 2274 MiB.
++    if (id_at(0) != 1 || *size_at(0) != 0xa00000 || id_at(1) != 2 || *size_at(1) != 0x8e200000) {
++        LOG_WARNING(Core_Linker, "SHADPS4_TLOU2_POOLS: memory map table not found, ignored");
++        return;
++    }
++    for (const char* p = env; *p;) {
++        char* end;
++        const u32 id = static_cast<u32>(std::strtoul(p, &end, 16));
++        if (*end != '=') {
++            break;
++        }
++        const u64 mib = std::strtoull(end + 1, &end, 10);
++        for (u32 i = 0; i < TableEntries; ++i) {
++            if (id_at(i) == id && *size_at(i) != 0) {
++                LOG_INFO(Core_Linker, "TLOU2 pool {:#x}: {} MiB -> {} MiB", id,
++                         *size_at(i) >> 20, mib);
++                *size_at(i) = mib << 20;
++                break;
++            }
++        }
++        p = *end == ',' ? end + 1 : end;
++    }
++}
++
+ static u64 GetAlignedSize(const elf_program_header& phdr) {
+     return Common::AlignUp(phdr.p_memsz, GUEST_PAGE_SIZE);
+ }
+@@ -653,6 +695,9 @@ static KernelError LoadSelfImage(Image& obj, SelfImageKind kind, bool wire = fal
+     }
+     SelfPatches::ApplyPatches(obj.name, use_static_patching, executable_segments, function_starts);
+ #endif
++    if constexpr (std::is_same_v<Image, ExecImageParams>) {
++        ApplyTlou2PoolOverrides(obj.relocbase);
++    }
+     if (const KernelError error = ProtectFinalSegments(*obj.memory, obj.elf, obj.relocbase);
+         error != KernelError::Ok) {
+         unmap_image();
+@@ -681,6 +726,14 @@ KernelError ExecSelfImgact(Proc& process, const std::filesystem::path& path, Exe
          return error;
      }
  
@@ -2770,18 +2831,70 @@ index de6c3cdf..590e1fbf 100644
  struct OrbisCoredumpStopInfoCpu {
      void* thread;
 diff --git a/src/core/libraries/kernel/memory.cpp b/src/core/libraries/kernel/memory.cpp
-index 2328b74e..edc9e0c8 100644
+index 2328b74e..4b71106a 100644
 --- a/src/core/libraries/kernel/memory.cpp
 +++ b/src/core/libraries/kernel/memory.cpp
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  #include "common/logging/log.h"
  #include "common/singleton.h"
  #include "core/file_sys/devices/blockpool_device.h"
 +#include "core/kernel/dmaheap_backing.h"
++#include "core/guest_cpu/guest_cpu.h"
  #include "core/file_sys/devices/dmem_device.h"
  #include "core/file_sys/fs.h"
  #include "core/kernel/dynlib.h"
-@@ -868,7 +869,10 @@ s32 PS4_SYSV_ABI sceKernelReleaseFlexibleMemory(void* addr, u64 len) {
+@@ -73,6 +75,8 @@ s32 PS4_SYSV_ABI sceKernelEnableDmemAliasing() {
+     return ORBIS_OK;
+ }
+ 
++static void LogGuestCallers(const char* what, u64 len);
++
+ s32 PS4_SYSV_ABI sceKernelAllocateDirectMemory(PAddr search_start, PAddr search_end, u64 size,
+                                                u64 alignment, s32 memory_type, PAddr* out_addr) {
+     auto allocate_args = Core::Devices::DmemDevice::AllocateMemoryArgs{
+@@ -195,8 +199,33 @@ s32 PS4_SYSV_ABI sceKernelReserveVirtualRange(VAddr* addr, u64 len, s32 flags, u
+ s32 PS4_SYSV_ABI sceKernelMapDirectMemory2(VAddr* addr, u64 len, s32 type, s32 prot, s32 flags,
+                                            s64 phys_addr, u64 alignment);
+ 
++#ifdef ARCH_ARM64
++/// Reverse engineering aid: guest return addresses (words on the guest stack that point into the
++/// executable) of a large memory request, to find where the game sizes its pools.
++static void LogGuestCallers(const char* what, u64 len) {
++    if (len < 256_MB) {
++        return;
++    }
++    const auto* sp = reinterpret_cast<const u64*>(guest_cpu_stack_pointer());
++    if (!sp) {
++        return;
++    }
++    std::string callers;
++    for (int i = 0, n = 0; i < 512 && n < 12; ++i) {
++        if (sp[i] >= 0x400000 && sp[i] < 0x10000000) {
++            callers += fmt::format(" {:#x}", sp[i]);
++            ++n;
++        }
++    }
++    LOG_INFO(Kernel_Vmm, "{} {:#x} ({} MiB) guest callers:{}", what, len, len >> 20, callers);
++}
++#else
++static void LogGuestCallers(const char*, u64) {}
++#endif
++
+ static s32 MapDirectMemoryImpl(s32 pool_id, VAddr* addr, u64 len, s32 prot, s32 flags,
+                                s64 phys_addr, u64 alignment) {
++    LogGuestCallers("MapDirectMemory", len);
+     LOG_INFO(Kernel_Vmm,
+              "pool_id = {}, in_addr = {:#x}, len = {:#x}, prot = {:#x}, flags = {:#x}, "
+              "phys_addr = {:#x}, alignment = {:#x}",
+@@ -382,6 +411,7 @@ s32 PS4_SYSV_ABI sceKernelMapNamedSystemFlexibleMemory(VAddr* addr, u64 len, s32
+ 
+ s32 PS4_SYSV_ABI sceKernelMapNamedFlexibleMemory(VAddr* addr, u64 len, s32 prot, s32 flags,
+                                                  const char* name) {
++    LogGuestCallers("MapFlexibleMemory", len);
+     LOG_INFO(Kernel_Vmm, "in_addr = {:#x}, len = {:#x}, prot = {:#x}, flags = {:#x}, name ='{}'",
+              *addr, len, prot, flags, name);
+ 
+@@ -868,7 +898,10 @@ s32 PS4_SYSV_ABI sceKernelReleaseFlexibleMemory(void* addr, u64 len) {
          return ORBIS_KERNEL_ERROR_EINVAL;
      }
  #else
@@ -5294,7 +5407,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..8d4356c8 100644
+index 1f7ffc05..2252959f 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -2,11 +2,14 @@
@@ -5818,7 +5931,7 @@ index 1f7ffc05..8d4356c8 100644
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -394,51 +866,114 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -394,51 +866,130 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      }
  
      const bool has_bda = instance.IsBufferDeviceAddressSupported();
@@ -5899,8 +6012,13 @@ index 1f7ffc05..8d4356c8 100644
 +        };
 +        const auto is_hole = [&](u64 b) {
 +            u64 phys;
-+            return Core::DmaHeapBacking::Translate(b << block_shift, block_size, &phys) &&
-+                   Core::DmaHeapBacking::IsHole(phys);
++            if (Core::DmaHeapBacking::Translate(b << block_shift, block_size, &phys)) {
++                return Core::DmaHeapBacking::IsHole(phys);
++            }
++            // Not guest memory at all (a garbage-sized descriptor reaching past the mappings:
++            // 2.2 GiB of arena was allocated that way): nothing to read, leave it unbound.
++            return !memory->HasBacking(b << block_shift) &&
++                   !memory->HasBacking((b << block_shift) + block_size - 1);
 +        };
 +        while (block < range.end) {
 +            vk::DeviceMemory memory;
@@ -5945,6 +6063,17 @@ index 1f7ffc05..8d4356c8 100644
 +                count = range.end - block;
 +            }
 +            zero_copy_piece = false;
++            // Safety cap: one binding may not take more than 512 MiB of new arena memory (the
++            // rest stays unbound, reading zero) - a bad descriptor must not exhaust the RAM.
++            constexpr u64 MaxArenaPerCall = 512_MB;
++            if (resident_bytes - resident_before + (count << block_shift) > MaxArenaPerCall) {
++                static u32 warned = 0;
++                if (warned++ < 8) {
++                    LOG_WARNING(Render, "Arena cap: {:#x}..{:#x} left unbound past 512 MiB",
++                                first_block << block_shift, (last_block + 1) << block_shift);
++                }
++                break;
++            }
 +            AllocateArenaBlocks(count, bind_blocks);
          }
 -        for (u32 block = 0; block < bind.size; block += block_size) {
@@ -5967,7 +6096,7 @@ index 1f7ffc05..8d4356c8 100644
      }
  
      if (has_bda) {
-@@ -451,11 +986,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +1002,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -6005,7 +6134,7 @@ index 1f7ffc05..8d4356c8 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +1022,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +1038,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
