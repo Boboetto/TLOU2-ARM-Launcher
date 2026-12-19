@@ -926,10 +926,10 @@ index e0c9b530..c6d500b2 100644
      u8* backing_base{};
 diff --git a/src/core/kernel/dmaheap_backing.cpp b/src/core/kernel/dmaheap_backing.cpp
 new file mode 100644
-index 00000000..e4230da6
+index 00000000..6f7c50ba
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.cpp
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,579 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -947,6 +947,8 @@ index 00000000..e4230da6
 +#include <utility>
 +#include <vector>
 +#include <fcntl.h>
++#include <drm/drm.h>
++#include <drm/msm_drm.h>
 +#include <linux/dma-heap.h>
 +#include <linux/fs.h>
 +#include <sys/ioctl.h>
@@ -972,6 +974,12 @@ index 00000000..e4230da6
 +u64 num_chunks = 0;
 +std::unique_ptr<std::atomic<int>[]> chunk_fds;
 +std::atomic<u64> allocated_chunks{0};
++std::atomic<u64> noncoherent_chunks{0};
++bool coherent_mode = false;
++int drm_fd = -1;
++std::unique_ptr<std::atomic<u8>[]> chunk_flags; // ChunkCoherent | ChunkNeedsOffset
++constexpr u8 ChunkCoherent = 1;
++constexpr u8 ChunkNeedsOffset = 2; // some view maps it from inside: no msm buffer
 +std::mutex lock;
 +std::map<u64, View> views; // guest virtual start -> view of physical memory
 +
@@ -1004,6 +1012,32 @@ index 00000000..e4230da6
 +}
 +
 +/// Allocates chunk c and swaps every placeholder view of it for the real memory. Needs lock.
++bool last_alloc_coherent = false;
++
++/// A cache-coherent msm buffer of one chunk, as a dma-buf fd (-1 on failure). Only syscalls:
++/// safe in the SIGBUS handler.
++int AllocCoherent() {
++    last_alloc_coherent = false;
++    drm_msm_gem_new req{};
++    req.size = ChunkSize;
++    req.flags = MSM_BO_CACHED_COHERENT;
++    if (ioctl(drm_fd, DRM_IOCTL_MSM_GEM_NEW, &req) != 0) {
++        return -1;
++    }
++    drm_prime_handle prime{};
++    prime.handle = req.handle;
++    prime.flags = DRM_CLOEXEC | DRM_RDWR;
++    const int ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
++    drm_gem_close close_req{};
++    close_req.handle = req.handle;
++    ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &close_req); // the dma-buf keeps it alive
++    if (ret != 0) {
++        return -1;
++    }
++    last_alloc_coherent = true;
++    return prime.fd;
++}
++
 +int Materialize(u64 c) {
 +    if (const int fd = chunk_fds[c].load(std::memory_order_acquire); fd >= 0) {
 +        return fd;
@@ -1019,14 +1053,26 @@ index 00000000..e4230da6
 +                     (max_chunks * ChunkSize) >> 20);
 +        return -1;
 +    }
-+    dma_heap_allocation_data alloc{};
-+    alloc.len = ChunkSize;
-+    alloc.fd_flags = O_RDWR | O_CLOEXEC;
-+    if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) != 0) {
-+        LOG_CRITICAL(Kernel_Vmm, "dma-heap chunk allocation failed: {}", strerror(errno));
-+        return -1;
++    int fd = -1;
++    const bool coherent =
++        coherent_mode && !(chunk_flags[c].load(std::memory_order_relaxed) & ChunkNeedsOffset);
++    if (coherent) {
++        fd = AllocCoherent();
 +    }
-+    const int fd = static_cast<int>(alloc.fd);
++    if (fd < 0) {
++        dma_heap_allocation_data alloc{};
++        alloc.len = ChunkSize;
++        alloc.fd_flags = O_RDWR | O_CLOEXEC;
++        if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) != 0) {
++            LOG_CRITICAL(Kernel_Vmm, "dma-heap chunk allocation failed: {}", strerror(errno));
++            return -1;
++        }
++        fd = static_cast<int>(alloc.fd);
++    }
++    chunk_flags[c].fetch_or(fd >= 0 && coherent && last_alloc_coherent ? ChunkCoherent : 0);
++    if (!(chunk_flags[c].load() & ChunkCoherent)) {
++        noncoherent_chunks.fetch_add(1);
++    }
 +    const u64 chunk_start = c * ChunkSize;
 +    const u64 chunk_end = chunk_start + ChunkSize;
 +    MapFixed(reinterpret_cast<u64>(window) + chunk_start, ChunkSize, PROT_READ | PROT_WRITE, fd,
@@ -1079,8 +1125,22 @@ index 00000000..e4230da6
 +
 +bool Init(u64 backing_size) {
 +    const char* env = std::getenv("SHADPS4_DMAHEAP");
-+    if (!env || env[0] != '1') {
++    if (!env || (env[0] != '1' && env[0] != '2')) {
 +        return false;
++    }
++    if (env[0] == '2') {
++        drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++        coherent_mode = drm_fd >= 0;
++        if (coherent_mode) {
++            // Probe: the kernel refuses CACHED_COHERENT where the GPU is not I/O coherent.
++            const int probe = AllocCoherent();
++            coherent_mode = probe >= 0;
++            if (probe >= 0) {
++                close(probe);
++            }
++        }
++        LOG_INFO(Kernel_Vmm, "Coherent GPU guest memory (msm cached-coherent buffers): {}",
++                 coherent_mode ? "on" : "unavailable, using dma-heap");
 +    }
 +    heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
 +    if (heap_fd < 0) {
@@ -1093,8 +1153,10 @@ index 00000000..e4230da6
 +    ASSERT_MSG(placeholder_fd >= 0 && procmaps_fd >= 0, "dma-heap backing setup failed");
 +    num_chunks = (backing_size + ChunkSize - 1) / ChunkSize;
 +    chunk_fds = std::make_unique<std::atomic<int>[]>(num_chunks);
++    chunk_flags = std::make_unique<std::atomic<u8>[]>(num_chunks);
 +    for (u64 i = 0; i < num_chunks; ++i) {
 +        chunk_fds[i].store(-1, std::memory_order_relaxed);
++        chunk_flags[i].store(0, std::memory_order_relaxed);
 +    }
 +    // One fd per chunk: lift the soft limit to the hard one.
 +    rlimit rl{};
@@ -1120,9 +1182,65 @@ index 00000000..e4230da6
 +    return window;
 +}
 +
++/// Moves coherent chunk c to a dma-heap buffer (copying it), for a view that maps it from
++/// inside, which msm buffers cannot do. Needs lock.
++static void Demote(u64 c) {
++    dma_heap_allocation_data alloc{};
++    alloc.len = ChunkSize;
++    alloc.fd_flags = O_RDWR | O_CLOEXEC;
++    ASSERT_MSG(ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) == 0, "dma-heap allocation failed: {}",
++               strerror(errno));
++    const int fd = static_cast<int>(alloc.fd);
++    const u64 chunk_start = c * ChunkSize;
++    void* tmp = mmap(nullptr, ChunkSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    ASSERT(tmp != MAP_FAILED);
++    std::memcpy(tmp, window + chunk_start, ChunkSize);
++    munmap(tmp, ChunkSize);
++    MapFixed(reinterpret_cast<u64>(window) + chunk_start, ChunkSize, PROT_READ | PROT_WRITE, fd,
++             0);
++    for (const auto& [va, view] : views) {
++        const u64 start = std::max(view.phys, chunk_start);
++        const u64 end = std::min(view.phys + view.size, chunk_start + ChunkSize);
++        if (start < end) {
++            Replace(va + (start - view.phys), end - start, fd, start - chunk_start);
++            changed_views.emplace_back(va + (start - view.phys), end - start);
++        }
++    }
++    views_changed.store(true, std::memory_order_release);
++    // The old buffer stays open: the GPU may still have it imported.
++    chunk_fds[c].store(fd, std::memory_order_release);
++    chunk_flags[c].store(ChunkNeedsOffset, std::memory_order_release);
++    noncoherent_chunks.fetch_add(1);
++    static u32 logged = 0;
++    if (logged++ < 16) {
++        LOG_INFO(Kernel_Vmm, "Coherent chunk {:#x} moved to dma-heap (mapped from inside)",
++                 chunk_start);
++    }
++}
++
 +void Map(u64 virtual_addr, u64 phys, u64 size, int prot) {
 +    std::scoped_lock lk{lock};
 +    ForgetViews(virtual_addr, size);
++    if (coherent_mode) {
++        // A chunk mapped from inside cannot be an msm buffer. A chunk only partly covered by
++        // this view will likely be mapped from inside next (flexible memory is handed out in
++        // small consecutive pieces): keep it out of msm before it is allocated, since moving
++        // an allocated chunk races with threads writing to it.
++        const u64 first = phys / ChunkSize;
++        const u64 last = (phys + size - 1) / ChunkSize;
++        for (const u64 c : {first, last}) {
++            const bool partial = (c == first && phys % ChunkSize != 0) ||
++                                 (c == last && (phys + size) % ChunkSize != 0);
++            if (!partial) {
++                continue;
++            }
++            if (c == first && phys % ChunkSize != 0 &&
++                (chunk_flags[c].load() & ChunkCoherent)) {
++                Demote(c);
++            }
++            chunk_flags[c].fetch_or(ChunkNeedsOffset);
++        }
++    }
 +    views.emplace(virtual_addr, View{size, phys});
 +    for (u64 done = 0; done < size;) {
 +        const u64 p = phys + done;
@@ -1159,6 +1277,84 @@ index 00000000..e4230da6
 +
 +u64 AllocatedChunks() {
 +    return allocated_chunks.load(std::memory_order_acquire);
++}
++
++bool IsCoherent(u64 phys) {
++    const u64 c = phys / ChunkSize;
++    return enabled && c < num_chunks &&
++           (chunk_flags[c].load(std::memory_order_acquire) & ChunkCoherent) != 0;
++}
++
++u64 NonCoherentChunks() {
++    return noncoherent_chunks.load(std::memory_order_acquire);
++}
++
++void CleanCacheIfNeeded(const void* addr, u64 size) {
++    if (!coherent_mode) {
++        CleanCache(addr, size);
++        return;
++    }
++    if (noncoherent_chunks.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++    // Clean only the pieces whose chunk is not coherent.
++    const u64 start = reinterpret_cast<u64>(addr);
++    const u64 end = start + size;
++    std::vector<std::pair<u64, u64>> dirty;
++    {
++        std::scoped_lock lk{lock};
++        auto it = views.upper_bound(start);
++        if (it != views.begin()) {
++            --it;
++        }
++        for (; it != views.end() && it->first < end; ++it) {
++            const u64 va = it->first;
++            const View& view = it->second;
++            u64 cur = std::max(start, va);
++            const u64 view_end = std::min(end, va + view.size);
++            while (cur < view_end) {
++                const u64 phys = view.phys + (cur - va);
++                const u64 next = std::min(view_end, cur + (ChunkSize - phys % ChunkSize));
++                if (!(chunk_flags[phys / ChunkSize].load(std::memory_order_relaxed) &
++                      ChunkCoherent)) {
++                    dirty.emplace_back(cur, next - cur);
++                }
++                cur = next;
++            }
++        }
++    }
++    for (const auto& [a, n] : dirty) {
++        CleanCache(reinterpret_cast<const void*>(a), n);
++    }
++}
++
++bool CoherentMode() {
++    return coherent_mode;
++}
++
++int CurrentChunkFd(u64 phys) {
++    const u64 c = phys / ChunkSize;
++    return enabled && c < num_chunks ? chunk_fds[c].load(std::memory_order_acquire) : -1;
++}
++
++std::vector<std::pair<u64, u64>> UsageByRegion() {
++    std::map<u64, u64> regions;
++    std::scoped_lock lk{lock};
++    for (const auto& [va, view] : views) {
++        // Count each allocated chunk under the first guest page that maps it.
++        for (u64 off = 0; off < view.size;) {
++            const u64 phys = view.phys + off;
++            const u64 c = phys / ChunkSize;
++            const u64 piece = std::min(view.size - off, ChunkSize - phys % ChunkSize);
++            if (c < num_chunks && chunk_fds[c].load(std::memory_order_relaxed) >= 0) {
++                regions[(va + off) >> 28 << 28] += piece;
++            }
++            off += piece;
++        }
++    }
++    std::vector<std::pair<u64, u64>> out(regions.begin(), regions.end());
++    std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.second > b.second; });
++    return out;
 +}
 +
 +std::vector<std::pair<u64, u64>> TakeChangedViews() {
@@ -1277,6 +1473,22 @@ index 00000000..e4230da6
 +bool IsHole(u64) {
 +    return false;
 +}
++std::vector<std::pair<u64, u64>> UsageByRegion() {
++    return {};
++}
++bool IsCoherent(u64) {
++    return false;
++}
++u64 NonCoherentChunks() {
++    return 0;
++}
++void CleanCacheIfNeeded(const void*, u64) {}
++bool CoherentMode() {
++    return false;
++}
++int CurrentChunkFd(u64) {
++    return -1;
++}
 +bool HandleFault(void*) {
 +    return false;
 +}
@@ -1299,10 +1511,10 @@ index 00000000..e4230da6
 +#endif
 diff --git a/src/core/kernel/dmaheap_backing.h b/src/core/kernel/dmaheap_backing.h
 new file mode 100644
-index 00000000..6539d116
+index 00000000..ab05853c
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,88 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1324,9 +1536,18 @@ index 00000000..6539d116
 +/// every view of it, keeping the protection each piece has at that moment.
 +///
 +/// Linux only; enabled with SHADPS4_DMAHEAP=1 when /dev/dma_heap/system can be opened.
++///
++/// NOT WORKING (kept for reference): msm also ignores the offset when it faults pages of a
++/// mapping split by mprotect (it counts from the start of the piece), and the guest page tracking
++/// splits mappings all the time, so the guest reads wrong pages (TLOU Part II crashes at boot).
++/// SHADPS4_DMAHEAP=2 allocates the chunks from the msm GPU driver as cache-coherent buffers
++/// (MSM_BO_CACHED_COHERENT, exported as dma-bufs): the GPU snoops the CPU caches, so it can read
++/// and write the guest's own pages with no copy and no cache maintenance. msm maps a dma-buf from
++/// its first page whatever the offset asked, so a chunk some view maps from inside falls back to
++/// a dma-heap buffer (not coherent).
 +namespace DmaHeapBacking {
 +
-+static constexpr u64 ChunkSize = 2ull << 20;
++static constexpr u64 ChunkSize = 1ull << 20; // guest direct memory maps are 1 MiB aligned
 +
 +/// Opens the heap if enabled. Returns false (and changes nothing) otherwise.
 +bool Init(u64 backing_size);
@@ -1357,11 +1578,26 @@ index 00000000..6539d116
 +/// Number of chunks allocated so far (grows when a hole is first touched).
 +u64 AllocatedChunks();
 +
++/// True when the chunk holding phys is allocated and coherent with the CPU caches.
++bool IsCoherent(u64 phys);
++/// Allocated chunks that are not coherent (CPU caches must be maintained for them).
++u64 NonCoherentChunks();
++/// Coherent mode (SHADPS4_DMAHEAP=2) is active.
++bool CoherentMode();
++/// fd of the chunk holding phys right now, without allocating (-1 for a hole). It changes when
++/// a coherent chunk is moved to dma-heap.
++int CurrentChunkFd(u64 phys);
++
++/// Allocated bytes per 256 MiB guest region, as (region start, bytes), largest first.
++std::vector<std::pair<u64, u64>> UsageByRegion();
++
 +/// Guest ranges whose physical pages changed (unmapped or remapped) since the last call.
 +std::vector<std::pair<u64, u64>> TakeChangedViews();
 +
 +/// Writes CPU cache lines of [addr, addr + size) back to memory (before the GPU reads it).
 +void CleanCache(const void* addr, u64 size);
++/// CleanCache for the parts of [addr, addr + size) not in coherent chunks.
++void CleanCacheIfNeeded(const void* addr, u64 size);
 +/// Writes back and invalidates (before the CPU reads what the GPU wrote).
 +void FlushCache(const void* addr, u64 size);
 +
@@ -4594,6 +4830,23 @@ index 67d361a8..fbb048fd 100644
 -} // namespace Shader
 -
 -#endif
+diff --git a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+index dfd6eb29..7fcf8e0e 100644
+--- a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+@@ -286,7 +286,11 @@ void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
+         if (!source) {
+             continue;
+         }
+-        ASSERT(IsSharpSource(source));
++        // Only buffer-loaded dwords need flagging; a dword computed in the shader (a patched
++        // sharp field, seen in TLOU Part II level shaders) has nothing to mark.
++        if (!IsSharpSource(source)) {
++            continue;
++        }
+         if (source->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+             auto flags = source->Flags<IR::BufferInstInfo>();
+             flags.sharp_source.Assign(1u);
 diff --git a/src/shader_recompiler/ir/passes/srt.h b/src/shader_recompiler/ir/passes/srt.h
 index 918b832e..39918610 100644
 --- a/src/shader_recompiler/ir/passes/srt.h
@@ -5041,7 +5294,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..bbb842c9 100644
+index 1f7ffc05..8d4356c8 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -2,11 +2,14 @@
@@ -5078,7 +5331,7 @@ index 1f7ffc05..bbb842c9 100644
  
      const u64 bda_pagetable_size =
          (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
-@@ -118,6 +128,14 @@ void BufferCache::TickFrame() {
+@@ -118,6 +128,42 @@ void BufferCache::TickFrame() {
      if (std::exchange(fault_process_pending, false)) {
          fault_manager->ProcessFaultBuffer();
      }
@@ -5089,11 +5342,39 @@ index 1f7ffc05..bbb842c9 100644
 +        LOG_INFO(Render, "GPU memory: arenas {} MiB in {} chunks, zero copy {} MiB ({} chunks imported)",
 +                 resident_bytes >> 20, residency_chunks.size(), zero_copy_bytes >> 20,
 +                 imported_memories.size());
++        static u32 detail = 0;
++        if (++detail % 3 == 0) {
++            // Where the memory goes, per 256 MiB guest region: guest RAM (dma-heap) and GPU copy.
++            std::map<u64, u64> gpu;
++            resident_ranges.ForEachInRange(0, u64{1} << (40 - block_shift), [&](const Backing& r) {
++                for (u64 b = r.start; b < r.end;) {
++                    const u64 region = (b << block_shift) >> 28 << 28;
++                    const u64 next = std::min<u64>(r.end, ((region + (1ULL << 28)) >> block_shift));
++                    gpu[region] += (next - b) << block_shift;
++                    b = next;
++                }
++            });
++            std::string line;
++            int n = 0;
++            for (const auto& [region, bytes] : Core::DmaHeapBacking::UsageByRegion()) {
++                if (n++ == 10) {
++                    break;
++                }
++                line += fmt::format(" {:#x}:{}/{}", region, bytes >> 20, gpu[region] >> 20);
++                gpu.erase(region);
++            }
++            for (const auto& [region, bytes] : gpu) {
++                if (bytes >= 32_MB) {
++                    line += fmt::format(" {:#x}:-/{}", region, bytes >> 20);
++                }
++            }
++            LOG_INFO(Render, "Memory by region (guest MiB/GPU MiB):{}", line);
++        }
 +    }
  }
  
  void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
-@@ -228,7 +246,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+@@ -228,7 +274,60 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
      const u64 first_block = device_addr >> block_shift;
      const u64 last_block = (device_addr + size - 1) >> block_shift;
      const auto* arena = GetArena(first_block, last_block);
@@ -5102,7 +5383,27 @@ index 1f7ffc05..bbb842c9 100644
 +        LOG_INFO(Render, "Large buffer binding {:#x} size {} MiB written={} texel={}", device_addr,
 +                 size >> 20, is_written, is_texel_buffer);
 +    }
-+    if (is_written && zero_copy &&
++    // SHADPS4_COHERENT_WRITE=0: coherent memory for GPU reads only (written ranges use arenas).
++    static const bool coherent = Core::DmaHeapBacking::CoherentMode() && [] {
++        const char* env = std::getenv("SHADPS4_COHERENT_WRITE");
++        return !(env && env[0] == '0');
++    }();
++    if (is_written && zero_copy && coherent) {
++        // Coherent guest memory: only the few non-coherent chunks bound for reading must move.
++        if (noncoherent_zc_blocks.Overlaps(first_block, last_block + 1)) {
++            std::vector<std::pair<u64, u64>> pieces;
++            noncoherent_zc_blocks.ForEachInRange(first_block, last_block + 1,
++                                                 [&](const Interval& iv) {
++                const u64 a = std::max(first_block, iv.start);
++                const u64 b = std::min(last_block + 1, iv.end);
++                pieces.emplace_back(a << block_shift, (b - a) << block_shift);
++            });
++            for (const auto& [addr, bytes] : pieces) {
++                ForgetZeroCopy(addr, bytes, false);
++                memory_tracker->MarkRegionAsCpuModified(addr, bytes);
++            }
++        }
++    } else if (is_written && zero_copy &&
 +        zero_copy_blocks.Overlaps(first_block, last_block + 1)) {
 +        // The GPU will write here: move it off the guest pages (rebound just below), with the
 +        // guest's data uploaded again.
@@ -5110,12 +5411,32 @@ index 1f7ffc05..bbb842c9 100644
 +        memory_tracker->MarkRegionAsCpuModified(device_addr, size);
 +    }
 +    // Zero copy only for large buffers the GPU reads (geometry and streaming pools): GPU writes
-+    // into guest pages are not coherent with the CPU caches.
-+    EnsureResident(arena, first_block, last_block, !is_written && size >= ZERO_COPY_MIN_SIZE);
++    // into guest pages are not coherent with the CPU caches, and a CPU line written back over a
++    // line the GPU wrote corrupts game data (tested: TLOU Part II reads null pointers).
++    // SHADPS4_SPARSE_WRITTEN=1 (experiment): also leave never-written guest pages of large
++    // GPU-written bindings unbound. TLOU Part II binds a whole 1222 MiB pool as a written texel
++    // buffer while the CPU touched only 64 MiB of it; GPU writes to unbound pages are dropped.
++    static const bool sparse_written = [] {
++        const char* env = std::getenv("SHADPS4_SPARSE_WRITTEN");
++        return env && env[0] == '1';
++    }();
++    if (coherent && zero_copy) {
++        // The GPU works on the guest's own pages, written or not. Never-written pages read by
++        // the GPU stay unbound (zero); pages it writes are allocated.
++        EnsureResident(arena, first_block, last_block, true, !is_written, is_written);
++    } else {
++        // SHADPS4_ZERO_COPY_MIN_KB: smallest GPU-read binding served from the guest's pages.
++        static const u64 zc_min = [] {
++            const char* env = std::getenv("SHADPS4_ZERO_COPY_MIN_KB");
++            return env && env[0] ? std::strtoull(env, nullptr, 10) << 10 : ZERO_COPY_MIN_SIZE;
++        }();
++        EnsureResident(arena, first_block, last_block, !is_written && size >= zc_min,
++                       sparse_written && is_written && size >= ZERO_COPY_MIN_SIZE, is_written);
++    }
      if (is_written) {
          texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
      }
-@@ -381,7 +412,351 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+@@ -381,7 +480,380 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      return new_arena;
  }
  
@@ -5168,7 +5489,8 @@ index 1f7ffc05..bbb842c9 100644
 +    }
 +}
 +
-+bool BufferCache::ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block) {
++bool BufferCache::ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block,
++                                bool written) {
 +    using namespace Core::DmaHeapBacking;
 +    u64 phys;
 +    if (!Translate(block << block_shift, block_size, &phys) || (phys % block_size) != 0) {
@@ -5184,8 +5506,14 @@ index 1f7ffc05..bbb842c9 100644
 +    }
 +    const u64 chunk = phys / ChunkSize;
 +    auto [it, inserted] = imported_chunks.try_emplace(chunk);
++    if (!inserted && it->second.fd != CurrentChunkFd(phys)) {
++        // The chunk was moved to other memory: import the new one (the old import stays alive).
++        it->second = {};
++        inserted = true;
++    }
 +    if (inserted) {
 +        const int fd = ChunkFd(chunk * ChunkSize);
++        it->second.fd = fd;
 +        const int import_fd = fd >= 0 ? dup(fd) : -1;
 +        if (import_fd >= 0) {
 +            const auto device = instance.GetDevice();
@@ -5194,8 +5522,18 @@ index 1f7ffc05..bbb842c9 100644
 +            const u32 bits = props.result == vk::Result::eSuccess
 +                                 ? props.value.memoryTypeBits & arena_memory_type_bits
 +                                 : 0;
-+            const auto type = FindMemoryType(instance.GetMemoryProperties(),
-+                                             vk::MemoryPropertyFlagBits::eDeviceLocal, bits);
++            // Coherent chunks: the host-cached coherent type matches the buffer's own caching.
++            auto type = IsCoherent(phys)
++                            ? FindMemoryType(instance.GetMemoryProperties(),
++                                             vk::MemoryPropertyFlagBits::eDeviceLocal |
++                                                 vk::MemoryPropertyFlagBits::eHostCached |
++                                                 vk::MemoryPropertyFlagBits::eHostCoherent,
++                                             bits)
++                            : std::nullopt;
++            if (!type) {
++                type = FindMemoryType(instance.GetMemoryProperties(),
++                                      vk::MemoryPropertyFlagBits::eDeviceLocal, bits);
++            }
 +            if (type) {
 +                const vk::MemoryAllocateFlagsInfo flags_info = {
 +                    .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
@@ -5212,15 +5550,18 @@ index 1f7ffc05..bbb842c9 100644
 +                };
 +                auto result = device.allocateMemory(alloc_info);
 +                if (result.result == vk::Result::eSuccess) {
-+                    it->second = result.value; // the driver owns import_fd now
++                    it->second.memory = result.value; // the driver owns import_fd now
 +                    imported_memories.insert(static_cast<VkDeviceMemory>(result.value));
++                    if (IsCoherent(phys)) {
++                        coherent_memories.insert(static_cast<VkDeviceMemory>(result.value));
++                    }
 +                } else {
 +                    close(import_fd);
 +                }
 +            } else {
 +                close(import_fd);
 +            }
-+            if (!it->second) {
++            if (!it->second.memory) {
 +                static u32 warned = 0;
 +                if (warned++ < 4) {
 +                    LOG_WARNING(Render, "Zero copy: cannot import guest memory chunk {:#x}",
@@ -5229,10 +5570,14 @@ index 1f7ffc05..bbb842c9 100644
 +            }
 +        }
 +    }
-+    if (!it->second) {
++    if (!it->second.memory) {
 +        return false;
 +    }
-+    *memory = it->second;
++    // The GPU may write only where it shares the CPU caches.
++    if (written && !IsCoherent(phys)) {
++        return false;
++    }
++    *memory = it->second.memory;
 +    *mem_block = (phys % ChunkSize) >> block_shift;
 +    return true;
 +}
@@ -5291,6 +5636,7 @@ index 1f7ffc05..bbb842c9 100644
 +        }
 +        resident_ranges.Subtract(piece.start, piece.end);
 +        zero_copy_blocks.Subtract(piece.start, piece.end);
++        noncoherent_zc_blocks.Subtract(piece.start, piece.end);
 +        zero_copy_bytes -= (piece.end - piece.start) << block_shift;
 +    }
 +    ++residency_epoch;
@@ -5447,7 +5793,10 @@ index 1f7ffc05..bbb842c9 100644
 +}
 +
 +void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
-+                                 bool allow_zero_copy) {
++                                 bool allow_zero_copy, bool skip_holes, bool written) {
++    // Pages the GPU only reads stay unbound until written (they read zero); pages it writes
++    // must exist.
++    skip_holes = zero_copy && (skip_holes || (allow_zero_copy && !written));
 +    if (zero_copy) {
 +        // Guest pages remapped since the last call: their old pages must not stay bound.
 +        for (const auto& [addr, size] : Core::DmaHeapBacking::TakeChangedViews()) {
@@ -5455,7 +5804,7 @@ index 1f7ffc05..bbb842c9 100644
 +        }
 +    }
 +    const u64 epoch = (Core::DmaHeapBacking::AllocatedChunks() << 20) + residency_epoch;
-+    if (zero_copy && allow_zero_copy) {
++    if (skip_holes) {
 +        auto& scan = hole_scans[first_block];
 +        if (scan.first == last_block && scan.second == epoch) {
 +            TouchArenaWindows(first_block, last_block);
@@ -5465,10 +5814,11 @@ index 1f7ffc05..bbb842c9 100644
 +    }
 +    TouchArenaWindows(first_block, last_block);
 +
++    const u64 resident_before = resident_bytes;
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -394,52 +769,96 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -394,51 +866,114 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      }
  
      const bool has_bda = instance.IsBufferDeviceAddressSupported();
@@ -5519,9 +5869,6 @@ index 1f7ffc05..bbb842c9 100644
  
 -        if (!has_bda) {
 -            continue;
--        }
--        for (u32 block = 0; block < bind.size; block += block_size) {
--            *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
 +            const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
 +                .resourceOffset = (block << block_shift) - arena->cpu_addr,
 +                .size = count << block_shift,
@@ -5531,6 +5878,9 @@ index 1f7ffc05..bbb842c9 100644
 +            if (zero_copy_piece) {
 +                // The guest's pages: costs no memory, so it does not count for reclaim.
 +                zero_copy_blocks.Add({block, block + count});
++                if (!coherent_memories.contains(static_cast<VkDeviceMemory>(memory))) {
++                    noncoherent_zc_blocks.Add({block, block + count});
++                }
 +                zero_copy_bytes += bind.size;
 +            } else {
 +                resident_bytes += bind.size;
@@ -5555,7 +5905,7 @@ index 1f7ffc05..bbb842c9 100644
 +        while (block < range.end) {
 +            vk::DeviceMemory memory;
 +            u64 mem_block;
-+            if (zero_copy && allow_zero_copy && is_hole(block)) {
++            if (skip_holes && is_hole(block)) {
 +                // Never written: leave it unbound (reads zero), bind it once written.
 +                u64 count = 1;
 +                while (block + count < range.end && is_hole(block + count)) {
@@ -5564,13 +5914,14 @@ index 1f7ffc05..bbb842c9 100644
 +                block += count;
 +                continue;
 +            }
-+            if (zero_copy && allow_zero_copy && ZeroCopyBlock(block, &memory, &mem_block)) {
++            if (zero_copy && allow_zero_copy &&
++                ZeroCopyBlock(block, &memory, &mem_block, written)) {
 +                // Extend over the following blocks backed by the same chunk, contiguously.
 +                u64 count = 1;
 +                vk::DeviceMemory next_memory;
 +                u64 next_block;
 +                while (block + count < range.end && mem_block + count < (Core::DmaHeapBacking::ChunkSize >> block_shift) &&
-+                       ZeroCopyBlock(block + count, &next_memory, &next_block) &&
++                       ZeroCopyBlock(block + count, &next_memory, &next_block, written) &&
 +                       next_memory == memory && next_block == mem_block + count) {
 +                    ++count;
 +                }
@@ -5582,7 +5933,12 @@ index 1f7ffc05..bbb842c9 100644
 +            if (zero_copy && allow_zero_copy) {
 +                vk::DeviceMemory m;
 +                u64 mb;
-+                while (block + count < range.end && !ZeroCopyBlock(block + count, &m, &mb)) {
++                while (block + count < range.end &&
++                       !ZeroCopyBlock(block + count, &m, &mb, written)) {
++                    ++count;
++                }
++            } else if (skip_holes) {
++                while (block + count < range.end && !is_hole(block + count)) {
 +                    ++count;
 +                }
 +            } else {
@@ -5591,16 +5947,27 @@ index 1f7ffc05..bbb842c9 100644
 +            zero_copy_piece = false;
 +            AllocateArenaBlocks(count, bind_blocks);
          }
+-        for (u32 block = 0; block < bind.size; block += block_size) {
+-            *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
++    }
++    LOG_DEBUG(Render, "Arena residency +{} KiB, total {} MiB",
++              (u64{resident_blocks} << block_shift) >> 10, resident_bytes >> 20);
++    if (const u64 added = resident_bytes - resident_before; added >= 32_MB) {
++        static u32 logged = 0;
++        if (logged++ < 40) {
++            LOG_INFO(Render,
++                     "Arena +{} MiB for {:#x}..{:#x} (zero copy allowed {}, skip holes {}, "
++                     "written {})",
++                     added >> 20, first_block << block_shift, (last_block + 1) << block_shift,
++                     allow_zero_copy, skip_holes, written);
+         }
 -        const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
 -        copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
 -        offset += copy_size;
      }
-+    LOG_DEBUG(Render, "Arena residency +{} KiB, total {} MiB",
-+              (u64{resident_blocks} << block_shift) >> 10, resident_bytes >> 20);
  
      if (has_bda) {
-         staging.Flush();
-@@ -451,11 +870,33 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +986,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -5614,7 +5981,8 @@ index 1f7ffc05..bbb842c9 100644
 +        SplitZeroCopy(addr, size, [&](VAddr zc_addr, u64 zc_size, bool zc) {
 +        if (zc) {
 +            // The GPU reads the guest's own pages: write the CPU caches back, nothing to copy.
-+            Core::DmaHeapBacking::CleanCache(reinterpret_cast<const void*>(zc_addr), zc_size);
++            Core::DmaHeapBacking::CleanCacheIfNeeded(reinterpret_cast<const void*>(zc_addr),
++                                                     zc_size);
 +            return;
 +        }
 +        memory->ForEachWrittenRange(zc_addr, zc_size, [&](VAddr part, u64 part_size, bool unwritten) {
@@ -5637,7 +6005,7 @@ index 1f7ffc05..bbb842c9 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +905,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +1022,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
@@ -5687,7 +6055,7 @@ index 1f7ffc05..bbb842c9 100644
      if (is_texel_buffer && !is_written) {
          return SynchronizeMemoryFromImage(arena, device_addr, size);
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index a3ba3cb7..223f8eb0 100644
+index a3ba3cb7..5d2a28ec 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
 @@ -3,7 +3,10 @@
@@ -5723,13 +6091,14 @@ index a3ba3cb7..223f8eb0 100644
      /// Synchronizes all buffers needed for DMA.
      void SynchronizeDmaBuffers();
  
-@@ -142,7 +150,28 @@ private:
+@@ -142,7 +150,30 @@ private:
  
      const Buffer* GetArena(u64 first_block, u64 last_block);
  
 -    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 +    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
-+                        bool allow_zero_copy = false);
++                        bool allow_zero_copy = false, bool skip_holes = false,
++                        bool written = false);
 +
 +    /// Hands out arena memory from shared 64 MiB residency chunks, calling func(memory,
 +    /// offset_in_blocks, num_blocks) for each piece.
@@ -5740,7 +6109,8 @@ index a3ba3cb7..223f8eb0 100644
 +
 +    /// Zero copy (dma-heap guest memory): the device memory of the guest pages behind `block`
 +    /// and the block offset in it, importing their chunk on first use.
-+    bool ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block);
++    bool ZeroCopyBlock(u64 block, vk::DeviceMemory* memory, u64* mem_block,
++                       bool written = false);
 +
 +    /// Calls func(addr, size, zero_copy) for the pieces of [addr, addr + size).
 +    void SplitZeroCopy(VAddr addr, u64 size, auto&& func);
@@ -5753,7 +6123,7 @@ index a3ba3cb7..223f8eb0 100644
  
      void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
  
-@@ -186,6 +215,37 @@ private:
+@@ -186,6 +217,43 @@ private:
      };
      IntervalList<Backing> resident_ranges;
  
@@ -5779,7 +6149,13 @@ index a3ba3cb7..223f8eb0 100644
 +    // Zero copy: arena blocks bound to the guest's own dma-heap pages.
 +    bool zero_copy{};
 +    u32 arena_memory_type_bits{};
-+    std::unordered_map<u64, vk::DeviceMemory> imported_chunks; // chunk -> memory (null: failed)
++    struct ImportedChunk {
++        int fd = -1; // backing fd it was imported from (changes if the chunk is moved)
++        vk::DeviceMemory memory;
++    };
++    IntervalList<Interval> noncoherent_zc_blocks; // zero-copy blocks the GPU may only read
++    std::unordered_set<VkDeviceMemory> coherent_memories; // imports of coherent chunks
++    std::unordered_map<u64, ImportedChunk> imported_chunks; // chunk -> memory (null: failed)
 +    std::unordered_set<VkDeviceMemory> imported_memories;
 +    IntervalList<Interval> zero_copy_blocks;
 +    u64 zero_copy_bytes{};
@@ -5906,6 +6282,24 @@ index 91f2136e..dc41cf16 100644
      [[nodiscard]] bool IsOpened() const {
          return opened;
      }
+diff --git a/src/video_core/page_manager.cpp b/src/video_core/page_manager.cpp
+index 1ef5e448..e64e06b7 100644
+--- a/src/video_core/page_manager.cpp
++++ b/src/video_core/page_manager.cpp
+@@ -432,8 +432,11 @@ struct SignalImpl : public PageManager::Impl {
+         RENDERER_TRACE;
+         auto* memory = Core::Memory::Instance();
+         auto& impl = memory->GetAddressSpace();
+-        ASSERT_MSG(perms != Core::MemoryPermission::Write,
+-                   "Attempted to protect region as write-only which is not a valid permission");
++        // Read-protected (GPU-modified, precise readbacks) but still writable cannot be
++        // expressed: take every access, the fault handler sorts reads from writes.
++        if (perms == Core::MemoryPermission::Write) {
++            perms = Core::MemoryPermission::None;
++        }
+         impl.Protect(address, size, perms);
+     }
+ 
 diff --git a/src/video_core/renderer_vulkan/liverpool_to_vk.h b/src/video_core/renderer_vulkan/liverpool_to_vk.h
 index 6f9260f3..fcc21e57 100644
 --- a/src/video_core/renderer_vulkan/liverpool_to_vk.h

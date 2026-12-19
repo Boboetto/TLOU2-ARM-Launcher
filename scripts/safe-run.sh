@@ -86,13 +86,24 @@ proc_mem() {
   local pid; pid=$(emu_pids | head -1); [ -n "$pid" ] || return 0
   awk '/^RssAnon/{a=$2} /^RssShmem/{s=$2} END{printf "anon=%dM shmem=%dM ", a/1024, s/1024}' "/proc/$pid/status" 2>/dev/null
   # dma-heap guest memory is not charged to the scope's memory cap: show it separately.
-  for f in /proc/$pid/fdinfo/*; do grep -sq '^exp_name:.*system' "$f" && grep -s '^size:' "$f"; done 2>/dev/null |
-    awk '{t+=$2} END{if (t) printf "dmaheap=%dM ", t/1048576}' 
-  # drm fdinfo repeats per fd of the same client: count each client id once.
-  for f in /proc/$pid/fdinfo/*; do grep -sE '^drm-(client-id|total-memory|resident-memory)' "$f"; done 2>/dev/null |
-    awk '/client-id/{id=$2; next} id!="" && !(id SUBSEP $1 in seen){seen[id SUBSEP $1]=1; v=$2; u=$3;
-         if(u=="KiB")v/=1024; else if(u=="GiB")v*=1024; else if(u=="" )v/=1048576; t[$1]+=v}
-         END{for(k in t){n=k; sub(/^drm-/,"",n); sub(/-memory.*/,"",n); printf "gpu_%s=%dM ", n, t[k]}}'
+  # One awk over all fdinfo files (thousands of dma-buf fds: one process per file took ~20 s,
+  # during which the memory checks stalled). drm fdinfo repeats per fd of the same client:
+  # count each client id once.
+  timeout 5 awk '
+    FNR==1 {size=0; heap=0; id=""}
+    /^size:/ {size=$2}
+    /^exp_name:.*system/ {heap=1}
+    /^drm-client-id:/ {id=$2}
+    /^drm-(total|resident)-memory:/ && id!="" && !((id SUBSEP $1) in seen) {
+      seen[id SUBSEP $1]=1; v=$2; u=$3
+      if (u=="KiB") v/=1024; else if (u=="GiB") v*=1024; else if (u=="") v/=1048576
+      g[$1]+=v
+    }
+    ENDFILE {if (heap) dh+=size}
+    END {
+      if (dh) printf "dmaheap=%dM ", dh/1048576
+      for (k in g) {n=k; sub(/^drm-/,"",n); sub(/-memory.*/,"",n); printf "gpu_%s=%dM ", n, g[k]}
+    }' /proc/$pid/fdinfo/* 2>/dev/null
 }
 low=0; t0=$SECONDS; reason=""
 while kill -0 $LAUNCH 2>/dev/null; do
@@ -113,7 +124,15 @@ while kill -0 $LAUNCH 2>/dev/null; do
   if [ "$STOP_ON_GPU_HANG" = 1 ] && journalctl -k --since "$START_TS" --no-pager -q 2>/dev/null | grep -q "hangcheck detected gpu lockup"; then
     reason="GPU hang reported by the kernel"; break
   fi
-  if [ $((SECONDS - t0)) -ge "$LIMIT" ]; then reason="time limit ${LIMIT}s"; break; fi
+  if [ $((SECONDS - t0)) -ge "$LIMIT" ]; then
+    reason="time limit ${LIMIT}s"
+    # Thread stacks of the still-running game (shows where a stuck run is waiting); read-only.
+    pid=$(emu_pids | head -1)
+    if [ -n "$pid" ] && command -v eu-stack >/dev/null; then
+      timeout 60 eu-stack -p "$pid" >"${MEMLOG%.mem.log}.stacks.txt" 2>&1 || true
+    fi
+    break
+  fi
 done
 [ -n "$reason" ] && stop_game "$reason"
 wait $LAUNCH 2>/dev/null || true
