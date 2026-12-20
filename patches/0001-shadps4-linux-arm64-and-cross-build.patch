@@ -4509,6 +4509,21 @@ index 6a62b669..b0b173bf 100644
              const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
              const Id merge_label{node.data.repeat.merge->Definition<Id>()};
              ctx.OpBranchConditional(cond, loop_header_label, merge_label);
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 57d2624c..452a43df 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -70,6 +70,10 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+     return result;
+ }
+ 
++Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index) {
++    return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_buffer_dma, vsharp, index);
++}
++
+ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+     if (IR::IsParam(attr)) {
+         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
 index 28904ba8..e92f0e21 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
@@ -4650,8 +4665,20 @@ index 28904ba8..e92f0e21 100644
          if (texture.view_type == AmdGpu::ImageType::Color2DMsaa) {
              // GCN hardware wraps out-of-range MSAA sample indices
              if (Sirit::ValidId(ms)) {
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h b/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+index 8f8857c8..1ed755d6 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+@@ -65,6 +65,7 @@ void EmitGetMaskLaneVariable(EmitContext& ctx);
+ void EmitSetScc(EmitContext& ctx);
+ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset);
+ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index);
++Id EmitReadConstBufferDma(EmitContext& ctx, Id vsharp, Id index);
+ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
+ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
+ Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
-index ae8eb51a..9dfb7de6 100644
+index ae8eb51a..63bc1fae 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 @@ -3,6 +3,7 @@
@@ -4735,8 +4762,72 @@ index ae8eb51a..9dfb7de6 100644
  
      const auto make_type = [&](IR::Type type, Id element_type, u32 element_size,
                                 std::string_view name, u32 offset, u32 segment_size) -> SharedSpv {
+@@ -1325,6 +1367,53 @@ Id EmitContext::DefineReadConst(bool dynamic) {
+     return func;
+ }
+ 
++Id EmitContext::DefineReadConstBufferDma() {
++    const auto func_type{TypeFunction(U32[1], U32[4], U32[1])};
++    const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
++    const auto vsharp{OpFunctionParameter(U32[4])};
++    const auto index{OpFunctionParameter(U32[1])};
++    Name(func, "read_const_buffer_dma");
++    const auto entry_label{AddLabel()};
++
++    // Use the range the bound buffer would have had (AmdGpu::Buffer::GetSize): num_records bytes,
++    // or num_records elements of stride bytes. Dwords past it read 0. 64-bit math, so a V# with
++    // num_records = 0xffffffff doesn't wrap.
++    const auto dword1{OpCompositeExtract(U32[1], vsharp, 1)};
++    const auto num_records{OpUConvert(U64, OpCompositeExtract(U32[1], vsharp, 2))};
++    const auto stride{
++        OpUConvert(U64, OpBitFieldUExtract(U32[1], dword1, ConstU32(16U), ConstU32(14U)))};
++    const auto size{OpSelect(U64, OpIEqual(U1[1], stride, u64_zero_value), num_records,
++                             OpIMul(U64, stride, num_records))};
++    const auto offset{OpShiftLeftLogical(U64, OpUConvert(U64, index), ConstU32(2U))};
++    const auto in_range{OpULessThan(U1[1], offset, size)};
++
++    // Check the range before touching memory: a DMA read of a page the GPU doesn't have yet is
++    // reported as a fault, and the buffer cache would then create a buffer at that address.
++    const auto read_label{OpLabel()};
++    const auto read_end_label{OpLabel()};
++    const auto merge_label{OpLabel()};
++    OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++    OpBranchConditional(in_range, read_label, merge_label);
++
++    // The base address is 40 bits. Its two low bits are ignored so the read stays dword aligned.
++    AddLabel(read_label);
++    const auto base_lo{OpBitwiseAnd(U32[1], OpCompositeExtract(U32[1], vsharp, 0), ConstU32(~3U))};
++    const auto base_hi{OpBitwiseAnd(U32[1], dword1, ConstU32(0xffU))};
++    const auto base{OpBitwiseOr(U64, OpUConvert(U64, base_lo),
++                                OpShiftLeftLogical(U64, OpUConvert(U64, base_hi), ConstU32(32U)))};
++    const auto value{
++        EmitDwordMemoryRead(OpIAdd(U64, base, offset), [&] { return u32_zero_value; })};
++    OpBranch(read_end_label);
++    AddLabel(read_end_label);
++    OpBranch(merge_label);
++
++    AddLabel(merge_label);
++    const auto result{OpPhi(U32[1], value, read_end_label, u32_zero_value, entry_label)};
++    OpReturnValue(result);
++    OpFunctionEnd();
++    return func;
++}
++
+ void EmitContext::DefineFunctions() {
+     if (info.uses_pack_10_11_11) {
+         f32_to_uf11 = DefineFloat32ToUfloatM5(6, "f32_to_uf11");
+@@ -1346,6 +1435,9 @@ void EmitContext::DefineFunctions() {
+         LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
+         read_const_dynamic = DefineReadConst(true);
+     }
++    if (True(info.readconst_types & Info::ReadConstType::DynamicBuffer)) {
++        read_const_buffer_dma = DefineReadConstBufferDma();
++    }
+     if (info.uses_ordered_count) {
+         for (auto [op, release] : info.ordered_count_permutations) {
+             DefineOrderedCountFunction(op, release);
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-index 366e7012..66884a42 100644
+index 366e7012..a8d92d39 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 @@ -7,6 +7,7 @@
@@ -4780,16 +4871,25 @@ index 366e7012..66884a42 100644
          if (info.uses_aliased_shared_memory) {
              return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
          }
-@@ -434,6 +452,9 @@ public:
+@@ -433,6 +451,10 @@ public:
+ 
      Id read_const{};
      Id read_const_dynamic{};
- 
++    Id read_const_buffer_dma{};
++
 +    // Guard against runaway loops (GPU hangs): counts loop back edges per invocation.
 +    Id loop_guard_var{};
-+
+ 
      // For ordered count
      Id emulated_workgroup_id{};
-     Id current_counter_var{};
+@@ -470,6 +492,7 @@ private:
+     Id DefineGetBdaPointer();
+ 
+     Id DefineReadConst(bool dynamic);
++    Id DefineReadConstBufferDma();
+ 
+     Id GetBufferSize(u32 sharp_idx);
+ 
 diff --git a/src/shader_recompiler/frontend/format.cpp b/src/shader_recompiler/frontend/format.cpp
 index 8ef46801..3ed3d1da 100644
 --- a/src/shader_recompiler/frontend/format.cpp
@@ -4825,10 +4925,18 @@ index 235ca33f..e2f8302f 100644
          LogMissingOpcode(inst);
      }
 diff --git a/src/shader_recompiler/info.h b/src/shader_recompiler/info.h
-index b3baa50c..3e902d64 100644
+index b3baa50c..e0ceb3ab 100644
 --- a/src/shader_recompiler/info.h
 +++ b/src/shader_recompiler/info.h
-@@ -103,6 +103,9 @@ struct Info : InfoPersistent {
+@@ -94,6 +94,7 @@ struct Info : InfoPersistent {
+         None = 0,
+         Immediate = 1 << 0,
+         Dynamic = 1 << 1,
++        DynamicBuffer = 1 << 2,
+     };
+ 
+     struct Interpolation {
+@@ -103,6 +104,9 @@ struct Info : InfoPersistent {
  
      std::span<const u32> user_data;
      std::vector<u32> flattened_ud_buf;
@@ -4838,7 +4946,7 @@ index b3baa50c..3e902d64 100644
      PersistentSrtInfo srt_info;
  
      AttributeFlags loads{};
-@@ -189,7 +192,10 @@ struct Info : InfoPersistent {
+@@ -189,7 +193,10 @@ struct Info : InfoPersistent {
  
      void AddBindings(Backend::Bindings& bnd) const {
          bnd.buffer += buffers.size();
@@ -4850,6 +4958,18 @@ index b3baa50c..3e902d64 100644
      }
  
      void RefreshFlatBuf() {
+diff --git a/src/shader_recompiler/ir/opcodes.inc b/src/shader_recompiler/ir/opcodes.inc
+index 923a57b1..27caa4b6 100644
+--- a/src/shader_recompiler/ir/opcodes.inc
++++ b/src/shader_recompiler/ir/opcodes.inc
+@@ -16,6 +16,7 @@ OPCODE(DebugPrint,                                          Void,           Stri
+ // Constant memory operations
+ OPCODE(ReadConst,                                           U32,            U32x2,          U32,                                                            )
+ OPCODE(ReadConstBuffer,                                     U32,            Opaque,         U32,                                                            )
++OPCODE(ReadConstBufferDma,                                  U32,            U32x4,          U32,                                                            )
+ 
+ // Barriers
+ OPCODE(Barrier,                                             Void,                                                                                           )
 diff --git a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp b/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
 index 67d361a8..afe0df49 100644
 --- a/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
@@ -5926,10 +6046,23 @@ index 018cad02..1612878b 100644
          if (IsBufferFormatLoad(inst)) {
              inst.ReplaceUsesWithAndRemove(
 diff --git a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
-index dfd6eb29..7fcf8e0e 100644
+index dfd6eb29..cdc62cea 100644
 --- a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
 +++ b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
-@@ -286,7 +286,11 @@ void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
+@@ -1,7 +1,12 @@
+ // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <array>
++#include <span>
++#include <unordered_map>
++
+ #include "common/assert.h"
++#include "shader_recompiler/ir/ir_emitter.h"
+ #include "shader_recompiler/ir/passes/ir_passes.h"
+ #include "shader_recompiler/ir/passes/resource_pass.h"
+ #include "shader_recompiler/ir/program.h"
+@@ -286,7 +291,11 @@ void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
          if (!source) {
              continue;
          }
@@ -5942,11 +6075,222 @@ index dfd6eb29..7fcf8e0e 100644
          if (source->GetOpcode() == IR::Opcode::ReadConstBuffer) {
              auto flags = source->Flags<IR::BufferInstInfo>();
              flags.sharp_source.Assign(1u);
+@@ -395,7 +404,203 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
+     MarkReadConstBufferSharpSources(ssharp);
+ }
+ 
++static bool IsSelectableBufferLoad(const IR::Inst& inst) {
++    switch (inst.GetOpcode()) {
++    case IR::Opcode::LoadBufferU32:
++    case IR::Opcode::LoadBufferU32x2:
++    case IR::Opcode::LoadBufferU32x3:
++    case IR::Opcode::LoadBufferU32x4:
++    case IR::Opcode::LoadBufferU64:
++    case IR::Opcode::LoadBufferF32:
++    case IR::Opcode::LoadBufferF32x2:
++    case IR::Opcode::LoadBufferF32x3:
++    case IR::Opcode::LoadBufferF32x4:
++    case IR::Opcode::LoadBufferFormatF32:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool IsEntryValue(const IR::Value& value) {
++    return value.IsImmediate() || value.Inst()->GetParent()->ImmPredecessors().empty();
++}
++
++static bool CanRebuildSharpValue(const IR::Value& value, u32 depth) {
++    if (IsEntryValue(value)) {
++        return true;
++    }
++    const IR::Inst* const inst = value.Inst();
++    switch (inst->GetOpcode()) {
++    case IR::Opcode::GetUserData:
++    case IR::Opcode::ReadConst:
++    case IR::Opcode::CompositeConstructU32x2:
++        break;
++    default:
++        return false;
++    }
++    if (depth == 0) {
++        return false;
++    }
++    for (size_t i = 0; i < inst->NumArgs(); ++i) {
++        if (!CanRebuildSharpValue(inst->Arg(i), depth - 1)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static IR::Value RebuildSharpValue(IR::Block& block, IR::Block::iterator insert_point,
++                                   const IR::Value& value,
++                                   std::unordered_map<const IR::Inst*, IR::Value>& rebuilt) {
++    if (IsEntryValue(value)) {
++        return value;
++    }
++    const IR::Inst* const inst = value.Inst();
++    if (const auto it = rebuilt.find(inst); it != rebuilt.end()) {
++        return it->second;
++    }
++    boost::container::small_vector<IR::Value, 2> args;
++    for (size_t i = 0; i < inst->NumArgs(); ++i) {
++        args.push_back(RebuildSharpValue(block, insert_point, inst->Arg(i), rebuilt));
++    }
++    IR::Inst* const copy = &*block.PrependNewInst(insert_point, *inst);
++    for (size_t i = 0; i < args.size(); ++i) {
++        copy->SetArg(i, args[i]);
++    }
++    return rebuilt.emplace(inst, IR::Value{copy}).first->second;
++}
++
++static IR::Value SelectSideResult(IR::IREmitter& ir, const IR::U1& condition,
++                                  const IR::Value& true_value, const IR::Value& false_value) {
++    size_t num_components = 0;
++    switch (true_value.Type()) {
++    case IR::Type::U32x2:
++    case IR::Type::F32x2:
++        num_components = 2;
++        break;
++    case IR::Type::U32x3:
++    case IR::Type::F32x3:
++        num_components = 3;
++        break;
++    case IR::Type::U32x4:
++    case IR::Type::F32x4:
++        num_components = 4;
++        break;
++    default:
++        return ir.Select(condition, true_value, false_value);
++    }
++    boost::container::small_vector<IR::Value, 4> components;
++    for (size_t i = 0; i < num_components; ++i) {
++        components.push_back(ir.Select(condition, ir.CompositeExtract(true_value, i),
++                                       ir.CompositeExtract(false_value, i)));
++    }
++    return ir.CompositeConstruct(std::span<const IR::Value>{components.data(), components.size()});
++}
++
++static void SplitBufferLoadBySharpPhi(IR::Block& block, IR::Inst& inst) {
++    IR::Inst* const handle = inst.Arg(0).TryInst();
++    if (!handle || handle->GetOpcode() != IR::Opcode::CompositeConstructU32x4) {
++        return;
++    }
++    std::array<IR::Value, 4> dwords;
++    std::array<bool, 4> from_phi{};
++    const IR::Inst* first_phi{};
++    for (size_t i = 0; i < dwords.size(); ++i) {
++        dwords[i] = handle->Arg(i);
++        if (const IR::Inst* const rfl = dwords[i].TryInst();
++            rfl && rfl->GetOpcode() == IR::Opcode::ReadFirstLane) {
++            dwords[i] = rfl->Arg(0);
++        }
++        const IR::Inst* const source = dwords[i].TryInst();
++        if (!source || IsSharpSource(source)) {
++            continue;
++        }
++        if (source->GetOpcode() != IR::Opcode::Phi) {
++            return;
++        }
++        if (!first_phi) {
++            first_phi = source;
++        } else if (source->GetParent() != first_phi->GetParent() ||
++                   source->NumArgs() != first_phi->NumArgs()) {
++            return;
++        }
++        from_phi[i] = true;
++    }
++    if (!first_phi || first_phi->NumArgs() < 2) {
++        return;
++    }
++    const size_t num_sides = first_phi->NumArgs();
++    boost::container::small_vector<std::array<IR::Value, 4>, 4> sides(num_sides);
++    for (size_t side = 0; side < num_sides; ++side) {
++        IR::Block* const pred = first_phi->PhiBlock(side);
++        for (size_t other = 0; other < side; ++other) {
++            if (first_phi->PhiBlock(other) == pred) {
++                return;
++            }
++        }
++        for (size_t i = 0; i < dwords.size(); ++i) {
++            if (!from_phi[i]) {
++                sides[side][i] = dwords[i];
++                continue;
++            }
++            const IR::Inst* const phi = dwords[i].Inst();
++            size_t arg = 0;
++            while (arg < phi->NumArgs() && phi->PhiBlock(arg) != pred) {
++                ++arg;
++            }
++            if (arg == phi->NumArgs()) {
++                return;
++            }
++            const IR::Value value = phi->Arg(arg);
++            const IR::Inst* const side_source = value.TryInst();
++            if ((side_source && !IsSharpSource(side_source)) || !CanRebuildSharpValue(value, 4)) {
++                return;
++            }
++            sides[side][i] = value;
++        }
++    }
++    IR::Block* const phi_block = first_phi->GetParent();
++    IR::Inst* const side_index{&*phi_block->PrependNewInst(phi_block->begin(), IR::Opcode::Phi)};
++    side_index->SetFlags(IR::Type::U32);
++    for (size_t side = 0; side < num_sides; ++side) {
++        side_index->AddPhiOperand(first_phi->PhiBlock(side), IR::Value{static_cast<u32>(side)});
++    }
++    const auto insert_point = IR::Block::InstructionList::s_iterator_to(inst);
++    std::unordered_map<const IR::Inst*, IR::Value> rebuilt;
++    boost::container::small_vector<IR::Value, 4> loads;
++    for (size_t side = 0; side < num_sides; ++side) {
++        std::array<IR::Value, 4> values;
++        for (size_t i = 0; i < dwords.size(); ++i) {
++            values[i] = from_phi[i]
++                            ? RebuildSharpValue(block, insert_point, sides[side][i], rebuilt)
++                            : sides[side][i];
++        }
++        IR::Inst* const side_handle = &*block.PrependNewInst(insert_point, *handle);
++        for (size_t i = 0; i < values.size(); ++i) {
++            side_handle->SetArg(i, values[i]);
++        }
++        IR::Inst* const load = &*block.PrependNewInst(insert_point, inst);
++        load->SetArg(0, IR::Value{side_handle});
++        loads.push_back(IR::Value{load});
++    }
++    IR::IREmitter ir{block, insert_point};
++    IR::Value result = loads.back();
++    for (size_t side = num_sides - 1; side-- > 0;) {
++        const IR::U1 taken = ir.IEqual(IR::U32{side_index}, ir.Imm32(static_cast<u32>(side)));
++        result = SelectSideResult(ir, taken, loads[side], result);
++    }
++    inst.ReplaceUsesWithAndRemove(result);
++}
++
+ ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile) {
++    for (IR::Block* const block : program.blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            if (IsSelectableBufferLoad(inst)) {
++                SplitBufferLoadBySharpPhi(*block, inst);
++            }
++        }
++    }
+     ResourceDiscoveryList sharp_usages;
+ 
+     for (IR::Block* const block : program.blocks) {
 diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
-index efbf433a..d5174619 100644
+index efbf433a..fabb1359 100644
 --- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
 +++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
-@@ -8,6 +8,7 @@
+@@ -2,12 +2,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <limits>
++#include "core/emulator_settings.h"
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/ir/basic_block.h"
+ #include "shader_recompiler/ir/ir_emitter.h"
  #include "shader_recompiler/ir/opcodes.h"
  #include "shader_recompiler/ir/operand_helper.h"
  #include "shader_recompiler/ir/passes/ir_passes.h"
@@ -5954,7 +6298,7 @@ index efbf433a..d5174619 100644
  #include "shader_recompiler/ir/passes/resource_pass.h"
  #include "shader_recompiler/ir/reinterpret.h"
  #include "shader_recompiler/profile.h"
-@@ -117,7 +118,8 @@ public:
+@@ -117,7 +119,8 @@ public:
                     desc.mip_fallback_mode == existing.mip_fallback_mode &&
                     desc.constant_mip_index == existing.constant_mip_index &&
                     desc.post_op == existing.post_op &&
@@ -5964,7 +6308,7 @@ index efbf433a..d5174619 100644
          })};
          auto& image = image_resources[index];
          image.is_atomic |= desc.is_atomic;
-@@ -207,12 +209,37 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
+@@ -207,12 +210,37 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
      return sharp_fetch;
  }
  
@@ -6003,7 +6347,7 @@ index efbf433a..d5174619 100644
          .used_types = BufferDataType(inst, profile),
          .buffer_type = BufferType::Guest,
          .is_written = IsBufferStore(inst),
-@@ -240,8 +267,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+@@ -240,8 +268,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
      // need fallback (TODO is this 100% true?)
      const bool needs_mip_storage_fallback =
          inst_info.has_lod && is_written && !profile.supports_image_load_store_lod;
@@ -6015,7 +6359,7 @@ index efbf433a..d5174619 100644
          .is_depth = bool(inst_info.is_depth),
          .is_atomic = is_atomic,
          .is_array = bool(inst_info.is_array),
-@@ -253,6 +282,46 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+@@ -253,6 +283,46 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
                                  : 0u,
      };
  
@@ -6062,7 +6406,7 @@ index efbf433a..d5174619 100644
      auto image = image_res.GetSharp(info);
      ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
  
-@@ -299,7 +368,9 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+@@ -299,7 +369,9 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
          case IR::Opcode::ImageSampleRaw: {
              IR::F32 fmaskx = ir.BitCast<IR::F32>(ir.Imm32(0x76543210));
              IR::F32 fmasky = ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98));
@@ -6073,7 +6417,7 @@ index efbf433a..d5174619 100644
              return;
          }
          case IR::Opcode::ImageQueryLod:
-@@ -323,6 +394,9 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+@@ -323,6 +395,9 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
      }
  
      u32 image_binding = descriptors.Add(image_res);
@@ -6083,7 +6427,40 @@ index efbf433a..d5174619 100644
  
      IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
  
-@@ -944,6 +1018,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
+@@ -940,10 +1015,40 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
+     }
+ }
+ 
++void LowerUnflattenedReadConstBufferPass(ResourceDiscoveryList& resources, const Profile& profile) {
++    // The SRT walker can only fetch a V# whose dwords it can place in the flat buffer. When an
++    // s_buffer_load gets its V# from somewhere it can't follow (for example a pointer the shader
++    // itself loads in a loop), the fetch is invalid and the load is bound to a null buffer, so it
++    // reads 0. The V# is in the shader's registers anyway, so read the constants from the address
++    // in it through DMA instead. The DMA read checks the range the bound buffer would have had.
++    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() || !profile.support_bda) {
++        return;
++    }
++    using Summary = SharpFetch<AmdGpu::Buffer>::Summary;
++    const auto lowered =
++        std::remove_if(resources.begin(), resources.end(), [](const ResourceDiscovery& usage) {
++            IR::Inst& inst = *usage.user;
++            // A load that is itself a source of a sharp belongs to the flattening pass.
++            if (inst.GetOpcode() != IR::Opcode::ReadConstBuffer ||
++                inst.Flags<IR::BufferInstInfo>().sharp_source) {
++                return false;
++            }
++            if (ConstructSharpFetch<AmdGpu::Buffer>(usage.sharps[0]).summary != Summary::Invalid) {
++                return false;
++            }
++            // Same arguments: the V# handle and the dword index.
++            inst.ReplaceOpcode(IR::Opcode::ReadConstBufferDma);
++            inst.SetFlags(u64{0});
++            return true;
++        });
++    resources.erase(lowered, resources.end());
++}
++
+ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resources,
                            const Profile& profile) {
      // Iterate over discovered resources and patch them after finding the sharp.
      // Pass 1: Track resource sharps
@@ -6091,7 +6468,7 @@ index efbf433a..d5174619 100644
      Descriptors descriptors{info};
      for (const auto& usage : resources) {
          IR::Inst& inst = *usage.user;
-@@ -967,4 +1042,27 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
+@@ -967,4 +1072,27 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
      }
  }
  
@@ -6119,6 +6496,21 @@ index efbf433a..d5174619 100644
 +}
 +
  } // namespace Shader::Optimization
+diff --git a/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp b/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+index df1cbb2c..26b6b118 100644
+--- a/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
++++ b/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+@@ -242,6 +242,10 @@ void Visit(Info& info, const IR::Inst& inst, Profile const& profile) {
+             info.uses_dma = true;
+         }
+         break;
++    case IR::Opcode::ReadConstBufferDma:
++        info.readconst_types |= Info::ReadConstType::DynamicBuffer;
++        info.uses_dma = true;
++        break;
+     case IR::Opcode::PackUfloat10_11_11:
+         info.uses_pack_10_11_11 = true;
+         break;
 diff --git a/src/shader_recompiler/ir/passes/srt.h b/src/shader_recompiler/ir/passes/srt.h
 index 918b832e..39918610 100644
 --- a/src/shader_recompiler/ir/passes/srt.h
@@ -8602,7 +8994,7 @@ index b8247abb..94bba0d0 100644
  
  Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
 diff --git a/src/video_core/texture_cache/image_info.cpp b/src/video_core/texture_cache/image_info.cpp
-index 5b99e73b..6bdb1ad9 100644
+index 5b99e73b..b014e1ce 100644
 --- a/src/video_core/texture_cache/image_info.cpp
 +++ b/src/video_core/texture_cache/image_info.cpp
 @@ -1,7 +1,9 @@
@@ -8640,6 +9032,21 @@ index 5b99e73b..6bdb1ad9 100644
      num_samples = image.NumSamples();
      num_bits = NumBitsPerBlock(data_fmt);
      guest_address = image.Address();
+@@ -182,8 +202,12 @@ bool ImageInfo::IsCompatible(const ImageInfo& info) const {
+ }
+ 
+ void ImageInfo::UpdateSize() noexcept {
+-    ASSERT_MSG(array_mode != AmdGpu::ArrayMode::ArrayLinearGeneral,
+-               "Unhandled array mode: ArrayLinearGeneral");
++    if (array_mode == AmdGpu::ArrayMode::ArrayLinearGeneral) {
++        // Seen only on garbage T#s (dynamically indexed tables): size it as linear aligned
++        // instead of aborting; such an image is never a real texture.
++        LOG_WARNING(Render, "Unhandled array mode ArrayLinearGeneral, treating as linear aligned");
++        array_mode = AmdGpu::ArrayMode::ArrayLinearAligned;
++    }
+     if (std::has_single_bit(pitch) && std::bit_width(pitch) <= MAX_DIM_LOG2 &&
+         pitch == size.height && size.depth == 1 && resources.levels == std::bit_width(pitch) &&
+         resources.layers == 1 && num_samples == 1 && props.is_block && props.is_pow2 && !alt_tile &&
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
 index 03484d6d..c0bae106 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
