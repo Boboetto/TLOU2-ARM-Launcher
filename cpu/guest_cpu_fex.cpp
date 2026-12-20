@@ -79,9 +79,21 @@ extern "C" void guestcpu_host_call(void* fn, const HostArgs* args, HostResult* r
 static_assert(offsetof(HostArgs, stack_count) == 64 && offsetof(HostArgs, stack) == 72 && offsetof(HostArgs, v) == 80);
 static_assert(offsetof(HostResult, v) == 16);
 
+struct NativeCoro;
 struct GuestFiberCpuState {
     FEXCore::Core::CPUState state;
+    NativeCoro* coro = nullptr; // with a translated module: the coroutine this fiber continues in
 };
+
+// Fibers when the game runs translated (native) code: each fiber is a coroutine with its own host
+// stack and guest register context (defined after the native runtime below).
+bool NativeFibers();
+void NativeFiberBind(GuestFiberCpuState* target);
+void NativeFiberCreate(GuestFiberCpuState* target, uintptr_t entry, uintptr_t stack_top, uint64_t arg0,
+                       uint64_t arg1, void* returned, int reset_fpu);
+void NativeFiberSwitch();
+void NativeFiberDispose(NativeCoro* coro);
+uint64_t NativeFiberRbp(const NativeCoro* coro);
 
 namespace {
 using FEXCore::Core::CPUState;
@@ -238,6 +250,9 @@ public:
             // continuation. Apply guest registers only after the AAPCS callback
             // has returned, so CallHost cannot clobber the selected registers.
             if (pending_fiber_switch) {
+                if (NativeFibers()) {
+                    Fatal("fiber switch from JIT-run code while fibers are native coroutines", rip);
+                }
                 auto* destination = pending_fiber_switch;
                 pending_fiber_switch = nullptr;
                 auto release = pending_fiber_release;
@@ -460,6 +475,10 @@ GuestFiberCpuState* guest_cpu_fiber_create(void) {
 }
 
 void guest_cpu_fiber_save(GuestFiberCpuState* target) {
+    if (target && NativeFibers()) {
+        NativeFiberBind(target);
+        if (!self || !self->depth) return;
+    }
     if (!target || !self || !self->depth) Fatal("fiber save outside a guest callback");
     auto& state = self->thread->CurrentFrame->State;
     std::memcpy(&target->state, &state, sizeof(state));
@@ -472,6 +491,10 @@ void guest_cpu_fiber_save(GuestFiberCpuState* target) {
 void guest_cpu_fiber_entry(GuestFiberCpuState* target, uintptr_t entry, uintptr_t stack_top,
                            uint64_t arg0, uint64_t arg1, void* returned, int reset_fpu) {
     if (!target || !entry || !stack_top || !returned) Fatal("invalid guest fiber entry");
+    if (NativeFibers()) {
+        NativeFiberCreate(target, entry, stack_top, arg0, arg1, returned, reset_fpu);
+        return;
+    }
     guest_cpu_fiber_save(target);
     auto& state = target->state;
     const uintptr_t sp = (stack_top & ~uintptr_t(15)) - 8;
@@ -489,7 +512,7 @@ void guest_cpu_fiber_entry(GuestFiberCpuState* target, uintptr_t entry, uintptr_
 }
 
 void guest_cpu_fiber_switch(GuestFiberCpuState* target, void (*release)(void*), void* previous) {
-    if (!target || !self || !self->depth) Fatal("invalid fiber context switch");
+    if (!target || (!NativeFibers() && (!self || !self->depth))) Fatal("invalid fiber context switch");
     if (pending_fiber_switch) Fatal("nested fiber switch");
     pending_fiber_release = release;
     pending_fiber_previous = previous;
@@ -497,10 +520,12 @@ void guest_cpu_fiber_switch(GuestFiberCpuState* target, void (*release)(void*), 
 }
 
 void guest_cpu_fiber_dispose(GuestFiberCpuState* target) {
+    if (target && target->coro) NativeFiberDispose(target->coro);
     delete target;
 }
 
 uint64_t guest_cpu_fiber_frame_pointer(const GuestFiberCpuState* state) {
+    if (state && state->coro) return NativeFiberRbp(state->coro);
     return state ? state->state.gregs[FEXCore::X86State::REG_RBP] : 0;
 }
 
@@ -791,6 +816,11 @@ struct NativeThread {
 };
 thread_local NativeThread native;
 
+// Thread-local state read anew after a call that may switch fibers (and so OS threads).
+__attribute__((noinline)) void NativeDepthAdd(int delta) {
+    native.depth += delta;
+}
+
 rx::GuestContext* NativeContext() {
     if (!native.ctx) {
         native.ctx = new rx::GuestContext{};
@@ -844,6 +874,12 @@ void RunOnJit(rx::GuestContext* c, uint64_t target) {
     std::memcpy(saved, &s, sizeof(CPUState));
     const uint64_t rsp = c->gpr[rx::Rsp];
     const uint64_t return_address = *reinterpret_cast<uint64_t*>(rsp);
+    static const bool trace = std::getenv("SHADPS4_RX_TRACE") != nullptr;
+    if (trace) {
+        std::fprintf(stderr, "rx: jit %#llx rsp %#llx ret %#llx rbp %#llx\n", (unsigned long long)target,
+                     (unsigned long long)rsp, (unsigned long long)return_address,
+                     (unsigned long long)c->gpr[rx::Rbp]);
+    }
     ContextToState(c, s);
     // ExecuteJITCallback lowers RSP by 16 and stores its return trampoline there: the trampoline
     // takes the slot of the caller's return address, so the callee sees the same stack.
@@ -851,9 +887,17 @@ void RunOnJit(rx::GuestContext* c, uint64_t target) {
     ++t->depth;
     ctx->HandleCallback(t->thread, target);
     --t->depth;
-    StateToContext(s, c); // RSP is now rsp + 8: the callee returned through the trampoline
+    StateToContext(s, c);
+    // The callee returned through FEX's trampoline, which leaves RSP one slot higher than a plain
+    // `ret` would: put it where the translated caller expects it (return address popped).
+    c->gpr[rx::Rsp] = rsp + 8;
     *reinterpret_cast<uint64_t*>(rsp) = return_address;
     std::memcpy(&s, saved, sizeof(CPUState));
+}
+
+// rx::Dispatch target for untranslated guest code: HostLookup leaves the address in ctx->rip.
+void JitCall(rx::GuestContext* c) {
+    RunOnJit(c, c->rip);
 }
 
 // rx::Dispatch target for host stubs: HostLookup leaves the stub address in ctx->rip.
@@ -880,14 +924,16 @@ void NativeHostCall(rx::GuestContext* c) {
     }
     HostResult result;
     guestcpu_host_call(fn, &args, &result);
-    if (pending_fiber_switch) {
-        Fatal("fiber switch requested from translated code (not supported yet)", c->rip);
-    }
     c->gpr[rx::Rax] = result.x[0];
     c->gpr[rx::Rdx] = result.x[1];
     std::memcpy(c->vector[0], &result.v[0], 16);
     std::memcpy(c->vector[1], &result.v[1], 16);
     c->gpr[rx::Rsp] += 8; // the stub's ret
+    // libSceFiber asked to continue another fiber: this one resumes here later, maybe on another
+    // thread, with its results already in its context.
+    if (pending_fiber_switch) {
+        NativeFiberSwitch();
+    }
 }
 
 // guest_cpu_call_ex for a translated function.
@@ -929,6 +975,11 @@ uint64_t CallNative(rx::GuestFunction f, unsigned count, const uint64_t* args, u
     }
     sp -= 8;
     *reinterpret_cast<uint64_t*>(sp) = callback_ret; // never jumped to: the callee returns in C++
+    static const bool trace = std::getenv("SHADPS4_RX_TRACE") != nullptr;
+    if (trace) {
+        std::fprintf(stderr, "rx: native call rsp %#llx depth %d/%d\n", (unsigned long long)sp,
+                     native.depth, t->depth);
+    }
     c->gpr[rx::Rsp] = sp;
     for (unsigned i = 0; i < count && i < 6; ++i) {
         c->gpr[arg_regs[i]] = args[i];
@@ -937,9 +988,9 @@ uint64_t CallNative(rx::GuestFunction f, unsigned count, const uint64_t* args, u
     for (unsigned i = 0; i < vec_count; ++i) {
         std::memcpy(c->vector[i], &vecs[i], 16);
     }
-    ++native.depth;
+    NativeDepthAdd(1);
     f(c);
-    --native.depth;
+    NativeDepthAdd(-1); // a fiber switch inside f may have moved this frame to another thread
     const uint64_t result = c->gpr[rx::Rax];
     if (vec_result) {
         std::memcpy(vec_result, c->vector[0], sizeof(*vec_result));
@@ -949,6 +1000,243 @@ uint64_t CallNative(rx::GuestFunction f, unsigned count, const uint64_t* args, u
 }
 
 } // namespace
+
+// ---- Native fibers ---------------------------------------------------------------------------
+// The ND engine runs its jobs in fibers (sceFiberRun/Switch/ReturnToThread) and resumes them on any
+// worker thread. Translated frames live on the host stack and keep their GuestContext pointer in
+// registers, so each fiber gets its own host stack and context; a switch saves the AArch64
+// callee-saved registers and moves to the other stack. Code after a switch reads thread-locals anew.
+struct NativeCoro {
+    rx::GuestContext ctx{};
+    rx::GuestContext* context = nullptr;
+    uint64_t host_sp = 0;
+    void* stack = nullptr;
+    unsigned depth = 0;
+    unsigned jit_base = 0;
+    bool root = false;
+    bool started = false;
+    bool reset_fpu = false;
+    uint64_t entry = 0, stack_top = 0, arg0 = 0, arg1 = 0;
+    void* returned = nullptr;
+};
+
+namespace {
+constexpr size_t FiberHostStack = 8u << 20; // reserved, committed on use
+constexpr size_t CoroFrame = 176;           // x19-x30, d8-d15
+thread_local NativeCoro* current_coro = nullptr;
+thread_local void (*post_release)(void*) = nullptr;
+thread_local void* post_previous = nullptr;
+} // namespace
+
+extern "C" void rx_coro_switch(uint64_t* save_sp, uint64_t new_sp);
+extern "C" void rx_coro_trampoline();
+asm(R"(
+.text
+.p2align 4
+.globl rx_coro_switch
+.hidden rx_coro_switch
+.type rx_coro_switch, %function
+rx_coro_switch:
+    sub sp, sp, #176
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    stp x29, x30, [sp, #80]
+    stp d8, d9, [sp, #96]
+    stp d10, d11, [sp, #112]
+    stp d12, d13, [sp, #128]
+    stp d14, d15, [sp, #144]
+    mov x9, sp
+    str x9, [x0]
+    mov sp, x1
+    ldp x19, x20, [sp, #0]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    ldp d8, d9, [sp, #96]
+    ldp d10, d11, [sp, #112]
+    ldp d12, d13, [sp, #128]
+    ldp d14, d15, [sp, #144]
+    add sp, sp, #176
+    ret
+.size rx_coro_switch, .-rx_coro_switch
+.p2align 4
+.globl rx_coro_trampoline
+.hidden rx_coro_trampoline
+.type rx_coro_trampoline, %function
+rx_coro_trampoline:
+    mov x0, x19
+    bl rx_coro_main
+    brk #1
+.size rx_coro_trampoline, .-rx_coro_trampoline
+)");
+
+// Entry of a translated function sent back to the JIT: x0 = context, x17 = guest address.
+extern "C" void rx_skip_to_jit_c(rx::GuestContext* c, uint64_t target) {
+    RunOnJit(c, target);
+}
+extern "C" void rx_skip_to_jit();
+asm(R"(
+.text
+.p2align 4
+.globl rx_skip_to_jit
+.hidden rx_skip_to_jit
+.type rx_skip_to_jit, %function
+rx_skip_to_jit:
+    mov x1, x17
+    b rx_skip_to_jit_c
+.size rx_skip_to_jit, .-rx_skip_to_jit
+)");
+
+bool NativeFibers() {
+    return native_enabled.load(std::memory_order_relaxed) && !native_modules.empty();
+}
+
+__attribute__((noinline)) static NativeCoro* CurrentCoro() {
+    if (!current_coro) {
+        auto* root = new NativeCoro;
+        root->root = true;
+        root->started = true;
+        root->context = NativeContext();
+        current_coro = root;
+    }
+    return current_coro;
+}
+
+static void DestroyCoro(NativeCoro* co) {
+    if (!co || co->root || co == current_coro) return;
+    if (co->stack) munmap(co->stack, FiberHostStack);
+    delete co;
+}
+
+void NativeFiberBind(GuestFiberCpuState* target) {
+    NativeCoro* co = CurrentCoro();
+    if (target->coro && target->coro != co && !target->coro->started) DestroyCoro(target->coro);
+    target->coro = co;
+}
+
+void NativeFiberCreate(GuestFiberCpuState* target, uintptr_t entry, uintptr_t stack_top, uint64_t arg0,
+                       uint64_t arg1, void* returned, int reset_fpu) {
+    NativeCoro* co = target->coro;
+    if (co && (co->root || co == current_coro || co->started)) {
+        if (co != current_coro) DestroyCoro(co);
+        co = nullptr;
+    }
+    if (!co) {
+        co = new NativeCoro;
+        target->coro = co;
+    }
+    if (!co->stack) {
+        void* stack = mmap(nullptr, FiberHostStack, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+        if (stack == MAP_FAILED) Fatal("cannot allocate a fiber host stack");
+        mprotect(stack, 4096, PROT_NONE); // guard page
+        co->stack = stack;
+    }
+    co->context = &co->ctx;
+    const rx::GuestContext* creator = NativeContext();
+    co->ctx = rx::GuestContext{};
+    co->ctx.mxcsr = creator->mxcsr;
+    co->ctx.x87Control = creator->x87Control;
+    co->entry = entry;
+    co->stack_top = stack_top;
+    co->arg0 = arg0;
+    co->arg1 = arg1;
+    co->returned = returned;
+    co->reset_fpu = reset_fpu != 0;
+    co->started = false;
+    co->depth = 1;
+    const uintptr_t top = (reinterpret_cast<uintptr_t>(co->stack) + FiberHostStack) & ~uintptr_t(15);
+    auto* frame = reinterpret_cast<uint64_t*>(top - CoroFrame);
+    std::memset(frame, 0, CoroFrame);
+    frame[0] = reinterpret_cast<uint64_t>(co);                  // x19
+    frame[11] = reinterpret_cast<uint64_t>(&rx_coro_trampoline); // x30
+    co->host_sp = reinterpret_cast<uint64_t>(frame);
+}
+
+// Runs first on the destination side of every switch (maybe on another OS thread).
+__attribute__((noinline)) static void NativeAfterSwitch() {
+    NativeCoro* co = current_coro;
+    if (!co->root) {
+        const auto& s = Current()->thread->CurrentFrame->State;
+        co->context->fsBase = s.fs_cached; // TLS belongs to the thread, not the fiber
+        co->context->gsBase = s.gs_cached;
+    }
+    auto release = post_release;
+    void* previous = post_previous;
+    post_release = nullptr;
+    post_previous = nullptr;
+    if (release) release(previous);
+}
+
+__attribute__((noinline)) void NativeFiberSwitch() {
+    GuestFiberCpuState* dest = pending_fiber_switch;
+    auto release = pending_fiber_release;
+    void* previous = pending_fiber_previous;
+    pending_fiber_switch = nullptr;
+    pending_fiber_release = nullptr;
+    pending_fiber_previous = nullptr;
+    NativeCoro* from = CurrentCoro();
+    NativeCoro* to = dest ? dest->coro : nullptr;
+    if (!to) Fatal("fiber switch to a state without a native coroutine");
+    if (to == from) {
+        if (release) release(previous);
+        return;
+    }
+    GuestThread* t = Current();
+    if (!from->root && t->depth != from->jit_base) {
+        Fatal("fiber suspended with JIT frames on its stack", t->depth, from->jit_base);
+    }
+    from->depth = native.depth;
+    post_release = release;
+    post_previous = previous;
+    current_coro = to;
+    native.ctx = to->context;
+    native.depth = to->depth;
+    to->jit_base = t->depth;
+    rx_coro_switch(&from->host_sp, to->host_sp);
+    NativeAfterSwitch();
+}
+
+__attribute__((noinline)) static GuestFiberCpuState* PendingFiberSwitch() {
+    return pending_fiber_switch;
+}
+
+extern "C" [[noreturn]] void rx_coro_main(NativeCoro* co) {
+    NativeAfterSwitch();
+    co->started = true;
+    rx::GuestContext* c = co->context;
+    const uintptr_t sp = (co->stack_top & ~uintptr_t(15)) - 8;
+    *reinterpret_cast<uint64_t*>(sp) = guest_cpu_host_function(co->returned);
+    c->gpr[rx::Rsp] = sp;
+    c->gpr[rx::Rdi] = co->arg0;
+    c->gpr[rx::Rsi] = co->arg1;
+    if (co->reset_fpu) {
+        c->mxcsr = 0x9fc0;
+        c->x87Control = 0x037f;
+    }
+    if (auto f = NativeLookup(co->entry)) {
+        f(c);
+    } else {
+        RunOnJit(c, co->entry);
+    }
+    // The entry returned instead of switching away: what the return stub does for the JIT.
+    reinterpret_cast<void (*)()>(co->returned)();
+    if (PendingFiberSwitch()) NativeFiberSwitch();
+    Fatal("a native fiber returned and nothing was resumed");
+}
+
+void NativeFiberDispose(NativeCoro* coro) {
+    DestroyCoro(coro);
+}
+
+uint64_t NativeFiberRbp(const NativeCoro* coro) {
+    return coro->context ? coro->context->gpr[rx::Rbp] : 0;
+}
 
 // Runtime functions the translated code calls (declared in rx/Runtime.hpp, rx/Cpu.hpp).
 #define RX_EXPORT __attribute__((visibility("default")))
@@ -962,13 +1250,17 @@ RX_EXPORT GuestFunction HostLookup(std::uint64_t address) {
         NativeContext()->rip = address;
         return &NativeHostCall;
     }
-    return nullptr;
+    // Guest code without a translation (other modules, functions left to the JIT). RecompileX
+    // declares UnknownTarget [[noreturn]], so the translated caller cannot continue after it:
+    // answer here instead, with a function that runs the target on the JIT and returns.
+    NativeContext()->rip = address;
+    return &JitCall;
 }
-RX_EXPORT void UnknownTarget(GuestContext* context, std::uint64_t source, std::uint64_t target) {
-    // Dispatch calls this for guest code without a translation: run it on the JIT, then return
-    // to the translated caller, which reloads the registers from the context.
-    (void)source;
-    RunOnJit(context, target);
+// Never reached: HostLookup answers every untranslated target, and fallback_patch.py makes the
+// functions left to the JIT call HostLookup. (RecompileX declares this [[noreturn]], so clang drops
+// the caller's code after it, even through inlining: returning from here is not possible.)
+RX_EXPORT void UnknownTarget(GuestContext*, std::uint64_t, std::uint64_t target) {
+    Fatal("UnknownTarget reached", target);
 }
 RX_EXPORT GuestContext* CurrentContext() {
     return NativeContext();
@@ -992,6 +1284,11 @@ RX_EXPORT std::uint64_t GuestReadTsc() {
 RX_EXPORT std::uint64_t GuestXgetbv(std::uint32_t index) {
     return index == 0 ? 0x7 : 0; // x87, SSE and AVX state
 }
+// Same answers as the JIT gives, so translated and emulated code see one CPU.
+RX_EXPORT std::array<std::uint32_t, 4> GuestCpuid(std::uint32_t leaf, std::uint32_t subleaf) {
+    const auto r = ctx->RunCPUIDFunction(leaf, subleaf);
+    return {r.eax, r.ebx, r.ecx, r.edx};
+}
 } // namespace rx
 
 long guest_cpu_load_native(const char* path, uintptr_t module_base) {
@@ -1007,6 +1304,38 @@ long guest_cpu_load_native(const char* path, uintptr_t module_base) {
         return -1;
     }
     *base = module_base;
+    // SHADPS4_NATIVE_SKIP=elf_addr,...: send those translated functions back to the JIT (bisecting a
+    // translation bug without rebuilding). Their entry becomes a jump to rx_skip_to_jit, which also
+    // catches direct calls between translated functions.
+    if (const char* skip = std::getenv("SHADPS4_NATIVE_SKIP"); skip && skip[0]) {
+        for (const char* p = skip; *p;) {
+            char* end = nullptr;
+            const uint64_t elf = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            p = *end ? end + 1 : end;
+            auto* fn = reinterpret_cast<uint32_t*>(lookup(module_base + elf));
+            if (!fn) {
+                std::fprintf(stderr, "guest_cpu: no translated function at %#llx\n", (unsigned long long)elf);
+                continue;
+            }
+            const uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~uintptr_t(4095);
+            const size_t span = (reinterpret_cast<uintptr_t>(fn) + 24 > page + 4096) ? 8192 : 4096;
+            if (mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+                std::fprintf(stderr, "guest_cpu: cannot patch %#llx\n", (unsigned long long)elf);
+                continue;
+            }
+            fn[0] = 0x58000070; // ldr x16, #12  (handler)
+            fn[1] = 0x58000091; // ldr x17, #16  (guest address)
+            fn[2] = 0xd61f0200; // br  x16
+            const uint64_t handler = reinterpret_cast<uint64_t>(&rx_skip_to_jit);
+            const uint64_t guest = module_base + elf;
+            std::memcpy(fn + 3, &handler, 8);
+            std::memcpy(fn + 5, &guest, 8);
+            __builtin___clear_cache(reinterpret_cast<char*>(fn), reinterpret_cast<char*>(fn + 7));
+            mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_EXEC);
+            std::fprintf(stderr, "Guest CPU: %#llx runs on the JIT\n", (unsigned long long)elf);
+        }
+    }
     // Count the translated functions: the table is sorted and rx_lookup bisects it.
     std::fprintf(stderr, "Guest CPU: translated module %s at %#lx\n", path, (unsigned long)module_base);
     native_enabled.store(std::getenv("SHADPS4_NATIVE") == nullptr || std::getenv("SHADPS4_NATIVE")[0] != '0');
