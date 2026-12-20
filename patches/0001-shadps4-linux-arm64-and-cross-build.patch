@@ -7481,7 +7481,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..ffba04d0 100644
+index 1f7ffc05..27e0085e 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -2,11 +2,15 @@
@@ -7648,7 +7648,7 @@ index 1f7ffc05..ffba04d0 100644
          for (const auto& copy : copies) {
              auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
              memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-@@ -216,6 +313,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+@@ -216,9 +313,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                          ObtainBufferFlags flags) {
      const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
      const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
@@ -7658,8 +7658,19 @@ index 1f7ffc05..ffba04d0 100644
 +    }
      const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
      // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
-@@ -228,7 +329,71 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+-    if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
++    // SHADPS4_STREAM_MAX_KB (test): copy read-only bindings up to this size when the command is
++    // recorded, as upstream does, instead of letting the GPU read guest pages later (the game may
++    // rewrite them once it sees the early fence).
++    static const u64 stream_max = [] {
++        const char* env = std::getenv("SHADPS4_STREAM_MAX_KB");
++        return env && env[0] ? std::strtoull(env, nullptr, 10) << 10 : u64{STREAM_THRESHOLD};
++    }();
++    if (!is_written && !skip_stream_buffer && size <= stream_max &&
+         !IsRegionGpuModified(device_addr, size)) {
+         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+         memory->CopySparseMemory(device_addr, data, size);
+@@ -228,7 +336,71 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
      const u64 first_block = device_addr >> block_shift;
      const u64 last_block = (device_addr + size - 1) >> block_shift;
      const auto* arena = GetArena(first_block, last_block);
@@ -7732,7 +7743,7 @@ index 1f7ffc05..ffba04d0 100644
      if (is_written) {
          texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
      }
-@@ -381,7 +546,408 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+@@ -381,7 +553,408 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      return new_arena;
  }
  
@@ -8142,7 +8153,7 @@ index 1f7ffc05..ffba04d0 100644
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -394,51 +960,130 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -394,51 +967,130 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      }
  
      const bool has_bda = instance.IsBufferDeviceAddressSupported();
@@ -8307,7 +8318,7 @@ index 1f7ffc05..ffba04d0 100644
      }
  
      if (has_bda) {
-@@ -451,11 +1096,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +1103,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -8345,7 +8356,7 @@ index 1f7ffc05..ffba04d0 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +1132,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +1139,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
