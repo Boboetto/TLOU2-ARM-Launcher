@@ -17,7 +17,10 @@ start() {
 }
 stop() {
   [ -e "$DEV" ] && setfacl -x "u:$user" "$DEV" 2>/dev/null
-  [ "${was_loaded:-1}" = 0 ] && modprobe -r system_heap 2>/dev/null   # fails harmlessly if still in use
+  # Never unload system_heap: the GPU driver can still be releasing buffers of the game that just
+  # exited, and unloading/reloading the module then froze the RP6 at the next launch (2026-12-20,
+  # twice). The module is harmless when unused and goes away at reboot; the ACL above is undone.
+  :
 }
 
 case "$cmd" in
@@ -29,7 +32,7 @@ case "$cmd" in
     trap 'stop; exit 0' TERM INT HUP
     while kill -0 "$watch_pid" 2>/dev/null; do sleep 1; done
     # The emulator may hold the device a moment longer: retry the unload a few times.
-    for _ in $(seq 10); do stop; lsmod | grep -q '^system_heap ' || break; [ "$was_loaded" = 1 ] && break; sleep 1; done
+    stop
     ;;
   *) echo "usage: game-session.sh hold <pid> <user>" >&2; exit 1 ;;
 esac

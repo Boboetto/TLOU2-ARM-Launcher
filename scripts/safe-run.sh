@@ -39,6 +39,12 @@ busy() {
 }
 if why="$(busy)"; then echo "safe-run: refusing to start: $why" >&2; exit 2; fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+# Give the kernel and GPU driver time to release the previous run's memory before a new one.
+COOLDOWN_S="${COOLDOWN_S:-45}"
+if [ -f "$LOG_DIR/.last-game-end" ]; then
+  wait_s=$(( COOLDOWN_S - ( $(date +%s) - $(stat -c %Y "$LOG_DIR/.last-game-end") ) ))
+  [ "$wait_s" -gt 0 ] && { echo "safe-run: cooldown ${wait_s}s after the previous run" >&2; sleep "$wait_s"; }
+fi
 if [ "$(avail)" -lt 4000 ]; then
   echo "safe-run: only $(avail) MiB available, close something first" >&2; exit 2
 fi
@@ -79,7 +85,8 @@ stop_game() {
   echo "$(date +%T) WATCHDOG: still alive, SIGKILL" | tee -a "$MEMLOG"
   systemctl --user kill --signal=KILL "$UNIT.scope" 2>/dev/null
 }
-trap 'stop_game "interrupted"; exit 130' INT TERM
+trap 'stop_game "interrupted"; touch "$LOG_DIR/.last-game-end"; exit 130' INT TERM
+trap 'touch "$LOG_DIR/.last-game-end"' EXIT
 
 # Per-process split: anonymous RAM, shared (guest memfd backing) and GPU buffer objects.
 proc_mem() {
