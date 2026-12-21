@@ -7194,7 +7194,7 @@ index d9a77ef1..7abda329 100644
                     ? (tsharp.last_level - tsharp.base_level + 1)
                     : 1;
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
-index aae54aa4..a1646f94 100644
+index aae54aa4..641820ec 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
 +++ b/src/video_core/amdgpu/liverpool.cpp
 @@ -1,6 +1,7 @@
@@ -7257,7 +7257,7 @@ index aae54aa4..a1646f94 100644
  Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
      num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
      process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
-@@ -729,11 +768,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
+@@ -729,15 +768,24 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                  const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
                  if (rasterizer) {
                      rasterizer->OnFence();
@@ -7282,6 +7282,11 @@ index aae54aa4..a1646f94 100644
                  if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                      ASSERT(event_eos->size == 1);
                      if (rasterizer) {
+-                        rasterizer->Finish();
++                        rasterizer->FinishBeforeSignal();
+                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
+                         *event_eos->Address() = value;
+                     }
 @@ -748,13 +796,24 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                  const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
                  if (rasterizer) {
@@ -7318,7 +7323,7 @@ index aae54aa4..a1646f94 100644
                      if (rasterizer) {
                          rasterizer->OnFence();
 +                        if (Vulkan::Rasterizer::EopWaitMode() == 5) {
-+                            rasterizer->Finish();
++                            rasterizer->FinishBeforeSignal();
 +                        }
                      }
                      std::memcpy(address, write_data->data, data_size);
@@ -7366,7 +7371,7 @@ index aae54aa4..a1646f94 100644
                  if (rasterizer) {
                      rasterizer->OnFence();
 +                        if (Vulkan::Rasterizer::EopWaitMode() == 5) {
-+                            rasterizer->Finish();
++                            rasterizer->FinishBeforeSignal();
 +                        }
                  }
                  std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
@@ -7402,7 +7407,7 @@ index aae54aa4..a1646f94 100644
                  rasterizer->OnFence();
 +                rasterizer->OnEndOfPipe();
 +                if (Vulkan::Rasterizer::EopWaitMode() == 5) {
-+                    rasterizer->Finish();
++                    rasterizer->FinishBeforeSignal();
 +                }
              }
              release_mem->SignalFence(
@@ -7481,7 +7486,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..27e0085e 100644
+index 1f7ffc05..b2fc68f1 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -2,11 +2,15 @@
@@ -7648,7 +7653,7 @@ index 1f7ffc05..27e0085e 100644
          for (const auto& copy : copies) {
              auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
              memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-@@ -216,9 +313,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+@@ -216,10 +313,34 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                          ObtainBufferFlags flags) {
      const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
      const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
@@ -7657,8 +7662,22 @@ index 1f7ffc05..27e0085e 100644
 +        g_gpu_wrote_since_fence.store(true, std::memory_order_relaxed);
 +    }
      const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
++    // A shader that reads exactly the memory of a GPU image as a plain buffer (TLOU Part II
++    // copies its whole depth and stencil buffers that way) needs the image, not the stale guest
++    // memory behind it. SHADPS4_SYNC_WHOLE_IMAGE=0 turns this off.
++    static const bool sync_whole_images = [] {
++        const char* env = std::getenv("SHADPS4_SYNC_WHOLE_IMAGE");
++        return !(env && env[0] == '0');
++    }();
++    TextureCache::WholeImage whole_image{};
++    if (sync_whole_images && True(flags & ObtainBufferFlags::SyncWholeImage) && !is_written &&
++        size >= 64_KB && (device_addr & 0xff) == 0) {
++        whole_image = texture_cache.FindWholeImage(device_addr, size);
++    }
++    const bool fill_from_image = bool(whole_image.id);
      // For read-only buffers use device local stream buffer to reduce renderpass breaks.
 -    if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
+-        !IsRegionGpuModified(device_addr, size)) {
 +    // SHADPS4_STREAM_MAX_KB (test): copy read-only bindings up to this size when the command is
 +    // recorded, as upstream does, instead of letting the GPU read guest pages later (the game may
 +    // rewrite them once it sees the early fence).
@@ -7667,10 +7686,11 @@ index 1f7ffc05..27e0085e 100644
 +        return env && env[0] ? std::strtoull(env, nullptr, 10) << 10 : u64{STREAM_THRESHOLD};
 +    }();
 +    if (!is_written && !skip_stream_buffer && size <= stream_max &&
-         !IsRegionGpuModified(device_addr, size)) {
++        !fill_from_image && !IsRegionGpuModified(device_addr, size)) {
          const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
          memory->CopySparseMemory(device_addr, data, size);
-@@ -228,7 +336,71 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+         stream_buffer.Commit();
+@@ -228,11 +349,87 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
      const u64 first_block = device_addr >> block_shift;
      const u64 last_block = (device_addr + size - 1) >> block_shift;
      const auto* arena = GetArena(first_block, last_block);
@@ -7721,29 +7741,46 @@ index 1f7ffc05..27e0085e 100644
 +        const char* env = std::getenv("SHADPS4_SPARSE_WRITTEN");
 +        return env && env[0] == '1';
 +    }();
++    // Only bindings this large (the 1222 MiB pool) may leave holes: dropping the writes of
++    // ordinary bindings loses GPU results. SHADPS4_SPARSE_WRITTEN_MIN_MB=0: all sizes, as before.
++    static const u64 sparse_written_min = [] {
++        const char* env = std::getenv("SHADPS4_SPARSE_WRITTEN_MIN_MB");
++        return (env && env[0] ? std::strtoull(env, nullptr, 10) : 16ull) << 20;
++    }();
++    const bool drop_holes = sparse_written && size >= sparse_written_min;
++    // The image is copied into this range, so its pages must be bound like those of a write.
++    const bool gpu_writes = is_written || fill_from_image;
 +    zc_write_binding = zc_write_eligible;
 +    if (zc_write_binding) {
 +        // Everything the GPU touches is bound to the guest's own pages; never-written pages it
 +        // only reads stay unbound (zero), and with SHADPS4_SPARSE_WRITTEN also the ones it writes.
-+        EnsureResident(arena, first_block, last_block, true, !is_written || sparse_written,
-+                       is_written);
++        EnsureResident(arena, first_block, last_block, true, !gpu_writes || drop_holes,
++                       gpu_writes);
 +    } else if (coherent && zero_copy) {
 +        // The GPU works on the guest's own pages, written or not. Never-written pages read by
 +        // the GPU stay unbound (zero); pages it writes are allocated.
-+        EnsureResident(arena, first_block, last_block, true, !is_written, is_written);
++        EnsureResident(arena, first_block, last_block, true, !gpu_writes, gpu_writes);
 +    } else {
 +        // SHADPS4_ZERO_COPY_MIN_KB: smallest GPU-read binding served from the guest's pages.
 +        static const u64 zc_min = [] {
 +            const char* env = std::getenv("SHADPS4_ZERO_COPY_MIN_KB");
 +            return env && env[0] ? std::strtoull(env, nullptr, 10) << 10 : ZERO_COPY_MIN_SIZE;
 +        }();
-+        EnsureResident(arena, first_block, last_block, !is_written && size >= zc_min,
-+                       sparse_written && is_written && size >= ZERO_COPY_MIN_SIZE, is_written);
++        EnsureResident(arena, first_block, last_block, !gpu_writes && size >= zc_min,
++                       drop_holes && is_written && size >= ZERO_COPY_MIN_SIZE, gpu_writes);
 +    }
      if (is_written) {
          texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
      }
-@@ -381,7 +553,408 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+-    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
++    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer && !fill_from_image);
++    if (fill_from_image) {
++        CopyWholeImage(arena, device_addr, whole_image.id, whole_image.stencil);
++    }
+     if (is_written) {
+         gpu_modified_ranges.Add(device_addr, size);
+     }
+@@ -381,7 +578,408 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      return new_arena;
  }
  
@@ -8153,7 +8190,7 @@ index 1f7ffc05..27e0085e 100644
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -394,51 +967,130 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -394,51 +992,139 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      }
  
      const bool has_bda = instance.IsBufferDeviceAddressSupported();
@@ -8254,6 +8291,15 @@ index 1f7ffc05..27e0085e 100644
 +                block += count;
 +                continue;
 +            }
++            if (written && zero_copy && is_hole(block)) {
++                // Untouched by the CPU and written by the GPU: lost if it had been skipped.
++                static u64 kept_holes = 0;
++                if (++kept_holes <= 40 || (kept_holes & 0xff) == 0) {
++                    LOG_WARNING(Render, "GPU-written hole #{} at {:#x} (binding {:#x}-{:#x})",
++                                kept_holes, block << block_shift, first_block << block_shift,
++                                (last_block + 1) << block_shift);
++                }
++            }
 +            if (zero_copy && allow_zero_copy &&
 +                ZeroCopyBlock(block, &memory, &mem_block, written)) {
 +                // Extend over the following blocks backed by the same chunk, contiguously.
@@ -8318,7 +8364,7 @@ index 1f7ffc05..27e0085e 100644
      }
  
      if (has_bda) {
-@@ -451,11 +1103,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +1137,34 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -8356,7 +8402,7 @@ index 1f7ffc05..27e0085e 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +1139,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +1173,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
@@ -8405,8 +8451,56 @@ index 1f7ffc05..27e0085e 100644
      }
      if (is_texel_buffer && !is_written) {
          return SynchronizeMemoryFromImage(arena, device_addr, size);
+@@ -471,6 +1222,47 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+     return false;
+ }
+ 
++void BufferCache::CopyWholeImage(const Buffer* arena, VAddr device_addr, ImageId image_id,
++                                 bool stencil) {
++    Image& image = texture_cache.GetImage(image_id);
++    static u64 copies_done = 0;
++    if (++copies_done <= 20 || (copies_done & 0x3ff) == 0) {
++        LOG_INFO(Render, "Whole image read as a buffer #{}: {:#x} {}x{} {}{}", copies_done,
++                 device_addr, image.info.size.width, image.info.size.height,
++                 vk::to_string(image.info.pixel_format), stencil ? " (stencil)" : "");
++    }
++    ImageInfo info = image.info;
++    if (stencil) {
++        info.guest_address = info.stencil_addr;
++        info.guest_size = info.stencil_size;
++        info.num_bits = 8;
++        info.mips_layout[0].size = info.stencil_size;
++        info.mips_layout[0].offset = 0;
++    }
++    boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
++    for (u32 mip = 0; mip < info.resources.levels; ++mip) {
++        const auto& mip_info = info.mips_layout[mip];
++        buffer_copies.push_back(vk::BufferImageCopy{
++            .bufferOffset = mip_info.offset,
++            .bufferRowLength = mip_info.pitch,
++            .bufferImageHeight = mip_info.height,
++            .imageSubresource{
++                .aspectMask = stencil ? vk::ImageAspectFlags{vk::ImageAspectFlagBits::eStencil}
++                                      : image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
++                .mipLevel = mip,
++                .baseArrayLayer = 0,
++                .layerCount = info.resources.layers,
++            },
++            .imageOffset = {0, 0, 0},
++            .imageExtent = {std::max(info.size.width >> mip, 1u),
++                            std::max(info.size.height >> mip, 1u),
++                            info.props.is_volume ? std::max(info.size.depth >> mip, 1u) : 1u},
++        });
++    }
++    texture_cache.GetTileManager().TileImage(image, info, buffer_copies, arena,
++                                             arena->Offset(device_addr));
++}
++
+ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
+     if (const auto meta = texture_cache.GetMetaInfo(device_addr)) {
+         if (meta->type == TextureCache::MetaType::HTile) {
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index a3ba3cb7..79a88983 100644
+index a3ba3cb7..c2db987a 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
 @@ -3,7 +3,12 @@
@@ -8435,7 +8529,15 @@ index a3ba3cb7..79a88983 100644
  class TextureCache;
  class MemoryTracker;
  class PageManager;
-@@ -51,8 +62,10 @@ class BufferCache {
+@@ -43,6 +54,7 @@ enum class ObtainBufferFlags {
+     IsTexelBuffer = 1 << 1,
+     IgnoreStreamBuffer = 1 << 2,
+     InvalidateTextureCache = 1 << 3,
++    SyncWholeImage = 1 << 4, ///< Shader read: fetch a GPU image stored exactly in this range
+ };
+ DECLARE_ENUM_FLAG_OPERATORS(ObtainBufferFlags)
+ 
+@@ -51,8 +63,10 @@ class BufferCache {
      static constexpr u64 ARENA_PAGE_BITS = 32;
      static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
      static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
@@ -8447,7 +8549,7 @@ index a3ba3cb7..79a88983 100644
  
  public:
      explicit BufferCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-@@ -120,6 +133,9 @@ public:
+@@ -120,6 +134,9 @@ public:
      /// Mark region as modified from the GPU
      void MarkRegionAsGpuModified(VAddr addr, size_t size);
  
@@ -8457,11 +8559,14 @@ index a3ba3cb7..79a88983 100644
      /// Synchronizes all buffers needed for DMA.
      void SynchronizeDmaBuffers();
  
-@@ -142,7 +158,33 @@ private:
+@@ -142,7 +159,36 @@ private:
  
      const Buffer* GetArena(u64 first_block, u64 last_block);
  
 -    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
++    /// Writes a GPU image (or its stencil plane) to the memory it stands for, tiled.
++    void CopyWholeImage(const Buffer* arena, VAddr device_addr, ImageId image_id, bool stencil);
++
 +    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
 +                        bool allow_zero_copy = false, bool skip_holes = false,
 +                        bool written = false);
@@ -8492,7 +8597,7 @@ index a3ba3cb7..79a88983 100644
  
      void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
  
-@@ -186,6 +228,43 @@ private:
+@@ -186,6 +232,43 @@ private:
      };
      IntervalList<Backing> resident_ranges;
  
@@ -9010,7 +9115,7 @@ index 0a9b41fe..ede51224 100644
      std::optional<ScreenshotReadback> pending_screenshot;
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..c17201de 100644
+index 1c8a5123..b79c1b0f 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,15 @@
@@ -9458,7 +9563,7 @@ index 1c8a5123..c17201de 100644
      DebugState.IncDispatch();
  
      ResetBindings(true);
-@@ -426,6 +773,45 @@ void Rasterizer::OnSubmit() {
+@@ -426,6 +773,59 @@ void Rasterizer::OnSubmit() {
  
  void Rasterizer::OnFence() {
      texture_cache.ProcessDownloadImages();
@@ -9489,8 +9594,22 @@ index 1c8a5123..c17201de 100644
 +
 +void Rasterizer::DeferUntilGpuDone(Common::UniqueFunction<void>&& func) {
 +    // Recorded against the commands so far, which are submitted at once.
-+    scheduler.DeferPriorityOperation(std::move(func));
++    deferred_signals.fetch_add(1, std::memory_order_relaxed);
++    scheduler.DeferPriorityOperation([this, func = std::move(func)]() mutable {
++        func();
++        deferred_signals.fetch_sub(1, std::memory_order_release);
++        deferred_signals.notify_all();
++    });
 +    scheduler.Flush();
++}
++
++void Rasterizer::FinishBeforeSignal() {
++    // A label written at once must not be overtaken by an older one the priority thread still
++    // has to write: the stale value would stay and the game's label wait never end.
++    scheduler.Finish();
++    while (const u32 pending = deferred_signals.load(std::memory_order_acquire)) {
++        deferred_signals.wait(pending, std::memory_order_acquire);
++    }
 +}
 +
 +void Rasterizer::OnEndOfPipe() {
@@ -9504,7 +9623,7 @@ index 1c8a5123..c17201de 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -853,7 +1239,26 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -853,13 +1253,36 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              const auto vsharp = desc.GetSharp(stage);
              const u64 size =
                  vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
@@ -9532,7 +9651,27 @@ index 1c8a5123..c17201de 100644
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
              } else {
                  if (size != vsharp.GetSize()) {
-@@ -920,6 +1325,40 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+                     LOG_DEBUG(Render, "Clamped size from {} to {} for stage {:#x}",
+                               vsharp.GetSize(), size, stage.pgm_hash);
+                 }
++                if (size >= 16_KB) {
++                    texture_cache.LogBufferOverGpuImage(stage.pgm_hash, vsharp.base_address, size,
++                                                        desc.is_written, desc.is_formatted);
++                }
+                 VideoCore::ObtainBufferFlags flags = {};
+                 if (desc.is_written) {
+                     flags |= VideoCore::ObtainBufferFlags::IsWritten;
+@@ -867,6 +1290,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+                 if (desc.is_formatted) {
+                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
+                 }
++                if (!desc.is_written) {
++                    flags |= VideoCore::ObtainBufferFlags::SyncWholeImage;
++                }
+                 const auto [buffer, offset] =
+                     buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
+                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
+@@ -920,6 +1346,40 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
  
      for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
          const auto& image_desc = stage.images[image_idx];
@@ -9573,7 +9712,7 @@ index 1c8a5123..c17201de 100644
          const auto tsharp = image_desc.GetSharp(stage);
          const auto data_fmt = tsharp.GetDataFmt();
          const auto num_fmt = tsharp.GetNumberFmt();
-@@ -930,12 +1369,34 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -930,12 +1390,34 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
          }
  
          if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
@@ -9611,7 +9750,7 @@ index 1c8a5123..c17201de 100644
              image_bindings[num_images++].image_id = {};
              write_image_descriptor(image_idx, 1, image_desc.is_written);
              continue;
-@@ -1416,7 +1877,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -1416,7 +1898,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
@@ -9623,7 +9762,7 @@ index 1c8a5123..c17201de 100644
      {
          std::scoped_lock lock{mapped_ranges_mutex};
          mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-@@ -1607,18 +2071,41 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1607,18 +2092,41 @@ void Rasterizer::UpdateDepthStencilState() const {
              regs.depth_control.backface_enable
                  ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                  : front_op;
@@ -9677,20 +9816,21 @@ index 1c8a5123..c17201de 100644
                                             !stencil_clear ? back.stencil_write_mask : 0U);
          dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index 1cbb7420..7154717f 100644
+index 1cbb7420..3be49cfe 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -3,6 +3,9 @@
+@@ -3,6 +3,10 @@
  
  #pragma once
  
++#include <atomic>
 +#include <mutex>
 +#include <vector>
 +
  #include "common/recursive_lock.h"
  #include "common/sx_lock.h"
  #include "video_core/buffer_cache/buffer_cache.h"
-@@ -21,11 +24,24 @@ class MemoryManager;
+@@ -21,11 +25,24 @@ class MemoryManager;
  
  namespace Vulkan {
  
@@ -9715,17 +9855,27 @@ index 1cbb7420..7154717f 100644
      explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                          AmdGpu::Liverpool* liverpool);
      ~Rasterizer();
-@@ -84,6 +100,9 @@ public:
+@@ -84,6 +101,10 @@ public:
      void Finish();
      void OnSubmit();
      void OnFence();
 +    void OnEndOfPipe();
 +    void DeferUntilGpuDone(Common::UniqueFunction<void>&& func);
++    void FinishBeforeSignal();
 +    static int EopWaitMode();
  
      PipelineCache& GetPipelineCache() {
          return pipeline_cache;
-@@ -119,6 +138,9 @@ private:
+@@ -105,6 +126,8 @@ public:
+ #endif
+ 
+ private:
++    std::atomic<u32> deferred_signals{0};
++
+     void PrepareRenderState(const GraphicsPipeline* pipeline);
+     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+     void Resolve();
+@@ -119,6 +142,9 @@ private:
      void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
  
      bool FilterDraw();
@@ -9735,7 +9885,7 @@ index 1cbb7420..7154717f 100644
  
      void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                       Shader::PushData& push_data);
-@@ -162,7 +184,7 @@ private:
+@@ -162,7 +188,7 @@ private:
          VideoCore::ImageId image_id;
          VideoCore::TextureCache::ImageDesc desc;
      };
@@ -9744,7 +9894,7 @@ index 1cbb7420..7154717f 100644
  
      struct StageImageWrites {
          u32 first_image_binding;
-@@ -174,7 +196,7 @@ private:
+@@ -174,7 +200,7 @@ private:
      std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      ImageBinding db_desc;
  
@@ -9876,19 +10026,20 @@ index 5b99e73b..b014e1ce 100644
          pitch == size.height && size.depth == 1 && resources.levels == std::bit_width(pitch) &&
          resources.layers == 1 && num_samples == 1 && props.is_block && props.is_pow2 && !alt_tile &&
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index 03484d6d..c0bae106 100644
+index 03484d6d..1ccf2eef 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,9 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
++#include <unordered_map>
 +#include <cstdlib>
 +#include <unistd.h>
  #include <algorithm>
  #include <limits>
  #include <xxhash.h>
-@@ -90,6 +92,35 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
+@@ -90,6 +93,35 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
          std::max<s64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
                        min_critical_floor));
      trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
@@ -9924,7 +10075,132 @@ index 03484d6d..c0bae106 100644
  }
  
  TextureCache::~TextureCache() = default;
-@@ -963,6 +994,31 @@ void TextureCache::RegisterImage(ImageId image_id) {
+@@ -251,6 +283,85 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+     }
+ }
+ 
++static bool LogRtUploads() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("SHADPS4_LOG_RT_UPLOADS");
++        return env && env[0] == '1';
++    }();
++    return enabled;
++}
++
++TextureCache::WholeImage TextureCache::FindWholeImage(VAddr address, u64 size) {
++    WholeImage found{};
++    u64 newest = 0;
++    ForEachImageWithAddress(address, [&](ImageId image_id, Image& image) {
++        if (image.info.guest_address != address) {
++            return;
++        }
++        if (image.info.guest_size == size && image.info.num_samples == 1 &&
++            image.info.pixel_format != vk::Format::eUndefined && image.HasGpuValidData()) {
++            if (!found.id || image.tick_accessed_last >= newest) {
++                found = {image_id, false};
++                newest = image.tick_accessed_last;
++            }
++            return;
++        }
++        const ImageId depth_id = GetAssociatedDepth(image);
++        if (!depth_id) {
++            return;
++        }
++        const Image& depth = slot_images[depth_id];
++        if (depth.info.props.has_stencil && depth.info.stencil_addr == address &&
++            depth.info.stencil_size == size && depth.info.num_samples == 1 &&
++            depth.HasGpuValidData() &&
++            (!found.id || depth.tick_accessed_last >= newest)) {
++            found = {depth_id, true};
++            newest = depth.tick_accessed_last;
++        }
++    });
++    return found;
++}
++
++void TextureCache::LogBufferOverGpuImage(u64 shader, VAddr address, u64 size, bool written,
++                                         bool formatted) {
++    if (!LogRtUploads()) {
++        return;
++    }
++    static std::unordered_map<u64, u32> seen;
++    u32& calls = seen[HashCombine(shader, u64(address + written))];
++    if (calls >= 200 || seen.size() > 6000) {
++        return;
++    }
++    ++calls;
++    u32 shown = 0;
++    ForEachImageInRegion(address, size, [&](ImageId, Image& img) {
++        if (!img.HasGpuValidData() || img.info.size.width < 240 || ++shown > 4) {
++            return;
++        }
++        calls = 200;
++        const bool handled = formatted && !written && img.info.guest_address == address;
++        LOG_WARNING(Render,
++                    "BUF over image: sh {:#x} {} {} {:#x}+{:#x} image {:#x}+{:#x} {}x{} {} tile {} {}",
++                    shader, written ? "WRITE" : "READ", formatted ? "fmt" : "raw", address, size,
++                    img.info.guest_address, img.info.guest_size, img.info.size.width,
++                    img.info.size.height, vk::to_string(img.info.pixel_format),
++                    static_cast<u32>(img.info.tile_mode), handled ? "handled" : "NOSYNC");
++    });
++}
++
++void TextureCache::LogFreedImage(ImageId image_id, u32 line) {
++    if (!LogRtUploads()) {
++        return;
++    }
++    const Image& img = slot_images[image_id];
++    static u32 count = 0;
++    if (img.HasGpuValidData() && img.info.size.width >= 480 && ++count <= 400) {
++        LOG_WARNING(Render, "GPU image freed: line {} {:#x} {}x{} {}", line,
++                    img.info.guest_address, img.info.size.width, img.info.size.height,
++                    vk::to_string(img.info.pixel_format));
++    }
++}
++
+ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
+     ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
+         if (image.gpu_hash == 0) {
+@@ -892,6 +1003,38 @@ void TextureCache::RefreshImage(Image& image) {
+         image.cpu_hash = hash;
+     }
+ 
++    // SHADPS4_LOG_RT_UPLOADS=1: names every screen-sized uncompressed image filled from guest
++    // memory instead of by the GPU, and the GPU images that overlap that memory (aliasing).
++    static const bool log_uploads = [] {
++        const char* env = std::getenv("SHADPS4_LOG_RT_UPLOADS");
++        return env && env[0] == '1';
++    }();
++    if (log_uploads && !image.info.props.is_block && image.info.size.width >= 480 &&
++        image.info.size.height >= 270) {
++        const auto describe = [](const Image& img) {
++            return fmt::format("{:#x}+{:#x} {}x{}x{} pitch {} {} tile {} flags {:#x}",
++                               img.info.guest_address, img.info.guest_size, img.info.size.width,
++                               img.info.size.height, img.info.resources.layers, img.info.pitch,
++                               vk::to_string(img.info.pixel_format),
++                               static_cast<u32>(img.info.tile_mode), static_cast<u32>(img.flags));
++        };
++        static std::unordered_map<u64, u32> seen;
++        const u64 key = HashCombine(image.info.guest_address,
++                                    (u64(image.info.pixel_format) << 32) | image.info.pitch);
++        if (const u32 n = ++seen[key]; n <= 3 || n == 30 || n == 300) {
++            LOG_WARNING(Render, "RT upload #{}: {} gpu_buffer={}", n, describe(image),
++                        buffer_cache.IsRegionGpuModified(image.info.guest_address,
++                                                         image.info.guest_size));
++            ForEachImageInRegion(image.info.guest_address, image.info.guest_size,
++                                 [&](ImageId, Image& other) {
++                                     if (&other != &image && other.HasGpuValidData()) {
++                                         LOG_WARNING(Render, "RT upload   over GPU image {}",
++                                                     describe(other));
++                                     }
++                                 });
++        }
++    }
++
+     image.gpu_hash = 0;
+ 
+     const u32 num_layers = image.info.resources.layers;
+@@ -963,6 +1106,31 @@ void TextureCache::RegisterImage(ImageId image_id) {
      image.flags |= ImageFlagBits::Registered;
      image.memory_usage_counter = &total_used_memory;
      total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
@@ -9956,7 +10232,7 @@ index 03484d6d..c0bae106 100644
      image_lru_cache.Insert(image, gc_tick);
      const auto& info = image.info;
      ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
-@@ -1114,9 +1170,12 @@ void TextureCache::GarbageCollectImages() {
+@@ -1114,9 +1282,12 @@ void TextureCache::GarbageCollectImages() {
      const auto configure = [&](bool allow_aggressive) {
          pressured = memory_usage >= pressure_gc_memory;
          aggresive = allow_aggressive && memory_usage >= critical_gc_memory;
@@ -9972,13 +10248,34 @@ index 03484d6d..c0bae106 100644
      const auto clean_up = [&](Image& image) {
          if (num_deletions == 0) {
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 636a6298..6b6bb587 100644
+index 636a6298..2f345f3e 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
-@@ -142,6 +142,25 @@ public:
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <source_location>
++
+ #include <mutex>
+ #include <optional>
+ #include <thread>
+@@ -142,6 +144,37 @@ public:
      /// Retrieves image whose address matches provided
      [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
  
++    /// GPU image (or the stencil plane of one) stored exactly in this range, whose current
++    /// contents only the GPU image holds.
++    struct WholeImage {
++        ImageId id{};
++        bool stencil{};
++    };
++    [[nodiscard]] WholeImage FindWholeImage(VAddr address, u64 size);
++
++    /// Debug aid (SHADPS4_LOG_RT_UPLOADS): logs, once per shader and address, a buffer binding
++    /// over an image whose current contents only the GPU image holds.
++    void LogBufferOverGpuImage(u64 shader, VAddr address, u64 size, bool written, bool formatted);
++
 +    /// Debug aid: whether this image id still names a live image at this address.
 +    [[nodiscard]] bool IsImageAlive(ImageId id, VAddr address) {
 +        static_cast<void>(address);
@@ -10001,8 +10298,21 @@ index 636a6298..6b6bb587 100644
      /// Retrieves an image view with the properties of the specified image id.
      [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc);
  
+@@ -389,7 +422,11 @@ private:
+     void TouchImage(Image& image);
+ 
+     /// Removes image from the cache and schedules it for deletion.
+-    void FreeImage(ImageId image_id) {
++    void LogFreedImage(ImageId image_id, u32 line);
++
++    void FreeImage(ImageId image_id,
++                   std::source_location where = std::source_location::current()) {
++        LogFreedImage(image_id, where.line());
+         {
+             std::scoped_lock lk{slot_images[image_id].mutex};
+             UntrackImage(image_id);
 diff --git a/src/video_core/texture_cache/tile_manager.cpp b/src/video_core/texture_cache/tile_manager.cpp
-index 4e079f81..638092e9 100644
+index 4e079f81..9d73d29b 100644
 --- a/src/video_core/texture_cache/tile_manager.cpp
 +++ b/src/video_core/texture_cache/tile_manager.cpp
 @@ -195,6 +195,12 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
@@ -10018,10 +10328,17 @@ index 4e079f81..638092e9 100644
      if (!info.props.is_tiled) {
          return {in_buffer, in_offset};
      }
-@@ -280,6 +286,10 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer*
+@@ -279,7 +285,16 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer*
+ 
  void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
                              const VideoCore::Buffer* out_buffer, u64 out_offset) {
-     const auto& info = in_image.info;
+-    const auto& info = in_image.info;
++    TileImage(in_image, in_image.info, buffer_copies, out_buffer, out_offset);
++}
++
++void TileManager::TileImage(Image& in_image, const ImageInfo& info,
++                            std::span<vk::BufferImageCopy> buffer_copies,
++                            const VideoCore::Buffer* out_buffer, u64 out_offset) {
 +    if (info.guest_size > 1_GB) {
 +        LOG_WARNING(Render_Vulkan, "Not tiling a {} MiB image", info.guest_size >> 20);
 +        return;
@@ -10029,3 +10346,19 @@ index 4e079f81..638092e9 100644
      if (!info.props.is_tiled) {
          for (auto& copy : buffer_copies) {
              copy.bufferOffset += out_offset;
+diff --git a/src/video_core/texture_cache/tile_manager.h b/src/video_core/texture_cache/tile_manager.h
+index e54b8626..d9025220 100644
+--- a/src/video_core/texture_cache/tile_manager.h
++++ b/src/video_core/texture_cache/tile_manager.h
+@@ -49,6 +49,11 @@ public:
+     void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
+                    const VideoCore::Buffer* out_buffer, u64 out_offset);
+ 
++    /// Tiles with the layout of `info`, which may describe one plane of the image (stencil).
++    void TileImage(Image& in_image, const ImageInfo& info,
++                   std::span<vk::BufferImageCopy> buffer_copies,
++                   const VideoCore::Buffer* out_buffer, u64 out_offset);
++
+     std::pair<const Buffer*, u64> DetileImage(const VideoCore::Buffer* in_buffer, u64 in_offset,
+                                               const ImageInfo& info);
+ 
