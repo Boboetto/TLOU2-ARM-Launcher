@@ -568,6 +568,28 @@ uintptr_t guest_cpu_host_function(void* fn) {
     return address;
 }
 
+// The guest runs with denormals off (MXCSR 0x9fc0). FEX only sets FPCR where guest code executes
+// ldmxcsr, and translated code not at all: set it at every entry. Without it TLOU Part II divides
+// by a denormal in a shape cast and loops forever on infinities.
+// SHADPS4_GUEST_FPCR=0: leave the host's mode alone.
+static uint64_t GuestFpcr(uint32_t mxcsr) {
+    static constexpr uint64_t rounding[4] = {0, 2, 1, 3}; // nearest, down, up, to zero
+    return (mxcsr & 0x8040 ? 1ull << 24 : 0) | rounding[(mxcsr >> 13) & 3] << 22;
+}
+static uint64_t ApplyGuestFpcr(uint32_t mxcsr) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("SHADPS4_GUEST_FPCR");
+        return !(e && e[0] == '0');
+    }();
+    uint64_t old;
+    asm volatile("mrs %0, fpcr" : "=r"(old));
+    const uint64_t wanted = GuestFpcr(mxcsr);
+    if (enabled && old != wanted) {
+        asm volatile("msr fpcr, %0" ::"r"(wanted));
+    }
+    return old;
+}
+
 uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) {
     return guest_cpu_call_ex(fn, count, args, 0, nullptr, nullptr);
 }
@@ -624,6 +646,7 @@ uint64_t guest_cpu_call_ex(uintptr_t fn, unsigned count, const uint64_t* args, u
     }
     s.gregs[REG_RAX] = 0;
     ++t->depth;
+    ApplyGuestFpcr(t->thread->CurrentFrame->State.mxcsr);
     ctx->HandleCallback(t->thread, fn);
     --t->depth;
     const uint64_t result = s.gregs[REG_RAX];
@@ -647,6 +670,7 @@ void guest_cpu_set_fp_control(uint32_t mxcsr, uint16_t fcw) {
     auto& s = Current()->thread->CurrentFrame->State;
     s.mxcsr = mxcsr;
     s.FCW = fcw;
+    ApplyGuestFpcr(mxcsr); // host functions too, as on x86
 }
 
 void guest_cpu_set_gs(void* base) {
@@ -887,9 +911,11 @@ void RunOnJit(rx::GuestContext* c, uint64_t target) {
     // takes the slot of the caller's return address, so the callee sees the same stack.
     s.gregs[FEXCore::X86State::REG_RSP] = rsp + 16;
     ++t->depth;
+    ApplyGuestFpcr(c->mxcsr);
     ctx->HandleCallback(t->thread, target);
     --t->depth;
     StateToContext(s, c);
+    ApplyGuestFpcr(c->mxcsr);
     // The callee returned through FEX's trampoline, which leaves RSP one slot higher than a plain
     // `ret` would: put it where the translated caller expects it (return address popped).
     c->gpr[rx::Rsp] = rsp + 8;
@@ -1024,6 +1050,7 @@ uint64_t CallNative(rx::GuestFunction f, unsigned count, const uint64_t* args, u
         std::memcpy(c->vector[i], &vecs[i], 16);
     }
     NativeDepthAdd(1);
+    ApplyGuestFpcr(c->mxcsr);
     f(c);
     NativeDepthAdd(-1); // a fiber switch inside f may have moved this frame to another thread
     const uint64_t result = c->gpr[rx::Rax];
@@ -1201,6 +1228,7 @@ __attribute__((noinline)) static void NativeAfterSwitch() {
         co->context->fsBase = s.fs_cached; // TLS belongs to the thread, not the fiber
         co->context->gsBase = s.gs_cached;
     }
+    ApplyGuestFpcr(co->context->mxcsr);
     auto release = post_release;
     void* previous = post_previous;
     post_release = nullptr;
@@ -1253,6 +1281,7 @@ extern "C" [[noreturn]] void rx_coro_main(NativeCoro* co) {
     if (co->reset_fpu) {
         c->mxcsr = 0x9fc0;
         c->x87Control = 0x037f;
+        ApplyGuestFpcr(c->mxcsr);
     }
     if (auto f = NativeLookup(co->entry)) {
         f(c);
