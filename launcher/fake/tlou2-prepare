@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Stand-in for the real tlou2-prepare: same words on stdout, no work. Remembers where it was stopped.
+# FAKE_STEP: seconds per step. FAKE_FAIL=<step>: stops there with an error.
+set -u
+src="${1:?usage: tlou2-prepare <pkg|folder>}"
+dir=$(python3 -Ic 'import json,sys; print(json.load(open(sys.argv[1]))["game_dir"])' "$HOME/.config/tlou2-arm/settings.json")
+mark="${XDG_STATE_HOME:-$HOME/.local/state}/tlou2-arm/fake-step"
+n=$(cat "$mark" 2>/dev/null || echo 0)
+trap 'echo "$n" > "$mark"; exit 143' TERM INT
+for ((; n <= 200; n++)); do
+  if   ((n < 60));  then t="Estraggo i file del gioco"
+  elif ((n < 180)); then t="Ricompilo per ARM64: parte $(( (n - 60) * 550 / 120 + 1 )) di 550"
+  else t="Installo"; fi
+  echo "PROGRESS $n 200 $t"
+  [ "$n" = "${FAKE_FAIL:-none}" ] && { echo "$n" > "$mark"; echo "ERROR Il disco si è riempito durante l'estrazione"; exit 1; }
+  sleep "${FAKE_STEP:-0.15}"
+done
+[ -f "$src" ] && [ ! -e "$dir" ] && mkdir -p "$dir" && : > "$dir/eboot.bin"
+rm -f "$mark"
+echo DONE

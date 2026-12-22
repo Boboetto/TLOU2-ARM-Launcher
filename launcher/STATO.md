@@ -1,15 +1,53 @@
 # Stato del launcher
 
-## Domande per chi lavora sulla RP6
-1. **Nativo o shadPS4?** L'utente chiede se ha senso installare e usare il gioco nativamente sulla RP6
-   o se conviene continuare con shadPS4. Letto il repo, la mia proposta è: shadPS4 compilato ARM64 +
-   gioco ricompilato ARM64 (`librx_hot.so`), con il JIT di FEX solo per le funzioni non tradotte.
-   shadPS4 resta comunque necessario per grafica, audio e librerie di sistema PS4.
-   Confermi che `tlou2-play` avvierà questa versione, e non quella x86-64 sotto FEX?
+Rust + SDL3 + OpenGL ES 3: un solo binario ARM64 di circa 1 MB, con font e shader inclusi. Serve solo
+`libSDL3.so.0` (sulla RP6 c'è già). OpenGL ES e non Vulkan perché basta per il menu e KWin lo usa già.
 
 ## Fatto
-- Ramo `launcher` creato.
-- Tecnologia: Rust + SDL3. Un solo binario ARM64, font inclusi, SDL3 come unica libreria grafica richiesta.
+- **Home**: ritratto animato (camera, luce, nebbia, polvere, grana), menu a pennellate, tasto grande Inizia / Riprendi / Gioca.
+- **Scelta della copia**: PKG o cartella, anche da scheda SD. Legge CUSA e versione; rifiuta aggiornamenti e altri giochi.
+- **Controllo**: spazio libero, RAM + swap, disco di installazione se ce n'è più di uno.
+- **Preparazione**: percentuale, tempo rimasto, interruzione e ripresa, errori con percorso del log.
+- **Gioca**: animazione, poi il launcher chiude finestra, audio e gamepad e torna quando `tlou2-play` finisce.
+- **Impostazioni**: lingua, altezza, fps, energia, suoni. Menu in italiano; in inglese per le altre lingue.
+- **Ripristino**: il profilo energia torna quello di prima anche dopo un crash del launcher.
+- Senza `tlou2-prepare` o `tlou2-play` mostra un avviso chiaro e resta usabile.
+
+## Provato
+Sul laptop, con i comandi finti e PKG finti: flusso intero, interruzione e ripresa, errore, comandi mancanti,
+tocco simulato, crash durante il gioco, sessione KDE Wayland virtuale. Binario aarch64 avviato con qemu.
+**Non provato**: RP6 vera, gamepad vero, tocco vero, audio ascoltato, passaggio alla finestra vera del gioco.
+
+## Contratto con gli script
+- Si cercano in `$TLOU2_ARM_BIN`, poi accanto al launcher, poi in `PATH`.
+- `tlou2-prepare <pkg|cartella>`: prima di avviarlo il launcher scrive `game_dir` in `settings.json`.
+  Con un PKG è la **destinazione** (es. `~/Games/CUSA10249`); con una cartella è la cartella stessa.
+  Alla fine lì deve esserci `eboot.bin`, altrimenti Gioca avvisa e non parte.
+- Interrompere = `SIGTERM` a tutto il gruppo di processi, `SIGKILL` dopo 20 s. Riprendere = stesso comando, stessi argomenti.
+- `PROGRESS`: meglio un solo `<totale>` per tutta la preparazione, così la percentuale non torna indietro.
+- `tlou2-play`: può scrivere `PROGRESS` mentre carica. La finestra del launcher si chiude quando perde il fuoco
+  per 1,5 s, o dopo 45 s senza `PROGRESS`. Lo script deve restare vivo finché il gioco è aperto.
+- Se il launcher muore, gli script ricevono `SIGTERM`: lì vanno annullate le modifiche fatte da loro.
+- `game-session.sh hold` va chiamato con il pid di `tlou2-play`.
+- `power` vale `powersave`, `balanced` o `performance`. Lo applica e lo ripristina **il launcher** con `powerprofilesctl`:
+  `tlou2-play` non deve toccarlo.
+- stderr finisce in `~/.local/state/tlou2-arm/tlou2-{prepare,play}.log`.
+
+## Compilare e provare
+- `launcher/build.sh aarch64` (serve podman) → `launcher/dist/aarch64/tlou2-arm-launcher`
+- Prova con i comandi finti: `TLOU2_ARM_BIN=$PWD/launcher/fake launcher/dist/x86_64/tlou2-arm-launcher`.
+  `TLOU2_LAUNCHER_WINDOW=1` per averlo in finestra.
+- Immagini dell'utente: `~/.local/share/tlou2-arm/art/banner.jpg` (738x414) e `skyline.jpg` (399x501). Mai nel repo.
 
 ## Manca
-- Schermata principale, preparazione, impostazioni, comandi finti, compilazione aarch64.
+- Voce nel menu di KDE / modalità gioco, icona, installazione sulla RP6.
+- `tlou2-prepare` e `tlou2-play` veri.
+
+## Dubbi
+1. Quali codici di lingua accetta il gioco? Ora: it en fr de es pt pl ru.
+2. Su ArmadaOS c'è `powerprofilesctl`? Se manca, il profilo energia viene ignorato.
+3. Quanto spazio serve davvero oltre al gioco? Ora il launcher chiede 4 GB in più.
+4. Serve anche il PKG dell'aggiornamento? Ora viene rifiutato.
+
+## Risolti
+- Nativo o shadPS4: gioco ricompilato ARM64 (`librx_game.so`) dentro shadPS4 ARM64 nativo. Confermato da chi lavora sulla RP6.

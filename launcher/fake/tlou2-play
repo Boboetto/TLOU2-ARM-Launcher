@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Stand-in for the real tlou2-play. FAKE_CRASH=1: ends with an error.
+trap 'exit 143' TERM INT
+for i in 1 2 3 4 5 6; do echo "PROGRESS $i 6 Preparo gli shader"; sleep 1; done
+[ -n "${FAKE_CRASH:-}" ] && { echo "ERROR shadPS4 si è chiuso (segnale 11)"; exit 1; }
+echo DONE
