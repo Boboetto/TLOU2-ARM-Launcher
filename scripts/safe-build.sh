@@ -30,8 +30,9 @@ systemctl --user set-property --runtime "$SCOPE" \
 log "Container capped at $BOX_MEM_MAX RAM + $BOX_SWAP_MAX swap; building $TARGET with -j$JOBS, ThinLTO jobs $LTO_JOBS"
 
 cd "$SHADPS4_DIR"
-FLAGS="-fuse-ld=lld -Wl,--thinlto-jobs=$LTO_JOBS"
-if ! grep -q -- "--thinlto-jobs=$LTO_JOBS" "$BUILD_NAME"/CMakeCache.txt; then
+# The cache makes a link after a small change take seconds instead of minutes.
+FLAGS="-fuse-ld=lld -Wl,--thinlto-jobs=$LTO_JOBS -Wl,--thinlto-cache-dir=lto-cache -Wl,--thinlto-cache-policy=cache_size_bytes=2g"
+if ! grep -q -- "--thinlto-jobs=$LTO_JOBS -Wl,--thinlto-cache-dir" "$BUILD_NAME"/CMakeCache.txt; then
   in_box env SYSROOT_X86_64="$SYSROOT_X86_64" cmake -B "$BUILD_NAME" -DCMAKE_EXE_LINKER_FLAGS="$FLAGS" >/dev/null
 fi
 rc=0

@@ -824,6 +824,7 @@ uint64_t guest_cpu_tsc_frequency(void) {
 // rx::Dispatch: host stubs run the host function, other guest code runs on the JIT.
 // ---------------------------------------------------------------------------------------------
 #include <dlfcn.h>
+#include <link.h>
 #include <algorithm>
 #include "rx/Runtime.hpp"
 
@@ -831,10 +832,40 @@ namespace {
 
 struct NativeModule {
     rx::GuestFunction (*lookup)(std::uint64_t);
-    const std::uint64_t* base;
+    uintptr_t code_begin, code_end; // the translated code itself
 };
-std::vector<NativeModule> native_modules;
+// The game and its libraries. Only grows, and is read without a lock.
+std::array<NativeModule, 8> native_modules;
+std::atomic<unsigned> native_module_count{0};
 std::atomic<bool> native_enabled{false};
+
+void AddNativeModule(rx::GuestFunction (*lookup)(std::uint64_t)) {
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
+    const unsigned count = native_module_count.load(std::memory_order_relaxed);
+    if (count == native_modules.size()) {
+        Fatal("too many translated modules");
+    }
+    NativeModule module{lookup, 0, 0};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* data) {
+            auto& m = *static_cast<NativeModule*>(data);
+            const auto code = reinterpret_cast<uintptr_t>(m.lookup);
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& segment = info->dlpi_phdr[i];
+                const uintptr_t begin = info->dlpi_addr + segment.p_vaddr;
+                if (segment.p_type == PT_LOAD && code >= begin && code < begin + segment.p_memsz) {
+                    m.code_begin = begin;
+                    m.code_end = begin + segment.p_memsz;
+                    return 1;
+                }
+            }
+            return 0;
+        },
+        &module);
+    native_modules[count] = module;
+    native_module_count.store(count + 1, std::memory_order_release);
+}
 
 struct NativeThread {
     rx::GuestContext* ctx = nullptr;
@@ -860,7 +891,28 @@ rx::GuestFunction NativeLookup(uint64_t address) {
     if (!native_enabled.load(std::memory_order_acquire)) {
         return nullptr;
     }
-    for (const auto& m : native_modules) {
+    const unsigned count = native_module_count.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < count; ++i) {
+        if (auto f = native_modules[i].lookup(address)) {
+            return f;
+        }
+    }
+    return nullptr;
+}
+
+// For translated code at `caller` that found nothing in its own module: a function of another one.
+// (A function left to the JIT asks for its own address: it must not get itself back.)
+rx::GuestFunction OtherModuleLookup(uint64_t address, const void* caller) {
+    const auto from = reinterpret_cast<uintptr_t>(caller);
+    const unsigned count = native_module_count.load(std::memory_order_acquire);
+    if (count < 2 || !native_enabled.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& m = native_modules[i];
+        if (from >= m.code_begin && from < m.code_end) {
+            continue;
+        }
         if (auto f = m.lookup(address)) {
             return f;
         }
@@ -1155,7 +1207,7 @@ rx_skip_to_jit:
 )");
 
 bool NativeFibers() {
-    return native_enabled.load(std::memory_order_relaxed) && !native_modules.empty();
+    return native_enabled.load(std::memory_order_relaxed) && native_module_count.load(std::memory_order_relaxed) != 0;
 }
 
 __attribute__((noinline)) static NativeCoro* CurrentCoro() {
@@ -1305,14 +1357,17 @@ uint64_t NativeFiberRbp(const NativeCoro* coro) {
 // Runtime functions the translated code calls (declared in rx/Runtime.hpp, rx/Cpu.hpp).
 #define RX_EXPORT __attribute__((visibility("default")))
 namespace rx {
-RX_EXPORT void RegisterGuestModule(GuestFunction (*lookup)(std::uint64_t), const std::uint64_t* base) {
-    native_modules.push_back({lookup, base});
+RX_EXPORT void RegisterGuestModule(GuestFunction (*lookup)(std::uint64_t), const std::uint64_t*) {
+    AddNativeModule(lookup);
 }
-RX_EXPORT GuestFunction HostLookup(std::uint64_t address) {
+RX_EXPORT __attribute__((noinline)) GuestFunction HostLookup(std::uint64_t address) {
     const uint64_t offset = address - reinterpret_cast<uintptr_t>(stubs);
     if (offset < StubBytes && offset % StubSize == 0 && offset != 0) {
         NativeContext()->rip = address;
         return &NativeHostCall;
+    }
+    if (auto function = OtherModuleLookup(address, __builtin_return_address(0))) {
+        return function;
     }
     // Guest code without a translation (other modules, functions left to the JIT). RecompileX
     // declares UnknownTarget [[noreturn]], so the translated caller cannot continue after it:
@@ -1500,7 +1555,9 @@ long guest_cpu_load_native(const char* path, uintptr_t module_base) {
     // SHADPS4_NATIVE_SKIP=elf_addr,...: send those translated functions back to the JIT (bisecting a
     // translation bug without rebuilding). Their entry becomes a jump to rx_skip_to_jit, which also
     // catches direct calls between translated functions.
-    if (const char* skip = std::getenv("SHADPS4_NATIVE_SKIP"); skip && skip[0]) {
+    // (Of the game only, which is loaded first.)
+    const bool library = native_module_count.load() != 0;
+    if (const char* skip = std::getenv("SHADPS4_NATIVE_SKIP"); skip && skip[0] && !library) {
         for (const char* p = skip; *p;) {
             char* end = nullptr;
             const uint64_t elf = std::strtoull(p, &end, 16);
@@ -1530,7 +1587,7 @@ long guest_cpu_load_native(const char* path, uintptr_t module_base) {
         }
     }
     if (start) {
-        native_modules.push_back({lookup, nullptr}); // an original module registers itself
+        AddNativeModule(lookup); // an original module registers itself
         SetSceneVariables(handle);
     } else {
         SetSceneHeight(lookup, module_base);
