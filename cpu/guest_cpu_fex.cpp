@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
@@ -799,6 +800,7 @@ uint64_t guest_cpu_tsc_frequency(void) {
 // rx::Dispatch: host stubs run the host function, other guest code runs on the JIT.
 // ---------------------------------------------------------------------------------------------
 #include <dlfcn.h>
+#include <algorithm>
 #include "rx/Runtime.hpp"
 
 namespace {
@@ -896,7 +898,40 @@ void RunOnJit(rx::GuestContext* c, uint64_t target) {
 }
 
 // rx::Dispatch target for untranslated guest code: HostLookup leaves the address in ctx->rip.
+// SHADPS4_JIT_CALLS=1: lists every 10 s which code without a translation is called most.
+void CountJitCall(uint64_t target) {
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, uint64_t> calls;
+    static auto last = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    if (++calls[target] == 1) {
+        std::fprintf(stderr, "Guest CPU: %#llx has no translation\n", (unsigned long long)target);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) {
+        return;
+    }
+    last = now;
+    std::vector<std::pair<uint64_t, uint64_t>> top;
+    for (const auto& [address, count] : calls) {
+        top.emplace_back(count, address);
+    }
+    std::sort(top.rbegin(), top.rend());
+    std::string line = "Guest CPU: calls without a translation:";
+    for (size_t i = 0; i < top.size() && i < 90; ++i) {
+        char text[64];
+        std::snprintf(text, sizeof(text), " %#llx x%llu", (unsigned long long)top[i].second,
+                      (unsigned long long)top[i].first);
+        line += text;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
 void JitCall(rx::GuestContext* c) {
+    static const bool count = std::getenv("SHADPS4_JIT_CALLS") != nullptr;
+    if (count) {
+        CountJitCall(c->rip);
+    }
     RunOnJit(c, c->rip);
 }
 
@@ -1296,12 +1331,19 @@ RX_EXPORT std::array<std::uint32_t, 4> GuestCpuid(std::uint32_t leaf, std::uint3
 // modes of the PS4 Pro and for its own 900-line mode; two functions set it. Its fog code knows only
 // 900, 1080, 1440 and 2160 lines (other heights end in a missing shader), so a different height
 // takes the place of 900 there. Only constants of the translated code change, in this process only.
-static void SetSceneHeight(rx::GuestFunction (*lookup)(uint64_t), uint64_t module_base) {
+struct SceneSize {
+    uint32_t width, height; // 0: the game's own
+};
+static SceneSize WantedSceneSize() {
     const char* text = std::getenv("SHADPS4_GAME_HEIGHT");
-    if (!text || !text[0]) return;
-    const uint32_t height = std::strtoul(text, nullptr, 10) & ~3u;
-    const uint32_t width = (height * 16 / 9) & ~7u;
-    if (height < 360 || height >= 1080) return;
+    const uint32_t height = text ? std::strtoul(text, nullptr, 10) & ~3u : 0;
+    if (height < 360 || height >= 1080) return {};
+    return {(height * 16 / 9) & ~7u, height};
+}
+
+static void SetSceneHeight(rx::GuestFunction (*lookup)(uint64_t), uint64_t module_base) {
+    const auto [width, height] = WantedSceneSize();
+    if (!height) return;
 
     const auto write = [](uint32_t* at, uint32_t value) {
         const uintptr_t page = reinterpret_cast<uintptr_t>(at) & ~uintptr_t(4095);
@@ -1354,19 +1396,78 @@ static void SetSceneHeight(rx::GuestFunction (*lookup)(uint64_t), uint64_t modul
     std::fprintf(stderr, "Guest CPU: scene size %ux%u%s\n", width, height, missing ? ", but some places were NOT FOUND" : "");
 }
 
+// Writes a jump to `to` over the first instructions of `from`.
+static bool RedirectCode(void* from, void* to) {
+    auto* fn = static_cast<uint32_t*>(from);
+    const uintptr_t page = reinterpret_cast<uintptr_t>(fn) & ~uintptr_t(4095);
+    const size_t span = (reinterpret_cast<uintptr_t>(fn) + 16 > page + 4096) ? 8192 : 4096;
+    if (mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_WRITE | PROT_EXEC)) return false;
+    fn[0] = 0x58000050; // ldr x16, #8
+    fn[1] = 0xd61f0200; // br  x16
+    const uint64_t target = reinterpret_cast<uint64_t>(to);
+    std::memcpy(fn + 2, &target, 8);
+    __builtin___clear_cache(reinterpret_cast<char*>(fn), reinterpret_cast<char*>(fn + 4));
+    return mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_EXEC) == 0;
+}
+
+// SHADPS4_HOT_SKIP=elf_addr,... or elf_from-elf_to,...: those functions keep their old copy.
+static bool HotSkipped(uint64_t elf) {
+    static const char* list = std::getenv("SHADPS4_HOT_SKIP");
+    for (const char* p = list; p && *p;) {
+        char* end = nullptr;
+        const uint64_t from = std::strtoull(p, &end, 16);
+        if (end == p) break;
+        const uint64_t to = *end == '-' ? std::strtoull(end + 1, &end, 16) : from;
+        if (elf >= from && elf <= to) return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+// Libraries of the new translator read the scene size from variables instead of fixed constants.
+static void SetSceneVariables(void* handle) {
+    auto* set = reinterpret_cast<void (*)(uint32_t, uint32_t)>(dlsym(handle, "rx_hot_scene"));
+    if (const auto [width, height] = WantedSceneSize(); set && height) set(width, height);
+}
+
+// librx_hot.so holds better compiled copies of the functions that cost the most time. It is looked for
+// next to the translated module, or at SHADPS4_NATIVE_HOT (empty: not used).
+static void LoadHotFunctions(const char* path, rx::GuestFunction (*lookup)(uint64_t), uintptr_t module_base) {
+    const char* set = std::getenv("SHADPS4_NATIVE_HOT");
+    std::string file = set ? set : path;
+    if (!set) {
+        const size_t slash = file.rfind('/');
+        file = (slash == std::string::npos ? std::string() : file.substr(0, slash + 1)) + "librx_hot.so";
+    }
+    if (file.empty() || access(file.c_str(), R_OK)) return;
+    void* handle = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
+    auto* init = handle ? reinterpret_cast<long (*)(uint64_t, rx::GuestFunction (*)(uint64_t), bool (*)(void*, void*), bool (*)(uint64_t))>(
+                              dlsym(handle, "rx_hot_init"))
+                        : nullptr;
+    if (!init) {
+        std::fprintf(stderr, "guest_cpu: cannot use %s: %s\n", file.c_str(), dlerror());
+        return;
+    }
+    SetSceneVariables(handle);
+    std::fprintf(stderr, "Guest CPU: %ld functions from %s\n", init(module_base, lookup, RedirectCode, HotSkipped), file.c_str());
+}
+
 long guest_cpu_load_native(const char* path, uintptr_t module_base) {
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         std::fprintf(stderr, "guest_cpu: cannot load %s: %s\n", path, dlerror());
         return -1;
     }
+    // The whole game from the new translator, or a module of the original RecompileX.
+    using Lookup = rx::GuestFunction (*)(uint64_t);
+    auto* start = reinterpret_cast<Lookup (*)(uint64_t)>(dlsym(handle, "rx_game_init"));
     auto* base = static_cast<uint64_t*>(dlsym(handle, "rx_module_base"));
-    auto* lookup = reinterpret_cast<rx::GuestFunction (*)(uint64_t)>(dlsym(handle, "rx_lookup"));
-    if (!base || !lookup) {
+    auto* lookup = start ? start(module_base) : reinterpret_cast<Lookup>(dlsym(handle, "rx_lookup"));
+    if (!lookup || (!start && !base)) {
         std::fprintf(stderr, "guest_cpu: %s is not a translated module\n", path);
         return -1;
     }
-    *base = module_base;
+    if (!start) *base = module_base;
     // SHADPS4_NATIVE_SKIP=elf_addr,...: send those translated functions back to the JIT (bisecting a
     // translation bug without rebuilding). Their entry becomes a jump to rx_skip_to_jit, which also
     // catches direct calls between translated functions.
@@ -1399,7 +1500,13 @@ long guest_cpu_load_native(const char* path, uintptr_t module_base) {
             std::fprintf(stderr, "Guest CPU: %#llx runs on the JIT\n", (unsigned long long)elf);
         }
     }
-    SetSceneHeight(lookup, module_base);
+    if (start) {
+        native_modules.push_back({lookup, nullptr}); // an original module registers itself
+        SetSceneVariables(handle);
+    } else {
+        SetSceneHeight(lookup, module_base);
+        LoadHotFunctions(path, lookup, module_base);
+    }
     // Count the translated functions: the table is sorted and rx_lookup bisects it.
     std::fprintf(stderr, "Guest CPU: translated module %s at %#lx\n", path, (unsigned long)module_base);
     native_enabled.store(std::getenv("SHADPS4_NATIVE") == nullptr || std::getenv("SHADPS4_NATIVE")[0] != '0');
