@@ -106,6 +106,16 @@ strict split locks), which shadPS4's GPU command processing needs on ARM.
 Do not cap the emulator with a hard cgroup memory limit: an OOM kill while the GPU has work in flight
 can leave the process stuck in the kernel waiting on a GPU fence.
 
+## ☕ Support
+
+This project is free and made in my spare time. If it helped you, a donation keeps me updating it, fixing it on new ArmadaOS / Proton / FEX / Mesa versions and starting new ports for ARM64 Linux handhelds:
+
+<a href="https://paypal.me/JuanEbbasta"><img src="https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="Donate with PayPal"></a>
+
+A ⭐ or a bug report with logs helps too. Thank you! 💜
+
+🇮🇹 Ti è stato utile? Puoi supportarmi su [paypal.me/JuanEbbasta](https://paypal.me/JuanEbbasta).
+
 ## Legal
 
 Licensed under GPL-2.0-or-later (patches derive from shadPS4). This project does not provide,
