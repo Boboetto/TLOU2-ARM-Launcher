@@ -1291,6 +1291,69 @@ RX_EXPORT std::array<std::uint32_t, 4> GuestCpuid(std::uint32_t leaf, std::uint3
 }
 } // namespace rx
 
+// SHADPS4_GAME_HEIGHT=<lines>: The Last of Us Part II (CUSA10249) draws its scene at this height
+// instead of 1080 (the picture is scaled to the screen when shown). The game keeps the size in one place, for the
+// modes of the PS4 Pro and for its own 900-line mode; two functions set it. Its fog code knows only
+// 900, 1080, 1440 and 2160 lines (other heights end in a missing shader), so a different height
+// takes the place of 900 there. Only constants of the translated code change, in this process only.
+static void SetSceneHeight(rx::GuestFunction (*lookup)(uint64_t), uint64_t module_base) {
+    const char* text = std::getenv("SHADPS4_GAME_HEIGHT");
+    if (!text || !text[0]) return;
+    const uint32_t height = std::strtoul(text, nullptr, 10) & ~3u;
+    const uint32_t width = (height * 16 / 9) & ~7u;
+    if (height < 360 || height >= 1080) return;
+
+    const auto write = [](uint32_t* at, uint32_t value) {
+        const uintptr_t page = reinterpret_cast<uintptr_t>(at) & ~uintptr_t(4095);
+        if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC)) return false;
+        *at = value;
+        __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + 1));
+        return mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_EXEC) == 0;
+    };
+    // mov wN, #imm16 and cmp wN, #imm12
+    const auto is_mov = [](uint32_t word, uint32_t value) { return (word & ~31u) == (0x52800000u | value << 5); };
+    const auto is_cmp = [](uint32_t word, uint32_t value) { return (word & 0xfffffc1fu) == (0x7100001fu | value << 10); };
+    const auto set_mov = [&](uint32_t* at, uint32_t value) { return write(at, 0x52800000u | value << 5 | (*at & 31u)); };
+    const auto set_cmp = [&](uint32_t* at, uint32_t value) { return write(at, 0x7100001fu | value << 10 | (*at & 0x3e0u)); };
+
+    int missing = 0;
+    for (const auto& [elf, bytes] : {std::pair{0x1bfe40ull, 0x800ull}, std::pair{0x1913c60ull, 0x6000ull}}) {
+        auto* code = reinterpret_cast<uint32_t*>(lookup(module_base + elf));
+        bool done = false;
+        for (size_t i = 0; code && !done && i + 1 < bytes / 4; ++i) {
+            if (is_mov(code[i], 1920) && is_mov(code[i + 1], 1080)) {
+                done = set_mov(code + i, width) && set_mov(code + i + 1, height);
+            } else if (is_mov(code[i], 1080) && is_mov(code[i + 1], 1920)) {
+                done = set_mov(code + i, height) && set_mov(code + i + 1, width);
+            }
+        }
+        missing += !done;
+    }
+    if (height != 900) {
+        struct Place {
+            uint64_t elf;
+            uint32_t bytes; // a little more than the translated function
+            int count;
+        };
+        for (const Place& place : {Place{0x19b9760, 0x6000, 1}, Place{0x1b1bae0, 0x8000, 1}, Place{0x1b1cf10, 0x24000, 1},
+                                   Place{0x1b221d0, 0x33000, 2}, Place{0x1b25fd0, 0xc000, 1}, Place{0x1b289a0, 0xe000, 2},
+                                   Place{0x1b2b510, 0x5000, 1}, Place{0x1b75b50, 0x6d000, 1}, Place{0x1b8e260, 0x1a000, 1},
+                                   Place{0x1c14420, 0x16000, 1}}) {
+            auto* code = reinterpret_cast<uint32_t*>(lookup(module_base + place.elf));
+            int left = place.count;
+            for (size_t i = 0; code && left && i < place.bytes / 4; ++i) {
+                if (is_cmp(code[i], 900)) {
+                    left -= set_cmp(code + i, height);
+                } else if (is_mov(code[i], 900)) {
+                    left -= set_mov(code + i, height);
+                }
+            }
+            missing += left;
+        }
+    }
+    std::fprintf(stderr, "Guest CPU: scene size %ux%u%s\n", width, height, missing ? ", but some places were NOT FOUND" : "");
+}
+
 long guest_cpu_load_native(const char* path, uintptr_t module_base) {
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -1336,6 +1399,7 @@ long guest_cpu_load_native(const char* path, uintptr_t module_base) {
             std::fprintf(stderr, "Guest CPU: %#llx runs on the JIT\n", (unsigned long long)elf);
         }
     }
+    SetSceneHeight(lookup, module_base);
     // Count the translated functions: the table is sorted and rx_lookup bisects it.
     std::fprintf(stderr, "Guest CPU: translated module %s at %#lx\n", path, (unsigned long)module_base);
     native_enabled.store(std::getenv("SHADPS4_NATIVE") == nullptr || std::getenv("SHADPS4_NATIVE")[0] != '0');
