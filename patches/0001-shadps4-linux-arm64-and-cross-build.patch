@@ -4763,7 +4763,7 @@ index 8d1d17a6..ef487c83 100644
          EmulatorSettings.SetShowFpsCounter(true);
  
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
-index 6a62b669..b0b173bf 100644
+index 6a62b669..c892fd6c 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 @@ -1,6 +1,7 @@
@@ -4840,8 +4840,17 @@ index 6a62b669..b0b173bf 100644
              const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
              const Id merge_label{node.data.repeat.merge->Definition<Id>()};
              ctx.OpBranchConditional(cond, loop_header_label, merge_label);
+@@ -369,7 +408,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+     } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
+         ctx.AddCapability(spv::Capability::MultiViewport);
+     }
+-    if (info.uses_dma) {
++    if (ctx.uses_addresses) {
+         ctx.AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
+         ctx.AddExtension("SPV_KHR_physical_storage_buffer");
+     }
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
-index 57d2624c..31f2f066 100644
+index 57d2624c..2810a889 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
 @@ -6,10 +6,12 @@
@@ -4857,7 +4866,29 @@ index 57d2624c..31f2f066 100644
  #include <magic_enum/magic_enum.hpp>
  
  namespace Shader::Backend::SPIRV {
-@@ -52,13 +54,76 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
+@@ -17,6 +19,21 @@ namespace Shader::Backend::SPIRV {
+ using PointerType = EmitContext::PointerType;
+ using PointerSize = EmitContext::PointerSize;
+ 
++// Loads and stores through an address have to state the alignment.
++static Id EmitLoad(EmitContext& ctx, u32 handle, Id type, Id pointer, u32 alignment) {
++    return ctx.buffers[handle].by_address
++               ? ctx.OpLoad(type, pointer, spv::MemoryAccessMask::Aligned, alignment)
++               : ctx.OpLoad(type, pointer);
++}
++
++static void EmitStore(EmitContext& ctx, u32 handle, Id pointer, Id value, u32 alignment) {
++    if (ctx.buffers[handle].by_address) {
++        ctx.OpStore(pointer, value, spv::MemoryAccessMask::Aligned, alignment);
++    } else {
++        ctx.OpStore(pointer, value);
++    }
++}
++
+ static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribute attr) {
+     if (IR::IsParam(attr)) {
+         const u32 index{u32(attr) - u32(IR::Attribute::Param0)};
+@@ -52,13 +69,76 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
      return ud_reg;
  }
  
@@ -4936,7 +4967,12 @@ index 57d2624c..31f2f066 100644
      } else {
          return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
      }
-@@ -70,6 +135,10 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+@@ -66,10 +146,14 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
+ 
+ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+     const Id ptr{ctx.EmitBufferAccess(handle, index, PointerType::U32)};
+-    const Id result{ctx.OpLoad(ctx.U32[1], ptr)};
++    const Id result{EmitLoad(ctx, handle, ctx.U32[1], ptr, 4)};
      return result;
  }
  
@@ -4947,6 +4983,89 @@ index 57d2624c..31f2f066 100644
  Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
      if (IR::IsParam(attr)) {
          const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
+@@ -389,10 +473,15 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
+ template <u32 N, PointerType alias>
+ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+     const auto& spv_buffer = ctx.buffers[handle];
++    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
++    if (spv_buffer.by_address) {
++        return ctx.OpLoad(data_types[N],
++                          ctx.EmitAddressAccess(spv_buffer, address, PointerSize::B32, data_types[N]),
++                          spv::MemoryAccessMask::Aligned, 4u);
++    }
+     if (const Id offset = spv_buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+         address = ctx.OpIAdd(ctx.U32[1], address, offset);
+     }
+-    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
+     const auto [id, pointer_type] = spv_buffer.Alias(alias);
+ 
+     boost::container::static_vector<Id, N> ids;
+@@ -409,13 +498,13 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
+ 
+ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U8)};
+-    const Id result{ctx.OpLoad(ctx.U8, ptr)};
++    const Id result{EmitLoad(ctx, handle, ctx.U8, ptr, 1)};
+     return result;
+ }
+ 
+ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U16)};
+-    const Id result{ctx.OpLoad(ctx.U16, ptr)};
++    const Id result{EmitLoad(ctx, handle, ctx.U16, ptr, 2)};
+     return result;
+ }
+ 
+@@ -437,7 +526,7 @@ Id EmitLoadBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address)
+ 
+ Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+-    const Id result{ctx.OpLoad(ctx.U64, ptr)};
++    const Id result{EmitLoad(ctx, handle, ctx.U64, ptr, 4)};
+     return result;
+ }
+ 
+@@ -465,10 +554,15 @@ template <u32 N, PointerType alias>
+ static void EmitStoreBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address,
+                                  Id value) {
+     const auto& spv_buffer = ctx.buffers[handle];
++    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
++    if (spv_buffer.by_address) {
++        ctx.OpStore(ctx.EmitAddressAccess(spv_buffer, address, PointerSize::B32, data_types[N]),
++                    value, spv::MemoryAccessMask::Aligned, 4u);
++        return;
++    }
+     if (const Id offset = spv_buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+         address = ctx.OpIAdd(ctx.U32[1], address, offset);
+     }
+-    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
+     const auto [id, pointer_type] = spv_buffer.Alias(alias);
+ 
+     for (u32 i = 0; i < N; i++) {
+@@ -481,12 +575,12 @@ static void EmitStoreBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, I
+ 
+ void EmitStoreBufferU8(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U8)};
+-    ctx.OpStore(ptr, value);
++    EmitStore(ctx, handle, ptr, value, 1);
+ }
+ 
+ void EmitStoreBufferU16(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U16)};
+-    ctx.OpStore(ptr, value);
++    EmitStore(ctx, handle, ptr, value, 2);
+ }
+ 
+ void EmitStoreBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+@@ -507,7 +601,7 @@ void EmitStoreBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
+ 
+ void EmitStoreBufferU64(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
+     const Id ptr{ctx.EmitBufferAccess(handle, address, PointerType::U64)};
+-    ctx.OpStore(ptr, value);
++    EmitStore(ctx, handle, ptr, value, 4);
+ }
+ 
+ void EmitStoreBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
 index 28904ba8..4de1c3a4 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
@@ -5169,7 +5288,7 @@ index 91f0f393..f8120d54 100644
  
  Id EmitBallot(EmitContext& ctx, Id bit) {
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
-index ae8eb51a..f595f5a2 100644
+index ae8eb51a..08d5ef49 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 @@ -3,6 +3,7 @@
@@ -5180,7 +5299,19 @@ index ae8eb51a..f595f5a2 100644
  #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
  #include "shader_recompiler/frontend/fetch_shader.h"
  #include "shader_recompiler/ir/attribute.h"
-@@ -176,6 +177,8 @@ void EmitContext::DefineArithmeticTypes() {
+@@ -73,7 +74,10 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
+                          Bindings& binding_)
+     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
+       profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
+-    if (info.uses_dma) {
++    uses_addresses = info.uses_dma || std::ranges::any_of(info.buffers, [&](const auto& desc) {
++                         return profile.NeedsAddress(desc, desc.GetSharp(info));
++                     });
++    if (uses_addresses) {
+         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
+     } else {
+         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+@@ -176,6 +180,8 @@ void EmitContext::DefineArithmeticTypes() {
      }
      if (info.uses_dma) {
          physical_pointer_type_u32 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
@@ -5189,7 +5320,50 @@ index ae8eb51a..f595f5a2 100644
      }
  }
  
-@@ -1011,6 +1014,19 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
+@@ -245,6 +251,20 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
+ }
+ 
+ void EmitContext::DefineBufferProperties() {
++    for (auto& buffer : buffers) {
++        if (!buffer.by_address) {
++            continue;
++        }
++        const auto word = [&](u32 index) {
++            return OpLoad(U32[1], OpAccessChain(buffer.record.pointer_type, buffer.record.id,
++                                                u32_zero_value, ConstU32(index)));
++        };
++        const Id low = word(0);
++        const Id high = word(1);
++        buffer.address = OpBitcast(U64, OpCompositeConstruct(U32[2], low, high));
++        buffer.last_dword = word(2);
++        Name(buffer.address, fmt::format("buf{}_address", buffer.binding));
++    }
+     if (!profile.needs_buffer_offsets) {
+         return;
+     }
+@@ -252,7 +272,7 @@ void EmitContext::DefineBufferProperties() {
+         auto& buffer = buffers[i];
+         const auto& desc = info.buffers[i];
+         const u32 binding = buffer.binding;
+-        if (buffer.buffer_type != BufferType::Guest) {
++        if (buffer.buffer_type != BufferType::Guest || buffer.by_address) {
+             continue;
+         }
+ 
+@@ -887,6 +907,12 @@ void EmitContext::DefineBuffers() {
+ 
+         // Define aliases depending on the shader usage.
+         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
++        if (profile.NeedsAddress(desc, buf_sharp)) {
++            spv_buffer.by_address = true;
++            spv_buffer.record = DefineBuffer(false, false, 2, desc.buffer_type, U32[1]);
++            ++binding.unified;
++            continue;
++        }
+         if (True(desc.used_types & IR::Type::U64)) {
+             spv_buffer.Alias(PointerType::U64) =
+                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
+@@ -1011,6 +1037,19 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
      UNREACHABLE_MSG("Invalid texture type {}", type);
  }
  
@@ -5209,7 +5383,7 @@ index ae8eb51a..f595f5a2 100644
  void EmitContext::DefineImagesAndSamplers() {
      for (const auto& image_desc : info.images) {
          const auto sharp = image_desc.GetSharp(info);
-@@ -1024,9 +1040,22 @@ void EmitContext::DefineImagesAndSamplers() {
+@@ -1024,9 +1063,22 @@ void EmitContext::DefineImagesAndSamplers() {
  
          const u32 num_bindings = image_desc.NumBindings(info);
          Id pointee_type = image_type;
@@ -5233,7 +5407,7 @@ index ae8eb51a..f595f5a2 100644
  
          const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, pointee_type)};
          const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
-@@ -1043,6 +1072,7 @@ void EmitContext::DefineImagesAndSamplers() {
+@@ -1043,6 +1095,7 @@ void EmitContext::DefineImagesAndSamplers() {
              .is_integer = is_integer,
              .is_storage = is_storage,
              .mip_fallback_mode = mip_fallback_mode,
@@ -5241,7 +5415,7 @@ index ae8eb51a..f595f5a2 100644
          });
          interfaces.push_back(id);
      }
-@@ -1072,6 +1102,24 @@ void EmitContext::DefineSharedMemory() {
+@@ -1072,6 +1125,24 @@ void EmitContext::DefineSharedMemory() {
      }
  
      info.shared_guest_segment.size = runtime_info.hw.cs.shared_memory_size;
@@ -5266,7 +5440,7 @@ index ae8eb51a..f595f5a2 100644
  
      const auto make_type = [&](IR::Type type, Id element_type, u32 element_size,
                                 std::string_view name, u32 offset, u32 segment_size) -> SharedSpv {
-@@ -1325,6 +1373,114 @@ Id EmitContext::DefineReadConst(bool dynamic) {
+@@ -1325,6 +1396,114 @@ Id EmitContext::DefineReadConst(bool dynamic) {
      return func;
  }
  
@@ -5381,7 +5555,7 @@ index ae8eb51a..f595f5a2 100644
  void EmitContext::DefineFunctions() {
      if (info.uses_pack_10_11_11) {
          f32_to_uf11 = DefineFloat32ToUfloatM5(6, "f32_to_uf11");
-@@ -1345,6 +1501,10 @@ void EmitContext::DefineFunctions() {
+@@ -1345,6 +1524,10 @@ void EmitContext::DefineFunctions() {
      if (True(info.readconst_types & Info::ReadConstType::Dynamic)) {
          LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
          read_const_dynamic = DefineReadConst(true);
@@ -5393,7 +5567,7 @@ index ae8eb51a..f595f5a2 100644
      if (info.uses_ordered_count) {
          for (auto [op, release] : info.ordered_count_permutations) {
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-index 366e7012..0a68d6af 100644
+index 366e7012..4debc4d3 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 @@ -7,6 +7,7 @@
@@ -5437,7 +5611,71 @@ index 366e7012..0a68d6af 100644
          if (info.uses_aliased_shared_memory) {
              return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
          }
-@@ -402,6 +420,7 @@ public:
+@@ -369,6 +387,11 @@ public:
+         BufferType buffer_type;
+         std::array<Id, u32(PointerSize::NumClass)> offsets;
+         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
++        /// Buffers beyond the device's range limit: the binding holds their address instead.
++        BufferSpv record{};
++        Id address{};
++        Id last_dword{};
++        bool by_address{};
+ 
+         template <class Self>
+         auto& Alias(this Self& self, PointerType alias) {
+@@ -381,9 +404,46 @@ public:
+         }
+     };
+ 
++    Id GetPointedType(PointerType type) {
++        switch (type) {
++        case PointerType::U8:
++            return U8;
++        case PointerType::U16:
++            return U16;
++        case PointerType::F32:
++            return F32[1];
++        case PointerType::U64:
++            return U64;
++        default:
++            return U32[1];
++        }
++    }
++
++    /// Pointer to an element of a buffer that is reached through its address. Indexes past the end
++    /// lead to the last dwords of the buffer.
++    Id EmitAddressAccess(const BufferDefinition& buffer, Id index, PointerSize size, Id type) {
++        const u32 shift = size == PointerSize::B8    ? 0u
++                          : size == PointerSize::B16 ? 1u
++                          : size == PointerSize::B32 ? 2u
++                                                     : 3u;
++        Id last = buffer.last_dword;
++        if (shift < 2) {
++            last = OpShiftLeftLogical(U32[1], last, ConstU32(2u - shift));
++        } else if (shift > 2) {
++            last = OpShiftRightLogical(U32[1], last, ConstU32(shift - 2u));
++        }
++        const Id offset = OpShiftLeftLogical(U64, OpUConvert(U64, OpUMin(U32[1], index, last)),
++                                             ConstU32(shift));
++        return OpConvertUToPtr(TypePointer(spv::StorageClass::PhysicalStorageBuffer, type),
++                               OpIAdd(U64, buffer.address, offset));
++    }
++
+     Id EmitBufferAccess(u32 handle, Id address, PointerType pointer_type) {
+         const auto& buffer = buffers[handle];
+         const PointerSize pointer_size = EmitContext::GetPointerSize(pointer_type);
++        if (buffer.by_address) {
++            return EmitAddressAccess(buffer, address, pointer_size, GetPointedType(pointer_type));
++        }
+         if (const Id offset = buffer.Offset(pointer_size); Sirit::ValidId(offset)) {
+             address = OpIAdd(U32[1], address, offset);
+         }
+@@ -398,10 +458,12 @@ public:
+     boost::container::small_vector<Id, 4> samplers;
+     std::unordered_map<u32, Id> first_to_last_label_map;
+ 
++    bool uses_addresses{};
+     size_t flatbuf_index{};
      size_t bda_pagetable_index{};
      size_t fault_buffer_index{};
      Id physical_pointer_type_u32;
@@ -5445,7 +5683,7 @@ index 366e7012..0a68d6af 100644
  
      Id sampler_type{};
      Id sampler_pointer_type{};
-@@ -433,6 +452,13 @@ public:
+@@ -433,6 +495,13 @@ public:
  
      Id read_const{};
      Id read_const_dynamic{};
@@ -5459,7 +5697,7 @@ index 366e7012..0a68d6af 100644
  
      // For ordered count
      Id emulated_workgroup_id{};
-@@ -471,6 +497,9 @@ private:
+@@ -471,6 +540,9 @@ private:
  
      Id DefineReadConst(bool dynamic);
  
@@ -8470,6 +8708,33 @@ index 00000000..a2ed2abe
 +inline thread_local std::unordered_map<u32, IR::Value> g_image_dyn_index;
 +
 +} // namespace Shader::Optimization
+diff --git a/src/shader_recompiler/profile.h b/src/shader_recompiler/profile.h
+index 4f903ef8..98e7339c 100644
+--- a/src/shader_recompiler/profile.h
++++ b/src/shader_recompiler/profile.h
+@@ -50,6 +50,8 @@ struct Profile {
+     bool needs_manual_interpolation{};
+     bool needs_lds_barriers{};
+     bool needs_buffer_offsets{};
++    /// Storage buffers larger than this are reached through their device address (0: never).
++    u64 max_storage_range{};
+     bool needs_unorm_fixup{};
+     bool needs_clip_distance_emulation{};
+     bool supports_shader_stencil_export{};
+@@ -57,6 +59,13 @@ struct Profile {
+     bool support_bda{};
+ 
+     bool operator==(const Profile&) const = default;
++
++    /// Turnip reads zeros and drops writes past 128 MiB of a storage buffer. TLOU Part II binds its
++    /// 1.2 GiB data pool as one buffer, and packed vertices lie anywhere in it.
++    bool NeedsAddress(const auto& desc, const auto& sharp) const {
++        return max_storage_range != 0 && support_bda && !desc.IsSpecial() &&
++               sharp.GetSize() > max_storage_range;
++    }
+ };
+ 
+ } // namespace Shader
 diff --git a/src/shader_recompiler/recompiler.cpp b/src/shader_recompiler/recompiler.cpp
 index ce75e0b0..3a3d76d0 100644
 --- a/src/shader_recompiler/recompiler.cpp
@@ -8585,7 +8850,7 @@ index d9a77ef1..43ad3717 100644
                     ? (tsharp.last_level - tsharp.base_level + 1)
                     : 1;
 diff --git a/src/shader_recompiler/specialization.h b/src/shader_recompiler/specialization.h
-index 9388d4b9..b56cfba1 100644
+index 9388d4b9..0682ca42 100644
 --- a/src/shader_recompiler/specialization.h
 +++ b/src/shader_recompiler/specialization.h
 @@ -4,6 +4,8 @@
@@ -8597,7 +8862,32 @@ index 9388d4b9..b56cfba1 100644
  
  #include "common/types.h"
  #include "shader_recompiler/backend/bindings.h"
-@@ -247,6 +249,45 @@ struct StageSpecialization {
+@@ -31,12 +33,13 @@ struct BufferSpecialization {
+     u32 num_format : 4;
+     u32 index_stride : 2;
+     u32 element_size : 2;
++    u32 by_address : 1;
+     AmdGpu::CompMapping dst_sel{};
+     AmdGpu::NumberConversion num_conversion{};
+ 
+     bool operator==(const BufferSpecialization& other) const {
+         return stride == other.stride && is_formatted == other.is_formatted &&
+-               swizzle_enable == other.swizzle_enable &&
++               by_address == other.by_address && swizzle_enable == other.swizzle_enable &&
+                (!is_formatted ||
+                 (data_format == other.data_format && num_format == other.num_format &&
+                  dst_sel == other.dst_sel && num_conversion == other.num_conversion)) &&
+@@ -117,7 +120,8 @@ struct StageSpecialization {
+         }
+         u32 binding{};
+         ForEachSharp(binding, buffers, info->buffers,
+-                     [](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
++                     [&profile_](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
++                         spec.by_address = profile_.NeedsAddress(desc, sharp);
+                          spec.stride = sharp.GetStride();
+                          spec.is_formatted = desc.is_formatted;
+                          spec.swizzle_enable = sharp.swizzle_enable;
+@@ -247,6 +251,45 @@ struct StageSpecialization {
          return true;
      }
  
@@ -11478,7 +11768,7 @@ index a7740988..c976fb89 100644
      vk::PhysicalDeviceMemoryBudgetPropertiesEXT memory_budget_props{};
      vk::PhysicalDeviceMemoryProperties2 props = {
 diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
-index 40e27c02..2ae2745a 100644
+index 40e27c02..11dd5bfd 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.h
 +++ b/src/video_core/renderer_vulkan/vk_instance.h
 @@ -247,9 +247,16 @@ public:
@@ -11499,7 +11789,19 @@ index 40e27c02..2ae2745a 100644
      }
  
      /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
-@@ -352,7 +359,15 @@ public:
+@@ -345,6 +352,11 @@ public:
+         return properties.limits.minStorageBufferOffsetAlignment;
+     }
+ 
++    /// Returns the largest storage buffer range a shader can reach
++    vk::DeviceSize StorageMaxRange() const {
++        return properties.limits.maxStorageBufferRange;
++    }
++
+     /// Returns the minimum alignment required for accessing host-mapped device memory
+     vk::DeviceSize NonCoherentAtomSize() const {
+         return properties.limits.nonCoherentAtomSize;
+@@ -352,7 +364,15 @@ public:
  
      /// Returns the subgroup size of the selected physical device.
      u32 SubgroupSize() const {
@@ -11516,7 +11818,7 @@ index 40e27c02..2ae2745a 100644
      }
  
      /// Returns the maximum size of compute shared memory.
-@@ -471,6 +486,8 @@ public:
+@@ -471,6 +491,8 @@ public:
  
      /// Returns the amount of memory used.
      [[nodiscard]] u64 GetDeviceMemoryUsage() const;
@@ -11525,7 +11827,7 @@ index 40e27c02..2ae2745a 100644
  
      /// Returns the total memory budget available to the device.
      [[nodiscard]] u64 GetTotalMemoryBudget() const {
-@@ -527,6 +544,7 @@ private:
+@@ -527,6 +549,7 @@ private:
      std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
      TracyVkCtx profiler_context{};
      u32 queue_family_index{0};
@@ -11534,7 +11836,7 @@ index 40e27c02..2ae2745a 100644
      bool fragment_shader_barycentric{};
      bool amd_shader_explicit_vertex_parameter{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index e54270f7..641927c7 100644
+index e54270f7..d8cb75ff 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -1,6 +1,9 @@
@@ -11555,7 +11857,28 @@ index e54270f7..641927c7 100644
  #include "shader_recompiler/backend/spirv/emit_spirv.h"
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
-@@ -393,6 +397,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -329,6 +333,12 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+     return info;
+ }
+ 
++// SHADPS4_HUGE_BUFFERS=0: bind large buffers directly, whatever the device can reach.
++static u64 MaxStorageRange(const Instance& instance) {
++    const char* env = std::getenv("SHADPS4_HUGE_BUFFERS");
++    return env && env[0] == '0' ? 0 : u64(instance.StorageMaxRange());
++}
++
+ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
+     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
+@@ -386,6 +396,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
+                               instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
++        .max_storage_range = MaxStorageRange(instance),
+         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
+         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
+@@ -393,6 +404,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
          .support_bda = instance_.IsBufferDeviceAddressSupported(),
      };
      WarmUp();
@@ -11571,7 +11894,7 @@ index e54270f7..641927c7 100644
  
      auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
      ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-@@ -740,6 +753,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
+@@ -740,6 +760,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
      auto& info = program->info;
      info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
      info.user_data = params.user_data;
@@ -11579,7 +11902,7 @@ index e54270f7..641927c7 100644
      info.RefreshFlatBuf();
      auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
  
-@@ -750,6 +764,11 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
+@@ -750,6 +771,11 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
  
      const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
      if (it == program->modules.end()) {
@@ -11609,7 +11932,7 @@ index 00ca80c0..bc737d77 100644
          return *stages[u32(stage)];
      }
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index 3ca3e2de..ddae9549 100644
+index 3ca3e2de..34283d08 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 @@ -12,8 +12,8 @@
@@ -11618,8 +11941,8 @@ index 3ca3e2de..ddae9549 100644
  /* You should increment versions below once corresponding serialization scheme is changed. */
 -static constexpr u32 ShaderBinaryVersion = 13u;
 -static constexpr u32 ShaderMetaVersion = 8u;
-+static constexpr u32 ShaderBinaryVersion = 15u;
-+static constexpr u32 ShaderMetaVersion = 10u;
++static constexpr u32 ShaderBinaryVersion = 16u;
++static constexpr u32 ShaderMetaVersion = 11u;
  static constexpr u32 PipelineKeyVersion = 5u;
  } // namespace Serialization
  
@@ -11793,7 +12116,7 @@ index 0a9b41fe..ede51224 100644
      std::optional<ScreenshotReadback> pending_screenshot;
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..f2c2fdbf 100644
+index 1c8a5123..5c238ca8 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,16 @@
@@ -12405,7 +12728,7 @@ index 1c8a5123..f2c2fdbf 100644
      if (submit_draw_interval == 0) {
          return;
      }
-@@ -417,6 +865,556 @@ void Rasterizer::Finish() {
+@@ -417,6 +865,565 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -12491,6 +12814,15 @@ index 1c8a5123..f2c2fdbf 100644
 +    }
 +}
 +
++// SHADPS4_DUMP_FROM=<pass>: from this pass on, small images and the shaders' tables are saved too.
++static u32 DumpDetailsFrom() {
++    static const u32 from = [] {
++        const char* env = std::getenv("SHADPS4_DUMP_FROM");
++        return env && env[0] ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 280u;
++    }();
++    return from;
++}
++
 +void Rasterizer::DumpBeforePass(const Pipeline* pipeline) {
 +    std::vector<std::pair<VideoCore::ImageId, VAddr>> targets;
 +    if (!pipeline->IsCompute()) {
@@ -12549,7 +12881,7 @@ index 1c8a5123..f2c2fdbf 100644
 +        shaders += fmt::format(" dims {}x{}x{}", cs.dim_x, cs.dim_y, cs.dim_z);
 +    }
 +    // The tables the CPU-side walk gave to the lighting shaders, and their constant buffers.
-+    if (pipeline->IsCompute() && dump_pass > 280) {
++    if (pipeline->IsCompute() && dump_pass > DumpDetailsFrom()) {
 +        for (const auto* stage : pipeline->GetStages()) {
 +            if (!stage) {
 +                continue;
@@ -12582,7 +12914,7 @@ index 1c8a5123..f2c2fdbf 100644
 +    }
 +    // The constants the vertex shader (or the skinning dispatches) got from the CPU-side walk.
 +    for (const auto* stage : pipeline->GetStages()) {
-+        if (!stage || (dump_pass > 125 && !pipeline->IsCompute()) ||
++        if (!stage || (dump_pass > 400 && !pipeline->IsCompute()) ||
 +            (pipeline->IsCompute() && stage->pgm_hash != 0x4b75a9fc247c78e0)) {
 +            continue;
 +        }
@@ -12648,7 +12980,7 @@ index 1c8a5123..f2c2fdbf 100644
 +            LOG_WARNING(Render, "[frame]   samples passed: {} ({})", samples,
 +                        vk::to_string(result));
 +        }
-+        if (dump_pass <= 125) {
++        if (dump_pass <= 400) {
 +            u32 shown = 0;
 +            for (const auto& bound : std::vector{bound_buffers}) {
 +                if (bound.size < 256 || ++shown > 2) {
@@ -12670,7 +13002,7 @@ index 1c8a5123..f2c2fdbf 100644
 +            }
 +        }
 +        // A depth-only pass is saved after every draw: the first draw that goes wrong matters.
-+        if (db_desc.image_id && dump_targets.size() == 1 && dump_files < 500 &&
++        if (db_desc.image_id && dump_targets.size() == 1 && dump_files < 1200 &&
 +            texture_cache.IsImageAt(db_desc.image_id, dump_targets[0].second)) {
 +            DumpImage(db_desc.image_id, "draw");
 +        }
@@ -12679,7 +13011,7 @@ index 1c8a5123..f2c2fdbf 100644
 +    u32 buffer_index = 0;
 +    for (const auto& bound : std::vector{bound_buffers}) {
 +        const u32 index = buffer_index++;
-+        if (!is_compute || bound.size < 1_KB || bound.size > 128_KB || dump_buffers >= 700) {
++        if (!is_compute || bound.size < 1_KB || bound.size > 128_KB || dump_buffers >= 1500) {
 +            continue;
 +        }
 +        const auto staging = runtime.GetStagingPool().Request(
@@ -12698,7 +13030,7 @@ index 1c8a5123..f2c2fdbf 100644
 +        }
 +    }
 +    const std::vector<VideoCore::ImageId> images = bound_images;
-+    if (dump_pass == 281) {
++    if (dump_pass == DumpDetailsFrom() + 1) {
 +        dump_seen.clear(); // from here on small lookup images are saved too
 +    }
 +    for (const auto image_id : images) {
@@ -12732,12 +13064,12 @@ index 1c8a5123..f2c2fdbf 100644
 +    const u32 width = info.size.width;
 +    const u32 height = info.size.height;
 +    // Small lookup images are saved whole, their layers or depth slices one below the other.
-+    const bool is_small = width < 240 && height < 240 && dump_pass > 280;
++    const bool is_small = width < 240 && height < 240 && dump_pass > DumpDetailsFrom();
 +    // Of the large volumes (fog) eight depth slices are saved, one below the other.
 +    const bool is_big_volume = info.props.is_volume && !is_small && info.size.depth >= 8;
 +    if (((width < 240 || height < 135 || info.props.is_volume) && !is_small && !is_big_volume) ||
 +        info.props.is_block || info.num_samples != 1 || info.pixel_format == vk::Format::eUndefined || bytes == 0 ||
-+        dump_files >= 900) {
++        dump_files >= 2500) {
 +        return;
 +    }
 +    // Room for the largest texel of any aspect; copies are tightly packed.
@@ -12918,7 +13250,7 @@ index 1c8a5123..f2c2fdbf 100644
 +    auto& image = texture_cache.GetImage(image_id);
 +    const auto& info = image.info;
 +    if (!info.props.has_stencil || info.num_samples != 1 || info.size.width < 240 ||
-+        dump_files >= 900) {
++        dump_files >= 2500) {
 +        return;
 +    }
 +    const u32 width = info.size.width;
@@ -12962,7 +13294,7 @@ index 1c8a5123..f2c2fdbf 100644
  void Rasterizer::OnSubmit() {
      buffer_cache.TickFrame();
      texture_cache.ProcessDownloadImages();
-@@ -424,12 +1422,201 @@ void Rasterizer::OnSubmit() {
+@@ -424,12 +1431,201 @@ void Rasterizer::OnSubmit() {
      runtime.TickFrame();
  }
  
@@ -13166,7 +13498,7 @@ index 1c8a5123..f2c2fdbf 100644
          IsComputeImageClear(pipeline)) {
          return false;
      }
-@@ -443,6 +1630,14 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -443,6 +1639,14 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      bool uses_dma = false;
      u32 num_images = 0;
  
@@ -13181,7 +13513,7 @@ index 1c8a5123..f2c2fdbf 100644
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
-@@ -611,6 +1806,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -611,6 +1815,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
  }
  
  void Rasterizer::ResetBindings(bool is_compute) {
@@ -13191,10 +13523,36 @@ index 1c8a5123..f2c2fdbf 100644
      for (auto& image_id : bound_images) {
          auto& image = texture_cache.GetImage(image_id);
          if (image.binding.is_target || image.binding.is_storage) {
-@@ -658,6 +1856,26 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+@@ -639,6 +1846,17 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+     // will need its full emulation anyways.
+     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
+ 
++    // SHADPS4_STRICT_META=0 turns the two checks for recycled metadata memory off.
++    static const bool strict = [] {
++        const char* env = std::getenv("SHADPS4_STRICT_META");
++        return !(env && env[0] == '0');
++    }();
++    // A shader that looks at images computes something, it does not clear. TLOU Part II reuses the
++    // CMASK memory of a finished target for the light lists of the same frame.
++    if (strict && !info.images.empty()) {
++        return false;
++    }
++
+     // Assume if a shader reads metadata, it is a copy shader.
+     for (const auto& desc : info.buffers) {
+         const VAddr address = desc.GetSharp(info).base_address;
+@@ -655,16 +1873,123 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+         // Assume if a shader writes metadata without address calculation, it is a clear shader.
+         for (const auto& desc : info.buffers) {
+             const VAddr address = desc.GetSharp(info).base_address;
++            if (strict && !desc.IsSpecial() && desc.is_written &&
++                desc.GetSharp(info).GetSize() > texture_cache.MaxMetaSize(address)) {
++                continue; // Larger than the metadata: other data at the same address.
++            }
              if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                  // Assume all slices were updates
                  LOG_TRACE(Render_Vulkan, "Metadata update skipped");
+-                return true;
 +                // The game may read HTILE back later (TLOU Part II takes the farthest depth of
 +                // each tile from it for its volumetric fog), so memory has to hold valid tiles.
 +                const auto meta = texture_cache.GetMetaInfo(address);
@@ -13214,11 +13572,13 @@ index 1c8a5123..f2c2fdbf 100644
 +                    texture_cache.InvalidateMemoryFromGPU(address, size);
 +                    // No descriptor table lives in HTILE: later table walks need not wait.
 +                    VideoCore::g_gpu_wrote_buffers.store(wrote_before, std::memory_order_relaxed);
++                    return true;
 +                }
-                 return true;
++                // The memory may already hold something else than CMASK: do the fill as well.
++                return !strict;
              }
          }
-@@ -665,6 +1883,87 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+     }
      return false;
  }
  
@@ -13306,7 +13666,7 @@ index 1c8a5123..f2c2fdbf 100644
  bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
      if (!pipeline->IsCompute()) {
          return false;
-@@ -853,20 +2152,75 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -853,30 +2178,114 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              const auto vsharp = desc.GetSharp(stage);
              const u64 size =
                  vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
@@ -13339,7 +13699,28 @@ index 1c8a5123..f2c2fdbf 100644
 +            const auto meta = htile_buffer && desc.is_formatted && !desc.is_written && size != 0
 +                                  ? texture_cache.GetMetaInfo(vsharp.base_address)
 +                                  : std::nullopt;
-+            if (size == 0 || garbage) {
++            // The shader finds the address and the last dword index in place of the buffer.
++            const bool by_address = pipeline_cache.GetProfile().NeedsAddress(desc, vsharp);
++            const auto bind_address = [&](u64 address, u64 bytes) {
++                auto& record_buffer = buffer_cache.GetStreamBuffer();
++                std::array<u32, 8> record{};
++                const auto [data, record_offset] = record_buffer.Map(sizeof(record), alignment);
++                if (address == 0) {
++                    // Nothing bound: everything leads to the zeros at the end of the record.
++                    address = record_buffer.BufferDeviceAddress() + record_offset + 16;
++                    bytes = 16;
++                }
++                record[0] = static_cast<u32>(address);
++                record[1] = static_cast<u32>(address >> 32);
++                record[2] = bytes >= 16 ? static_cast<u32>(bytes / 4 - 4) : 0;
++                std::memcpy(data, record.data(), sizeof(record));
++                record_buffer.Commit();
++                push_data.AddOffset(binding.buffer, 0);
++                buffer_infos.emplace_back(record_buffer.Handle(), record_offset, sizeof(record));
++            };
++            if ((size == 0 || garbage) && by_address) {
++                bind_address(0, 0);
++            } else if (size == 0 || garbage) {
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
 +            } else if (meta && meta->type == VideoCore::TextureCache::MetaType::HTile) {
 +                const auto* htile = buffer_cache.GetExpandedHtile(meta->htile_has_stencil,
@@ -13383,7 +13764,29 @@ index 1c8a5123..f2c2fdbf 100644
                  const auto [buffer, offset] =
                      buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
                  const u64 offset_aligned = Common::AlignDown(offset, alignment);
-@@ -897,6 +2251,79 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+                 const u64 adjust = offset - offset_aligned;
+                 if (adjust % 4 != 0) {
+-                    LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
+-                                stage.pgm_hash);
++                    LOG_WARNING(Render_Vulkan,
++                                "Buffer binding in shader {:#x} isn't dword aligned: {:#x}+{:#x} stride {} "
++                                "records {} format {} {} formatted {} written {}",
++                                stage.pgm_hash, u64(vsharp.base_address), size, vsharp.GetStride(),
++                                vsharp.num_records, u32(vsharp.GetDataFmt()),
++                                u32(vsharp.GetNumberFmt()), desc.is_formatted, desc.is_written);
++                }
++                if (by_address) {
++                    bind_address(buffer->BufferDeviceAddress() + offset, size);
++                } else {
++                    push_data.AddOffset(binding.buffer, adjust);
++                    buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                 }
+-                push_data.AddOffset(binding.buffer, adjust);
+-                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                 bound_buffers.emplace_back(buffer, offset, size, src_access);
+                 if (desc.is_written) {
+                     // Raw storage-buffer writes can also make an aliased cached image stale.
+@@ -897,6 +2306,79 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
      }
  }
  
@@ -13463,7 +13866,7 @@ index 1c8a5123..f2c2fdbf 100644
  void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                                   u32& num_images) {
      auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
-@@ -920,6 +2347,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -920,6 +2402,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
  
      for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
          const auto& image_desc = stage.images[image_idx];
@@ -13515,7 +13918,7 @@ index 1c8a5123..f2c2fdbf 100644
          const auto tsharp = image_desc.GetSharp(stage);
          const auto data_fmt = tsharp.GetDataFmt();
          const auto num_fmt = tsharp.GetNumberFmt();
-@@ -929,13 +2401,39 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -929,13 +2456,39 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              continue;
          }
  
@@ -13558,7 +13961,7 @@ index 1c8a5123..f2c2fdbf 100644
              image_bindings[num_images++].image_id = {};
              write_image_descriptor(image_idx, 1, image_desc.is_written);
              continue;
-@@ -962,8 +2460,13 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -962,8 +2515,13 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                  // If this image has an associated depth image, it's a stencil attachment.
                  // Redirect the access to the actual depth-stencil buffer.
@@ -13572,7 +13975,7 @@ index 1c8a5123..f2c2fdbf 100644
              }
              if (desc.IsSubrectTexture(image->info)) {
                  continue;
-@@ -1107,6 +2610,15 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1107,6 +2665,15 @@ void Rasterizer::BindTextures(u32 num_images) {
      }
  }
  
@@ -13588,7 +13991,7 @@ index 1c8a5123..f2c2fdbf 100644
  RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      attachment_feedback_loop = false;
      const auto& regs = liverpool->regs;
-@@ -1129,15 +2641,40 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1129,15 +2696,40 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
              image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
              image = &texture_cache.GetImage(image_id);
          }
@@ -13630,7 +14033,7 @@ index 1c8a5123..f2c2fdbf 100644
  
          if (image->binding.is_bound) {
              ASSERT_MSG(!image->binding.force_general,
-@@ -1182,7 +2719,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1182,7 +2774,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          has_attachment = true;
          auto& desc = db_desc.desc;
          const auto htile_address = regs.depth_htile_data_base.GetAddress();
@@ -13641,7 +14044,7 @@ index 1c8a5123..f2c2fdbf 100644
          auto& image = texture_cache.GetImage(image_id);
  
          const auto slice = image_view.info.range.base.layer;
-@@ -1191,6 +2730,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1191,6 +2785,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
               regs.depth_control.depth_write_enable) ||
              texture_cache.IsMetaCleared(htile_address, slice);
          const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
@@ -13650,7 +14053,7 @@ index 1c8a5123..f2c2fdbf 100644
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
  
-@@ -1298,14 +2839,76 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1298,14 +2894,76 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
      ScopeMarkerEnd();
  }
  
@@ -13728,7 +14131,7 @@ index 1c8a5123..f2c2fdbf 100644
              return;
          }
      }
-@@ -1319,12 +2922,56 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1319,12 +2977,56 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
      runtime.FillBuffer(buffer, offset, num_bytes, value);
  }
  
@@ -13786,7 +14189,7 @@ index 1c8a5123..f2c2fdbf 100644
              return;
          }
      }
-@@ -1416,7 +3063,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -1416,7 +3118,10 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
@@ -13798,7 +14201,7 @@ index 1c8a5123..f2c2fdbf 100644
      {
          std::scoped_lock lock{mapped_ranges_mutex};
          mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-@@ -1574,19 +3224,18 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1574,19 +3279,18 @@ void Rasterizer::UpdateDepthStencilState() const {
          regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
      dynamic_state.SetStencilTestEnabled(stencil_test_enabled);
      if (stencil_test_enabled) {
@@ -13820,7 +14223,7 @@ index 1c8a5123..f2c2fdbf 100644
  
          const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
          const auto front = regs.stencil_ref_front;
-@@ -1607,18 +3256,74 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1607,18 +3311,74 @@ void Rasterizer::UpdateDepthStencilState() const {
              regs.depth_control.backface_enable
                  ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                  : front_op;
@@ -15433,7 +15836,7 @@ index 03484d6d..ad807f83 100644
      const auto clean_up = [&](Image& image) {
          if (num_deletions == 0) {
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 636a6298..aa9face9 100644
+index 636a6298..26ae2ec6 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
 @@ -3,6 +3,10 @@
@@ -15576,7 +15979,25 @@ index 636a6298..aa9face9 100644
      };
  
      /// Returns metadata information if the specified address belongs to a live image.
-@@ -389,7 +474,11 @@ private:
+@@ -243,6 +328,17 @@ public:
+         return meta;
+     }
+ 
++    /// Returns an upper limit for the size of the metadata at the address (a byte per pixel).
++    u64 MaxMetaSize(VAddr address) const {
++        const auto meta = GetMetaInfo(address);
++        if (!meta) {
++            return ~0ull;
++        }
++        const auto& info = slot_images[meta->owner_id].info;
++        return std::max<u64>(u64(info.size.width) * info.size.height * info.resources.layers,
++                             64_KB);
++    }
++
+     /// Returns meta type if the specified address is a metadata surface.
+     std::optional<MetaType> IsMeta(VAddr address) const {
+         auto it = surface_metas.find(address);
+@@ -389,7 +485,11 @@ private:
      void TouchImage(Image& image);
  
      /// Removes image from the cache and schedules it for deletion.
@@ -15589,7 +16010,7 @@ index 636a6298..aa9face9 100644
          {
              std::scoped_lock lk{slot_images[image_id].mutex};
              UntrackImage(image_id);
-@@ -410,6 +499,7 @@ private:
+@@ -410,6 +510,7 @@ private:
      PageManager& page_manager;
      PageTable page_table;
      Common::SlotVector<Image> slot_images;
