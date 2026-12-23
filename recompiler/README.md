@@ -16,6 +16,7 @@ only holds the tools.
 | `idle_patch.py` | idle workers of the job system sleep instead of polling: less heat |
 | `lib_patch.py` | memory and string functions come from the host; `setjmp` and C++ exceptions stay in the JIT |
 | `lod_patch.py` | lighter background models from nearer on (`SHADPS4_LOD_SCALE`), none disappears |
+| `icon_patch.py` | pictures of the buttons in texts and menus: the 1440 version when there is no other, instead of "?" |
 | `midjump.py`, `lea.py`, `strfn.py`, `xref.py`, `waits.py` | analysis: jumps into functions, users of a variable or text, waits |
 
 Scalar loads and stores outside the stack are acquire/release, to keep the memory order of x86.

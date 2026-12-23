@@ -12255,7 +12255,7 @@ index 2059752a..483f4abe 100644
  };
  
 diff --git a/src/shader_recompiler/specialization.h b/src/shader_recompiler/specialization.h
-index 9388d4b9..d2efafa1 100644
+index 9388d4b9..d5b1457a 100644
 --- a/src/shader_recompiler/specialization.h
 +++ b/src/shader_recompiler/specialization.h
 @@ -4,6 +4,8 @@
@@ -12322,7 +12322,25 @@ index 9388d4b9..d2efafa1 100644
          ForEachSharp(binding, fmasks, info->fmasks,
                       [](auto& spec, const auto& desc, AmdGpu::Image sharp) {
                           spec.width = sharp.width;
-@@ -227,6 +245,8 @@ struct StageSpecialization {
+@@ -194,6 +212,17 @@ struct StageSpecialization {
+         return info != nullptr;
+     }
+ 
++    /// Which buffers the shader finds by the address in a record, a bit each. A variant also serves
++    /// draws that leave such a slot empty: descriptor and pipeline layout have to follow the
++    /// variant then, not the empty V#, or the shader takes something else for the address.
++    [[nodiscard]] u64 AddressBuffers() const {
++        u64 mask = 0;
++        for (size_t i = 0; i < buffers.size(); ++i) {
++            mask |= u64{buffers[i].by_address} << i;
++        }
++        return mask;
++    }
++
+     bool operator==(const StageSpecialization& other) const {
+         if (!Valid()) {
+             return false;
+@@ -227,6 +256,8 @@ struct StageSpecialization {
              return false;
          }
  
@@ -12331,7 +12349,7 @@ index 9388d4b9..d2efafa1 100644
          u32 binding{};
          for (u32 i = 0; i < buffers.size(); i++) {
              if (other.bitset[binding++] && buffers[i] != other.buffers[i]) {
-@@ -234,7 +254,9 @@ struct StageSpecialization {
+@@ -234,7 +265,9 @@ struct StageSpecialization {
              }
          }
          for (u32 i = 0; i < images.size(); i++) {
@@ -12342,7 +12360,7 @@ index 9388d4b9..d2efafa1 100644
                  return false;
              }
          }
-@@ -247,6 +269,54 @@ struct StageSpecialization {
+@@ -247,6 +280,54 @@ struct StageSpecialization {
          return true;
      }
  
@@ -18707,7 +18725,7 @@ index 00000000..52b8c60f
 +
 +} // namespace Vulkan::CommandThread
 diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
-index 5addcb00..a1009b6b 100644
+index 5addcb00..16afaabc 100644
 --- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 @@ -21,15 +21,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
@@ -18727,14 +18745,13 @@ index 5addcb00..a1009b6b 100644
  
      u32 binding{};
      boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
-@@ -38,10 +30,13 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -38,10 +30,12 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
          // this properly we need to track shaprs or portion of them in `sdata`, but since we're
          // interested only in "is storage" flag (which is not even effective atm), we can take a
          // shortcut there.
 -        const auto sharp = preloading ? AmdGpu::Buffer{} : buffer.GetSharp(*info);
 +        const auto index = &buffer - info->buffers.data();
-+        const bool by_address = preloading ? (info->address_buffers >> index) & 1
-+                                           : profile.NeedsAddress(buffer, buffer.GetSharp(*info));
++        const bool by_address = (info->address_buffers >> index) & 1;
          bindings.push_back({
              .binding = binding++,
 -            .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -18743,7 +18760,7 @@ index 5addcb00..a1009b6b 100644
              .descriptorCount = 1,
              .stageFlags = vk::ShaderStageFlagBits::eCompute,
          });
-@@ -72,6 +67,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -72,6 +66,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
          .size = sizeof(Shader::PushData),
      };
  
@@ -18751,7 +18768,7 @@ index 5addcb00..a1009b6b 100644
      uses_push_descriptors = binding < instance.MaxPushDescriptors();
      const auto flags = uses_push_descriptors
                             ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
-@@ -102,16 +98,28 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -102,16 +97,28 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
      pipeline_layout = std::move(layout);
      SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
  
@@ -18791,7 +18808,7 @@ index 5addcb00..a1009b6b 100644
  
  ComputePipeline::~ComputePipeline() = default;
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index 7b9bd2e1..065ca8ee 100644
+index 7b9bd2e1..c5a71d12 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -73,6 +73,70 @@ GraphicsPipeline::GraphicsPipeline(
@@ -18996,7 +19013,7 @@ index 7b9bd2e1..065ca8ee 100644
  }
  
  GraphicsPipeline::~GraphicsPipeline() = default;
-@@ -490,12 +485,16 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+@@ -490,12 +485,14 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
          }
          const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
          for (const auto& buffer : stage->buffers) {
@@ -19005,9 +19022,7 @@ index 7b9bd2e1..065ca8ee 100644
 -                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
 +            // See for the comment in compute PL creation
 +            const auto index = &buffer - stage->buffers.data();
-+            const bool by_address = preloading
-+                                        ? (stage->address_buffers >> index) & 1
-+                                        : profile.NeedsAddress(buffer, buffer.GetSharp(*stage));
++            const bool by_address = (stage->address_buffers >> index) & 1;
              bindings.push_back({
                  .binding = binding++,
 -                .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -19017,7 +19032,7 @@ index 7b9bd2e1..065ca8ee 100644
                  .descriptorCount = 1,
                  .stageFlags = stage_bit,
              });
-@@ -520,6 +519,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+@@ -520,6 +517,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
              });
          }
      }
@@ -19455,7 +19470,7 @@ index 00000000..af031ac5
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index e54270f7..c651ef25 100644
+index e54270f7..3f445a32 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -1,6 +1,9 @@
@@ -19663,7 +19678,7 @@ index e54270f7..c651ef25 100644
      LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
               perm_idx != 0 ? "(permutation)" : "");
      DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-@@ -715,18 +809,67 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -715,20 +809,70 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      return module;
  }
  
@@ -19732,8 +19747,11 @@ index e54270f7..c651ef25 100644
 +        const auto perm_hash = HashCombine(pgm_key, 0);
  
          RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
++        program->info.address_buffers = spec.AddressBuffers();
          program->AddPermut(module, std::move(spec));
-@@ -740,17 +883,108 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
+         if (auto& fetch = program->modules[0].spec.fetch_shader_data; !fetch.Empty()) {
+             fetch_shader = &fetch;
+@@ -740,17 +884,108 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
      auto& info = program->info;
      info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
      info.user_data = params.user_data;
@@ -19844,15 +19862,17 @@ index e54270f7..c651ef25 100644
          module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
  
          RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
-@@ -759,7 +993,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
+@@ -759,8 +994,9 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
          info.AddBindings(binding);
          module = it->module;
          perm_idx = std::distance(program->modules.begin(), it);
 -        perm_hash = HashCombine(params.hash, perm_idx);
 +        perm_hash = HashCombine(pgm_key, perm_idx);
      }
++    info.address_buffers = program->modules[perm_idx].spec.AddressBuffers();
      if (auto& fetch = program->modules[perm_idx].spec.fetch_shader_data; !fetch.Empty()) {
          fetch_shader = &fetch;
+     }
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 index d863594d..149f8dbd 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
@@ -20485,7 +20505,7 @@ index 946e5222..3f192a1f 100644
          image.usage.vo_surface = 1u;
          return image;
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..d141cc36 100644
+index 1c8a5123..a393557e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,29 +1,292 @@
@@ -22973,7 +22993,7 @@ index 1c8a5123..d141cc36 100644
 +                                  ? texture_cache.GetMetaInfo(vsharp.base_address)
 +                                  : std::nullopt;
 +            // The shader finds the address and the last dword index in place of the buffer.
-+            by_address = pipeline_cache.GetProfile().NeedsAddress(desc, vsharp);
++            by_address = (stage.address_buffers >> (&desc - stage.buffers.data())) & 1;
 +            if (VideoCore::PassLog::Folder() && size != 0 && size <= 8_KB && !garbage &&
 +                !desc.is_written && !buffer_cache.IsRegionGpuModified(vsharp.base_address, size)) {
 +                VideoCore::PassLog::AddMemory("reads", vsharp.base_address, size);

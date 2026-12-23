@@ -38,11 +38,26 @@ busy() {
   return 1
 }
 if why="$(busy)"; then echo "safe-run: refusing to start: $why" >&2; exit 2; fi
-# A GPU reset leaves the kernel driver in doubt for the rest of the boot: the console froze on 2026-12-23,
-# minutes after a run, in a boot with ten resets (none in the boots before). No new game until a restart.
+# The console froze on 2026-12-23 in a boot with ten GPU resets; no cause was found. After a reset the game may
+# start again once the GPU has had MIN_AFTER_RESET_S of rest and draws a small test without another reset. From the
+# third reset of a boot on, only a restart of the console helps.
 if [ "${ALLOW_AFTER_GPU_RESET:-0}" != 1 ]; then
-  resets="$(journalctl -b -k --no-pager -q 2>/dev/null | grep -c 'hangcheck recover' || true)"
-  if [ "${resets:-0}" -gt 0 ]; then echo "safe-run: refusing to start: the GPU was reset $resets times since the console started; restart the console" >&2; exit 2; fi
+  gpu_resets() { journalctl -b -k --no-pager -q -o short-unix 2>/dev/null | grep 'hangcheck recover' || true; }
+  before="$(gpu_resets | grep -c . || true)"
+  if [ "${before:-0}" -ge "${MAX_GPU_RESETS:-3}" ]; then
+    echo "safe-run: refusing to start: the GPU was reset $before times since the console started; restart the console" >&2; exit 2
+  fi
+  if [ "${before:-0}" -gt 0 ]; then
+    last="$(gpu_resets | tail -1 | cut -d. -f1)"; rest=$(( ${MIN_AFTER_RESET_S:-300} - ( $(date +%s) - last ) ))
+    [ "$rest" -gt 0 ] && { echo "safe-run: the GPU was reset, resting ${rest}s" >&2; sleep "$rest"; }
+    checked="${XDG_RUNTIME_DIR:-/tmp}/tlou2-gpu-checked"
+    if [ "$(cat "$checked" 2>/dev/null)" != "$last" ]; then
+      if ! timeout 30 vkcube --c "${GPU_TEST_FRAMES:-300}" --suppress_popups >/dev/null 2>&1 || [ "$(gpu_resets | grep -c .)" != "$before" ]; then
+        echo "safe-run: refusing to start: the GPU does not pass a small test after its reset; restart the console" >&2; exit 2
+      fi
+      echo "$last" > "$checked"; echo "safe-run: the GPU passes a small test after its reset" >&2
+    fi
+  fi
 fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 # Give the kernel and GPU driver time to release the previous run's memory before a new one.
