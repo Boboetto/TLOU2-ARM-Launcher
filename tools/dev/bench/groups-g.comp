@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=LX,local_size_y=LY) in;
+layout(binding=0,rgba16f) uniform writeonly image2D o;
+layout(binding=1) uniform sampler2D t;
+layout(push_constant) uniform P{ float a; int loops; };
+#if SH
+shared vec4 s[LX*LY];
+#endif
+void main(){ ivec2 p=ivec2(gl_GlobalInvocationID.xy); vec4 v=vec4(a);
+#if TX
+ for(int i=0;i<TX;i++) v+=texelFetch(t,(p+ivec2(i*3,i*5))&511,0);
+#endif
+#if AL
+ vec4 w=v.yzwx+vec4(p.xyxy);
+ for(int i=0;i<AL;i++){ v=v*w+0.5; w=w*v.yzwx+0.1; }
+ v+=w;
+#endif
+#if SH
+ s[gl_LocalInvocationIndex]=v; barrier(); v+=s[gl_LocalInvocationIndex^1u];
+#endif
+ imageStore(o,p,v); }

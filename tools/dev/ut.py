@@ -2,7 +2,7 @@ import sys,re
 from collections import defaultdict
 fn=sys.argv[1]; frames=None
 gap=defaultdict(lambda:[0,0]); dur=defaultdict(lambda:[0,0]); cs=defaultdict(lambda:[0,0,None,0]); rps=defaultdict(lambda:[0,0,0]); lrz=defaultdict(lambda:[0,0,0])
-stack=[]; prev=None; prevname=None; total=0; first=None
+cur=('?',); dims=(0,0,0); ls=(0,0,0); stack=[]; prev=None; prevname=None; total=0; first=None
 rp=None; rpt=0; sub=defaultdict(lambda:[0,0]); idle=0; lastend=None
 smalls=[0]*6; smallt=[0]*6
 for l in open(fn,errors='replace'):
