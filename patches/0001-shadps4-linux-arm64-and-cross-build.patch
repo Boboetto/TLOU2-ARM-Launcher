@@ -13476,7 +13476,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..911f9da0 100644
+index 1f7ffc05..f3d0d33b 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -1,12 +1,26 @@
@@ -13983,7 +13983,7 @@ index 1f7ffc05..911f9da0 100644
          memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
  
          if (async) {
-@@ -216,29 +587,286 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+@@ -216,29 +587,323 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                          ObtainBufferFlags flags) {
      const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
      const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
@@ -14225,7 +14225,19 @@ index 1f7ffc05..911f9da0 100644
 +    return true;
 +}
 +
-+bool BufferCache::IsDirect(u64 first_block, u64 last_block) const {
++bool BufferCache::IsDirect(u64 first_block, u64 last_block) {
++    if (last_block - first_block < 256) {
++        return AreBlocksDirect(first_block, last_block);
++    }
++    DirectRange& range = direct_ranges[(first_block ^ first_block >> 8 ^ last_block * 31) %
++                                       direct_ranges.size()];
++    if (range.epoch != direct_epoch || range.first != first_block || range.last != last_block) {
++        range = {first_block, last_block, direct_epoch, AreBlocksDirect(first_block, last_block)};
++    }
++    return range.direct;
++}
++
++bool BufferCache::AreBlocksDirect(u64 first_block, u64 last_block) const {
 +    if (last_block / 64 >= direct_blocks.size()) {
 +        return false;
 +    }
@@ -14245,6 +14257,7 @@ index 1f7ffc05..911f9da0 100644
 +    if (direct_blocks.empty()) {
 +        direct_blocks.resize((u64{1} << 40 >> block_shift) / 64);
 +    }
++    ++direct_epoch;
 +    for (u64 block = begin; block < end && block / 64 < direct_blocks.size(); ++block) {
 +        const u64 bit = u64{1} << (block % 64);
 +        direct ? direct_blocks[block / 64] |= bit : direct_blocks[block / 64] &= ~bit;
@@ -14255,11 +14268,35 @@ index 1f7ffc05..911f9da0 100644
 +    if (size == 0) {
 +        return;
 +    }
-+    u64& tick = read_ticks[{addr, size}];
-+    if (tick != UNRECORDED_WRITE) {
-+        tick = UNRECORDED_WRITE;
-+        unrecorded_reads.push_back(&tick);
++    unrecorded_reads.push_back({addr, size});
++}
++
++void BufferCache::CommitGpuReads(u64 tick) {
++    if (unrecorded_reads.empty()) {
++        return;
 +    }
++    if (submission_reads.empty() || submission_reads.back().tick != tick) {
++        while (!submission_reads.empty() && scheduler.IsFree(submission_reads.front().tick)) {
++            submission_reads.front().ranges.clear();
++            free_read_lists.push_back(std::move(submission_reads.front().ranges));
++            submission_reads.pop_front();
++        }
++        auto& reads = submission_reads.emplace_back();
++        reads.tick = tick;
++        if (!free_read_lists.empty()) {
++            reads.ranges = std::move(free_read_lists.back());
++            free_read_lists.pop_back();
++        }
++    }
++    auto& ranges = submission_reads.back().ranges;
++    for (const RangeKey& range : unrecorded_reads) {
++        SeenRead& seen = seen_reads[RangeKeyHash{}(range) % seen_reads.size()];
++        if (seen.tick != tick || seen.range != range) {
++            seen = {range, tick};
++            ranges.push_back(range);
++        }
++    }
++    unrecorded_reads.clear();
 +}
 +
 +const Buffer* BufferCache::GetExpandedHtile(bool stencil, u32 value) {
@@ -14274,7 +14311,7 @@ index 1f7ffc05..911f9da0 100644
  std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
      if (IsRegionGpuModified(device_addr, size)) {
          return ObtainBuffer(device_addr, size);
-@@ -258,10 +886,322 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+@@ -258,10 +923,325 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
      return memory_tracker->IsRegionGpuModified(addr, size);
  }
  
@@ -14310,10 +14347,7 @@ index 1f7ffc05..911f9da0 100644
 +
 +void BufferCache::CommitGpuWrites() {
 +    const u64 tick = scheduler.CurrentTick();
-+    for (u64* read_tick : unrecorded_reads) {
-+        *read_tick = tick;
-+    }
-+    unrecorded_reads.clear();
++    CommitGpuReads(tick);
 +    if (unrecorded_writes.empty()) {
 +        return;
 +    }
@@ -14344,9 +14378,6 @@ index 1f7ffc05..911f9da0 100644
 +        }
 +    }
 +    write_ticks_empty = !any_left;
-+    std::erase_if(read_ticks, [&](const auto& entry) {
-+        return entry.second != UNRECORDED_WRITE && scheduler.IsFree(entry.second);
-+    });
 +}
 +
 +void BufferCache::SettleGpuResults(VAddr addr, u64 size) {
@@ -14373,13 +14404,22 @@ index 1f7ffc05..911f9da0 100644
 +    if (PendingGpuWriteTick(addr, size) != 0) {
 +        return true;
 +    }
-+    u64 last = 0;
-+    for (const auto& [range, tick] : read_ticks) {
-+        if (range.addr < addr + size && addr < range.addr + range.size) {
-+            last = std::max(last, tick);
++    const auto overlaps = [&](const RangeKey& range) {
++        return range.addr < addr + size && addr < range.addr + range.size;
++    };
++    if (std::ranges::any_of(unrecorded_reads, overlaps)) {
++        return true;
++    }
++    // Newest first: a submission that is done has only finished ones before it.
++    for (auto reads = submission_reads.rbegin(); reads != submission_reads.rend(); ++reads) {
++        if (scheduler.IsFree(reads->tick)) {
++            return false;
++        }
++        if (std::ranges::any_of(reads->ranges, overlaps)) {
++            return true;
 +        }
 +    }
-+    return last != 0 && (last == UNRECORDED_WRITE || !scheduler.IsFree(last));
++    return false;
 +}
 +
 +bool BufferCache::TakeSubmissionHasWrites() {
@@ -14597,7 +14637,7 @@ index 1f7ffc05..911f9da0 100644
  }
  
  void BufferCache::ReadEdgeImagePages(const Image& image) {
-@@ -292,6 +1232,7 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
+@@ -292,6 +1272,7 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
      gpu_modified_ranges.ForEachInRange(page_start, image_addr - page_start, add_download);
      gpu_modified_ranges.ForEachInRange(image_end, page_end - image_end, add_download);
      gpu_modified_ranges.Subtract(page_start, page_end - page_start);
@@ -14605,7 +14645,7 @@ index 1f7ffc05..911f9da0 100644
      if (total_size_bytes == 0) {
          return;
      }
-@@ -317,14 +1258,54 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
+@@ -317,14 +1298,54 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
          });
  }
  
@@ -14650,21 +14690,21 @@ index 1f7ffc05..911f9da0 100644
 +            begin = range_begin;
 +        }
 +        end = range_end;
-+    }
+     }
 +    synchronize();
 +}
 +
 +void BufferCache::SetArenaAddress(u64 page, vk::DeviceAddress address) {
 +    if (!null_arena) {
 +        return;
-     }
++    }
 +    const u64 entry = (blocks_per_arena_page - 1) * NUM_ARENA_PAGES + page;
 +    runtime.UpdateBuffer(bda_pagetable_buffer.get(), entry * sizeof(address), &address,
 +                         sizeof(address));
  }
  
  const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
-@@ -342,8 +1323,13 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+@@ -342,8 +1363,13 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
              const auto* new_arena =
                  &arenas.emplace_back(instance, base_block << block_shift,
                                       num_pages << ARENA_PAGE_BITS, MemoryType::Sparse);
@@ -14680,7 +14720,7 @@ index 1f7ffc05..911f9da0 100644
          }
          return address_space[first_page];
      }
-@@ -378,10 +1364,417 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+@@ -378,10 +1404,417 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
          address_space[base_page + page] = new_arena;
      }
@@ -15099,7 +15139,7 @@ index 1f7ffc05..911f9da0 100644
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -392,53 +1785,151 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -392,53 +1825,151 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      if (bind_ranges.Empty()) {
          return;
      }
@@ -15285,7 +15325,7 @@ index 1f7ffc05..911f9da0 100644
      }
  
      if (has_bda) {
-@@ -451,11 +1942,98 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +1982,98 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -15389,7 +15429,7 @@ index 1f7ffc05..911f9da0 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +2042,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +2082,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
@@ -15438,7 +15478,7 @@ index 1f7ffc05..911f9da0 100644
      }
      if (is_texel_buffer && !is_written) {
          return SynchronizeMemoryFromImage(arena, device_addr, size);
-@@ -471,11 +2091,52 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -471,11 +2131,52 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
      return false;
  }
  
@@ -15493,7 +15533,7 @@ index 1f7ffc05..911f9da0 100644
              return true;
          } else if (meta->type == TextureCache::MetaType::CMask) {
              if (meta->clear_mask == -1) {
-@@ -571,7 +2232,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+@@ -571,7 +2272,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
      };
  
      info.AddWait(signal_sema, signal_tick);
@@ -15506,7 +15546,7 @@ index 1f7ffc05..911f9da0 100644
  
      pending_binds.clear();
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index a3ba3cb7..73fafe47 100644
+index a3ba3cb7..3a0d653b 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
 @@ -3,14 +3,28 @@
@@ -15741,7 +15781,7 @@ index a3ba3cb7..73fafe47 100644
      /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
      void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
  
-@@ -142,16 +311,89 @@ private:
+@@ -142,16 +311,99 @@ private:
  
      const Buffer* GetArena(u64 first_block, u64 last_block);
  
@@ -15796,7 +15836,6 @@ index a3ba3cb7..73fafe47 100644
 +    /// Every buffer range handed to the GPU for writing must pass here.
 +    void NoteGpuWrite(VAddr addr, u64 size);
 +
-+    static constexpr u64 UNRECORDED_WRITE = ~0ull;
 +    RangeMap<u64> write_ticks; // last writer of each range
 +    RangeMap<u64> write_shaders; // only with SHADPS4_LOG_READBACKS=1
 +    std::vector<std::pair<VAddr, u64>> unrecorded_writes;
@@ -15818,10 +15857,21 @@ index a3ba3cb7..73fafe47 100644
 +            return (key.addr ^ (key.size << 40 | key.size >> 24)) * 0x9E3779B97F4A7C15ull >> 16;
 +        }
 +    };
-+    /// Last tick that reads each bound range in place. The same ranges are bound again and again,
-+    /// and asking for one is rare, so they are not merged.
-+    std::unordered_map<RangeKey, u64, RangeKeyHash> read_ticks;
-+    std::vector<u64*> unrecorded_reads; ///< entries of read_ticks
++    /// The ranges each submission reads in place, oldest first. Tens of thousands are noted per
++    /// frame while asking for one is rare: noting has to be cheap, and they are not merged.
++    struct SubmissionReads {
++        u64 tick{};
++        std::vector<RangeKey> ranges;
++    };
++    std::deque<SubmissionReads> submission_reads;
++    std::vector<RangeKey> unrecorded_reads; ///< of the draw being bound: see CommitGpuWrites
++    struct SeenRead {
++        RangeKey range{};
++        u64 tick{};
++    };
++    std::array<SeenRead, 4096> seen_reads{}; ///< by hash: ranges known to be in submission_reads
++    std::vector<std::vector<RangeKey>> free_read_lists;
++    void CommitGpuReads(u64 tick);
 +    /// Ranges known to have noted_tick in write_ticks
 +    std::unordered_set<RangeKey, RangeKeyHash> noted_writes;
 +    u64 noted_tick{};
@@ -15832,7 +15882,7 @@ index a3ba3cb7..73fafe47 100644
      Vulkan::Scheduler& scheduler;
      Vulkan::Runtime& runtime;
      Vulkan::StagingBufferPool& staging_pool;
-@@ -159,14 +401,64 @@ private:
+@@ -159,14 +411,64 @@ private:
      Core::MemoryManager* memory;
      TextureCache& texture_cache;
      std::unique_ptr<MemoryTracker> memory_tracker;
@@ -15897,7 +15947,7 @@ index a3ba3cb7..73fafe47 100644
      bool fault_process_pending{};
  
      std::array<const Buffer*, NUM_ARENA_PAGES> address_space{};
-@@ -186,9 +478,51 @@ private:
+@@ -186,9 +488,61 @@ private:
      };
      IntervalList<Backing> resident_ranges;
  
@@ -15934,7 +15984,17 @@ index a3ba3cb7..73fafe47 100644
 +    IntervalList<Interval> zero_copy_blocks;
 +    /// Blocks bound to guest pages that the GPU reads through the CPU caches, one bit each.
 +    std::vector<u64> direct_blocks;
-+    bool IsDirect(u64 first_block, u64 last_block) const;
++    /// Answers for ranges of many blocks: the same few are bound by most draws.
++    struct DirectRange {
++        u64 first{};
++        u64 last{};
++        u64 epoch{};
++        bool direct{};
++    };
++    std::array<DirectRange, 256> direct_ranges{};
++    u64 direct_epoch{1}; ///< raised by each change of direct_blocks
++    bool IsDirect(u64 first_block, u64 last_block);
++    bool AreBlocksDirect(u64 first_block, u64 last_block) const;
 +    void SetDirect(u64 begin, u64 end, bool direct);
 +    u64 zero_copy_bytes{};
 +    // Holes (never-written guest pages) of zero-copy bindings stay unbound: the GPU reads zero
@@ -19002,6 +19062,20 @@ index 0a9b41fe..98afd660 100644
                  SavePendingScreenshot(deferred_screenshot.value());
              });
      }
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.h b/src/video_core/renderer_vulkan/vk_presenter.h
+index 946e5222..3f192a1f 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.h
++++ b/src/video_core/renderer_vulkan/vk_presenter.h
+@@ -85,7 +85,8 @@ public:
+         const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
+         vo_buffers_addr.emplace_back(cpu_address);
+         auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
+-        const auto image_id = texture_cache.FindImage(desc);
++        // Called by a thread of the game: what FindImage remembers belongs to the command processor.
++        const auto image_id = texture_cache.FindImage(desc, false, false);
+         auto& image = texture_cache.GetImage(image_id);
+         image.usage.vo_surface = 1u;
+         return image;
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 index 1c8a5123..8497345c 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
@@ -23920,10 +23994,10 @@ index f3cf8ace..161cd945 100644
      }
 diff --git a/src/video_core/renderer_vulkan/vk_table_walks.cpp b/src/video_core/renderer_vulkan/vk_table_walks.cpp
 new file mode 100644
-index 00000000..25865c0a
+index 00000000..b75399dd
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_table_walks.cpp
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,292 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -23989,8 +24063,8 @@ index 00000000..25865c0a
 +TableWalks::Walk* TableWalks::Find(u64 key, const Shader::SrtProgram* program,
 +                                   const u32* user_data) {
 +    for (u32 way = 0; way < 4; ++way) {
-+        const u32 number = slots[(key + way) % NumSlots];
-+        if (number == 0 || added - number >= NumWalks) {
++        const auto [number, tag] = slots[(key + way) % NumSlots];
++        if (number == 0 || tag != TagOf(key) || added - number >= NumWalks) {
 +            continue;
 +        }
 +        Walk& walk = (*walks)[number % NumWalks];
@@ -24015,9 +24089,9 @@ index 00000000..25865c0a
 +    u32 slot = key % NumSlots;
 +    u32 oldest = 0;
 +    for (u32 way = 0; way < 4; ++way) {
-+        const u32 number = slots[(key + way) % NumSlots];
++        const auto [number, tag] = slots[(key + way) % NumSlots];
 +        const u32 age = number == 0 ? ~0u : added - number;
-+        if (age < NumWalks) {
++        if (age < NumWalks && tag == TagOf(key)) {
 +            const Walk& walk = (*walks)[number % NumWalks];
 +            if (walk.key == key && walk.program == entry.program) {
 +                if (number > announced) {
@@ -24044,7 +24118,8 @@ index 00000000..25865c0a
 +    walk.user_data = user_data;
 +    walk.writes = buffer_cache.WriteOrder();
 +    walk.flat.resize(entry.flat_dwords);
-+    slots[slot] = added = number;
++    added = number;
++    slots[slot] = {number, TagOf(key)};
 +    Common::KernelTimes::walks_added.fetch_add(1, std::memory_order_relaxed);
 +}
 +
@@ -24217,10 +24292,10 @@ index 00000000..25865c0a
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_table_walks.h b/src/video_core/renderer_vulkan/vk_table_walks.h
 new file mode 100644
-index 00000000..0b6628b7
+index 00000000..da561a3a
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_table_walks.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,106 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -24309,7 +24384,14 @@ index 00000000..0b6628b7
 +
 +    VideoCore::BufferCache& buffer_cache;
 +    std::unique_ptr<std::array<Walk, NumWalks>> walks;
-+    std::array<u32, NumSlots> slots{}; ///< by key: number of the walk
++    struct Slot {
++        u32 number{}; ///< of the walk
++        u32 tag{};    ///< other bits of its key, so that walks of other keys need not be looked at
++    };
++    static u32 TagOf(u64 key) {
++        return static_cast<u32>(key >> 32);
++    }
++    std::array<Slot, NumSlots> slots{}; ///< by key
 +    tsl::robin_map<const u32*, Known> known; ///< by address of the code
 +    u32 added{};     ///< number of the newest walk; walk n is at n % NumWalks
 +    u32 announced{}; ///< the last one the threads know about
@@ -24794,16 +24876,17 @@ index cf26d394..be0b4f51 100644
      ImageProperties props;
 diff --git a/src/video_core/texture_cache/memory_history.h b/src/video_core/texture_cache/memory_history.h
 new file mode 100644
-index 00000000..4b171b0d
+index 00000000..15a0240b
 --- /dev/null
 +++ b/src/video_core/texture_cache/memory_history.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,147 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
 +#include <algorithm>
++#include <array>
 +#include <optional>
 +#include <vector>
 +#include "common/types.h"
@@ -24821,12 +24904,17 @@ index 00000000..4b171b0d
 +            return;
 +        }
 +        const VAddr end = address + size;
++        if (!MayTouch(address, end)) {
++            return;
++        }
++        bool changed = false;
 +        const size_t count = ranges.size();
 +        for (size_t i = 0; i < count; ++i) {
 +            Range& range = ranges[i];
 +            if (range.begin >= end || range.end <= address) {
 +                continue;
 +            }
++            changed = true;
 +            const Range right{end, range.end, range.is_fill, range.pattern};
 +            const bool has_right = range.end > end;
 +            range.end = std::max(range.begin, address);
@@ -24838,7 +24926,16 @@ index 00000000..4b171b0d
 +                }
 +            }
 +        }
-+        std::erase_if(ranges, [](const Range& range) { return range.begin >= range.end; });
++        if (changed) {
++            std::erase_if(ranges, [](const Range& range) { return range.begin >= range.end; });
++        } else if (++misses >= 64) {
++            // Blocks of ranges that are long gone: count them again.
++            misses = 0;
++            blocks.fill(0);
++            for (const Range& range : ranges) {
++                MarkBlocks(range.begin, range.end);
++            }
++        }
 +    }
 +
 +    void NoteFill(VAddr address, u64 size, u64 pattern) {
@@ -24887,15 +24984,51 @@ index 00000000..4b171b0d
 +            ranges.erase(ranges.begin(), ranges.begin() + MaxRanges / 4);
 +        }
 +        ranges.push_back(range);
++        MarkBlocks(range.begin, range.end);
 +    }
 +
++    /// One bit per 256 KiB of memory (by its number modulo NumBlocks) that ranges may lie in. Most
++    /// writes go to buffers far away from all of them.
++    static constexpr u64 BlockBits = 18;
++    static constexpr u64 NumBlocks = 16384;
++
++    void MarkBlocks(VAddr begin, VAddr end) {
++        if (begin >= end) {
++            return;
++        }
++        const u64 first = begin >> BlockBits;
++        const u64 count = std::min(((end - 1) >> BlockBits) - first + 1, NumBlocks);
++        for (u64 block = first; block < first + count; ++block) {
++            blocks[block % NumBlocks / 64] |= u64{1} << (block % 64);
++        }
++    }
++
++    [[nodiscard]] bool MayTouch(VAddr begin, VAddr end) const {
++        if (begin >= end) {
++            return false;
++        }
++        const u64 first = begin >> BlockBits;
++        const u64 last = (end - 1) >> BlockBits;
++        if (last - first >= 64) {
++            return true;
++        }
++        for (u64 block = first; block <= last; ++block) {
++            if (blocks[block % NumBlocks / 64] >> (block % 64) & 1) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    std::array<u64, NumBlocks / 64> blocks{};
++    u32 misses{};
 +    static constexpr size_t MaxRanges = 256;
 +    std::vector<Range> ranges; ///< They never overlap
 +};
 +
 +} // namespace VideoCore
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index 03484d6d..33ee934e 100644
+index 03484d6d..c6020cad 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
 @@ -1,8 +1,16 @@
@@ -25389,7 +25522,12 @@ index 03484d6d..33ee934e 100644
      if (src_has_gpu_data) {
          runtime.CopyImage(&src_image, &new_image);
      }
-@@ -608,6 +953,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -604,10 +949,45 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+     return new_image_id;
+ }
+ 
+-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
++ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool remember) {
      const auto& info = desc.info;
  
      ASSERT(info.guest_address != 0);
@@ -25402,10 +25540,36 @@ index 03484d6d..33ee934e 100644
 +                                vk::to_string(info.pixel_format), static_cast<u32>(info.tile_mode),
 +                                info.pitch, static_cast<int>(desc.type)));
 +    }
++
++    // Each draw asks for the same images again: as long as none came or went since, a perfect match
++    // is the same one.
++    const u64 generation = image_generation.load(std::memory_order_acquire);
++    FoundImage& found = found_images[((info.guest_address >> 8) ^ (info.guest_address >> 19) ^
++                                      static_cast<u64>(info.pixel_format) * 7 ^
++                                      u64(info.resources.levels) * 131 ^ exact_fmt) %
++                                     found_images.size()];
++    const FoundImage wanted{
++        .guest_address = info.guest_address,
++        .generation = generation,
++        .guest_size = info.guest_size,
++        .pitch = info.pitch,
++        .size = info.size,
++        .resources = info.resources,
++        .pixel_format = info.pixel_format,
++        .type = info.type,
++        .exact_fmt = exact_fmt,
++    };
++    if (remember && found.id && found.IsFor(wanted)) {
++        Image& image = slot_images[found.id];
++        image.tick_accessed_last = scheduler.CurrentTick();
++        image.frame_accessed_last = gc_tick;
++        TouchImage(image);
++        return found.id;
++    }
  
      SmallVector<ImageId, 8> image_ids;
      ForEachImageInRegion(info.guest_address, info.guest_size,
-@@ -631,6 +985,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -631,6 +1011,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
          if (cache_image.info.size != info.size) {
              continue;
          }
@@ -25416,13 +25580,26 @@ index 03484d6d..33ee934e 100644
          if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
              (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
              continue;
-@@ -678,12 +1036,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -641,6 +1025,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+         image_id = cache_id;
+     }
+ 
++    const ImageId perfect_match = image_id;
+     if (!image_id) {
+         image_id = subrect_source;
+     }
+@@ -678,12 +1063,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      }
      // Create and register a new image
      if (!image_id) {
 -        image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
 -        RegisterImage(image_id);
 +        image_id = CreateImage(info, desc.type);
++    }
++
++    if (remember && perfect_match && image_id == perfect_match) {
++        found = wanted;
++        found.id = image_id;
      }
  
      Image& image = slot_images[image_id];
@@ -25431,7 +25608,7 @@ index 03484d6d..33ee934e 100644
      TouchImage(image);
  
      // If the image requested is a subresource of the image from cache record its location.
-@@ -713,13 +1071,18 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
+@@ -713,13 +1103,18 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
          return image_ids.back();
      }
      if (!image_ids.empty()) {
@@ -25455,7 +25632,7 @@ index 03484d6d..33ee934e 100644
          LOG_WARNING(Render_Vulkan,
                      "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
                      size);
-@@ -730,6 +1093,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
+@@ -730,6 +1125,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
  ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
      Image& image = slot_images[image_id];
      if (desc.type == BindingType::Storage) {
@@ -25463,7 +25640,7 @@ index 03484d6d..33ee934e 100644
          image.flags |= ImageFlagBits::GpuModified;
          if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
              image.info.guest_address != 0) {
-@@ -757,6 +1121,7 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
+@@ -757,6 +1153,7 @@ void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
      // Preserve the current clear state when the same render target is rebound.
      registered.owner_id = info.owner_id;
      registered.num_samples = info.num_samples;
@@ -25471,7 +25648,7 @@ index 03484d6d..33ee934e 100644
  }
  
  void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
-@@ -768,6 +1133,7 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
+@@ -768,6 +1165,7 @@ void TextureCache::UnregisterMeta(VAddr address, u64 owner_uid) {
  
  ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
      Image& image = slot_images[image_id];
@@ -25479,7 +25656,7 @@ index 03484d6d..33ee934e 100644
      image.flags |= ImageFlagBits::GpuModified;
      if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
          std::unique_lock lk{download_images_mutex};
-@@ -808,8 +1174,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
+@@ -808,8 +1206,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
      return image.FindView(desc.view_info, false);
  }
  
@@ -25492,7 +25669,7 @@ index 03484d6d..33ee934e 100644
      image.flags |= ImageFlagBits::GpuModified;
      image.usage.depth_target = 1u;
      UpdateImage(image_id);
-@@ -827,18 +1196,35 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+@@ -827,18 +1228,35 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
                                       .owner_uid = image.image_uid,
                                       .num_samples = image.info.num_samples,
                                       .clear_mask = image.info.meta_info.htile_clear_mask,
@@ -25532,7 +25709,7 @@ index 03484d6d..33ee934e 100644
      }
      ImageId stencil_id{};
      ForEachImageInRegion(
-@@ -858,10 +1244,195 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
+@@ -858,10 +1276,195 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
          info.size = depth_info.size;
          stencil_id = slot_images.Insert(instance, runtime, slot_image_views, info);
          RegisterImage(stencil_id);
@@ -25729,7 +25906,7 @@ index 03484d6d..33ee934e 100644
  }
  
  void TextureCache::RefreshImage(Image& image) {
-@@ -892,7 +1463,68 @@ void TextureCache::RefreshImage(Image& image) {
+@@ -892,7 +1495,68 @@ void TextureCache::RefreshImage(Image& image) {
          image.cpu_hash = hash;
      }
  
@@ -25798,7 +25975,7 @@ index 03484d6d..33ee934e 100644
  
      const u32 num_layers = image.info.resources.layers;
      const u32 num_mips = image.info.resources.levels;
-@@ -930,6 +1562,9 @@ void TextureCache::RefreshImage(Image& image) {
+@@ -930,6 +1594,9 @@ void TextureCache::RefreshImage(Image& image) {
  
      const auto [in_buffer, in_offset] =
          buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
@@ -25808,10 +25985,11 @@ index 03484d6d..33ee934e 100644
      const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
      for (auto& copy : image_copies) {
          copy.bufferOffset += offset;
-@@ -961,8 +1596,39 @@ void TextureCache::RegisterImage(ImageId image_id) {
+@@ -961,8 +1628,40 @@ void TextureCache::RegisterImage(ImageId image_id) {
      ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                 "Trying to register an already registered image");
      image.flags |= ImageFlagBits::Registered;
++    image_generation.fetch_add(1, std::memory_order_release);
 +    if (IsWatched(image.info.guest_address, image.info.guest_size)) {
 +        NoteWatched("image new", image.info.guest_address, image.info.guest_size,
 +                    fmt::format("{}x{} layers {} {}", image.info.size.width, image.info.size.height,
@@ -25848,10 +26026,11 @@ index 03484d6d..33ee934e 100644
      image_lru_cache.Insert(image, gc_tick);
      const auto& info = image.info;
      ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
-@@ -980,6 +1646,11 @@ void TextureCache::UnregisterImage(ImageId image_id) {
+@@ -980,6 +1679,12 @@ void TextureCache::UnregisterImage(ImageId image_id) {
      ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                 "Trying to unregister an already unregistered image");
      image.flags &= ~ImageFlagBits::Registered;
++    image_generation.fetch_add(1, std::memory_order_release);
 +    if (IsWatched(image.info.guest_address, image.info.guest_size)) {
 +        NoteWatched("image gone", image.info.guest_address, image.info.guest_size,
 +                    fmt::format("layers {} flags {:#x}", u32(image.info.resources.layers),
@@ -25860,7 +26039,7 @@ index 03484d6d..33ee934e 100644
      image.memory_usage_counter = nullptr;
      image_lru_cache.Free(image);
      total_used_memory -= Common::AlignUp(image.SizeBytes(), 1024);
-@@ -1096,11 +1767,53 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
+@@ -1096,11 +1801,53 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
      }
  }
  
@@ -25917,7 +26096,7 @@ index 03484d6d..33ee934e 100644
          return;
      }
      bool pressured = false;
-@@ -1114,9 +1827,17 @@ void TextureCache::GarbageCollectImages() {
+@@ -1114,9 +1861,17 @@ void TextureCache::GarbageCollectImages() {
      const auto configure = [&](bool allow_aggressive) {
          pressured = memory_usage >= pressure_gc_memory;
          aggresive = allow_aggressive && memory_usage >= critical_gc_memory;
@@ -25937,7 +26116,7 @@ index 03484d6d..33ee934e 100644
      };
      const auto clean_up = [&](Image& image) {
          if (num_deletions == 0) {
-@@ -1258,6 +1979,9 @@ void TextureCache::TouchImage(Image& image) {
+@@ -1258,6 +2013,9 @@ void TextureCache::TouchImage(Image& image) {
  }
  
  void TextureCache::DeleteImage(ImageId image_id) {
@@ -25948,10 +26127,10 @@ index 03484d6d..33ee934e 100644
      ASSERT_MSG(image.IsUntracked(), "Image was not untracked");
      ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 636a6298..068774ed 100644
+index 636a6298..884078e7 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,12 @@
  
  #pragma once
  
@@ -25959,10 +26138,12 @@ index 636a6298..068774ed 100644
 +#include <cstdlib>
 +#include <source_location>
 +
++#include <array>
++#include <atomic>
  #include <mutex>
  #include <optional>
  #include <thread>
-@@ -19,6 +23,7 @@
+@@ -19,6 +25,7 @@
  #include "shader_recompiler/resource.h"
  #include "video_core/texture_cache/blit_helper.h"
  #include "video_core/texture_cache/image.h"
@@ -25970,7 +26151,7 @@ index 636a6298..068774ed 100644
  #include "video_core/texture_cache/image_view.h"
  #include "video_core/texture_cache/sampler.h"
  #include "video_core/texture_cache/tile_manager.h"
-@@ -33,6 +38,9 @@ class Runtime;
+@@ -33,6 +40,9 @@ class Runtime;
  
  namespace VideoCore {
  
@@ -25980,7 +26161,7 @@ index 636a6298..068774ed 100644
  class BufferCache;
  class PageManager;
  
-@@ -127,6 +135,9 @@ public:
+@@ -127,6 +137,9 @@ public:
      /// Marks an image as dirty if it exists at the provided address.
      void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
  
@@ -25990,7 +26171,14 @@ index 636a6298..068774ed 100644
      /// Marks all images as maybe GPU dirty within the provided range.
      void MarkAsMaybeGpuDirty(VAddr addr, size_t size);
  
-@@ -142,6 +153,46 @@ public:
+@@ -137,11 +150,52 @@ public:
+     void ProcessDownloadImages();
+ 
+     /// Retrieves the image handle of the image with the provided attributes.
+-    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
++    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false,
++                                    bool remember = true);
+ 
      /// Retrieves image whose address matches provided
      [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
  
@@ -26037,7 +26225,7 @@ index 636a6298..068774ed 100644
      /// Retrieves an image view with the properties of the specified image id.
      [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc);
  
-@@ -149,17 +200,32 @@ public:
+@@ -149,17 +203,32 @@ public:
      [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
  
      /// Retrieves the depth target with specified properties
@@ -26072,7 +26260,7 @@ index 636a6298..068774ed 100644
      }
  
      /// Resolves overlap between existing cache image and pending merged image
-@@ -177,6 +243,7 @@ public:
+@@ -177,6 +246,7 @@ public:
  
      /// Reuploads image contents.
      void RefreshImage(Image& image);
@@ -26080,7 +26268,7 @@ index 636a6298..068774ed 100644
  
      /// Retrieves the sampler that matches the provided S# descriptor.
      [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
-@@ -197,6 +264,10 @@ public:
+@@ -197,6 +267,10 @@ public:
  
      /// Get the associated depth stencil image if it is still valid.
      ImageId GetAssociatedDepth(Image& image) {
@@ -26091,7 +26279,7 @@ index 636a6298..068774ed 100644
          if (!image.depth_id) {
              return {};
          }
-@@ -212,6 +283,15 @@ public:
+@@ -212,6 +286,15 @@ public:
          return {};
      }
  
@@ -26107,7 +26295,7 @@ index 636a6298..068774ed 100644
      enum class MetaType {
          CMask,
          FMask,
-@@ -224,6 +304,22 @@ public:
+@@ -224,6 +307,22 @@ public:
          u64 owner_uid{};
          u32 num_samples = 1;
          s32 clear_mask = -1;
@@ -26130,7 +26318,7 @@ index 636a6298..068774ed 100644
      };
  
      /// Returns metadata information if the specified address belongs to a live image.
-@@ -243,6 +339,17 @@ public:
+@@ -243,6 +342,17 @@ public:
          return meta;
      }
  
@@ -26148,7 +26336,7 @@ index 636a6298..068774ed 100644
      /// Returns meta type if the specified address is a metadata surface.
      std::optional<MetaType> IsMeta(VAddr address) const {
          auto it = surface_metas.find(address);
-@@ -262,6 +369,11 @@ public:
+@@ -262,6 +372,11 @@ public:
      }
  
      /// Clears all slices of the specified metadata surface.
@@ -26160,7 +26348,7 @@ index 636a6298..068774ed 100644
      bool ClearMeta(VAddr address) {
          auto it = surface_metas.find(address);
          if (it != surface_metas.end()) {
-@@ -271,6 +383,23 @@ public:
+@@ -271,6 +386,23 @@ public:
          return false;
      }
  
@@ -26184,7 +26372,7 @@ index 636a6298..068774ed 100644
      /// Updates the state of a slice of the specified metadata surface.
      bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
          auto it = surface_metas.find(address);
-@@ -385,11 +514,27 @@ private:
+@@ -385,11 +517,27 @@ private:
      /// Removes the image and any views/surface metas that reference it.
      void DeleteImage(ImageId image_id);
  
@@ -26213,7 +26401,7 @@ index 636a6298..068774ed 100644
          {
              std::scoped_lock lk{slot_images[image_id].mutex};
              UntrackImage(image_id);
-@@ -410,6 +555,7 @@ private:
+@@ -410,6 +558,7 @@ private:
      PageManager& page_manager;
      PageTable page_table;
      Common::SlotVector<Image> slot_images;
@@ -26221,11 +26409,33 @@ index 636a6298..068774ed 100644
      Common::SlotVector<ImageView> slot_image_views;
      Common::SlotVector<Sampler> slot_samplers;
      BlitHelper blit_helper;
-@@ -430,6 +576,9 @@ private:
+@@ -430,6 +579,31 @@ private:
      const bool readback_linear_images;
      std::mutex download_images_mutex;
      absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
 +    MemoryHistory history;
++    /// Perfect matches of FindImage, by hash of what was asked for.
++    struct FoundImage {
++        VAddr guest_address{};
++        u64 generation{}; ///< image_generation when it was found
++        u32 guest_size{};
++        u32 pitch{};
++        Extent3D size{};
++        SubresourceExtent resources{};
++        vk::Format pixel_format{};
++        AmdGpu::ImageType type{};
++        bool exact_fmt{};
++        ImageId id{};
++
++        bool IsFor(const FoundImage& other) const {
++            return guest_address == other.guest_address && generation == other.generation &&
++                   guest_size == other.guest_size && pitch == other.pitch && size == other.size &&
++                   resources == other.resources && pixel_format == other.pixel_format &&
++                   type == other.type && exact_fmt == other.exact_fmt;
++        }
++    };
++    std::array<FoundImage, 4096> found_images{};
++    std::atomic<u64> image_generation{1}; ///< raised whenever an image comes or goes
 +    absl::flat_hash_map<u64, ImageInfo> grown_images; ///< Images that got more levels later on
 +    absl::flat_hash_map<u64, u64> freed_images;       ///< Frame in which drawn images were freed
  };
