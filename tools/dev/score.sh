@@ -1,7 +1,7 @@
 #!/bin/bash
 # score.sh <name> [VAR=VAL...]: drives to the first heavy scene and averages one minute of its statistics
 # (no profiler, one picture every 30 s: the notification of each picture has the screen drawn again), then stops.
-S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
+S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
 pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo busy; exit 1; }
 export HOT=${HOT:-76000} COOL=${COOL:-70000}
 (DUR=420 FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=1 ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)

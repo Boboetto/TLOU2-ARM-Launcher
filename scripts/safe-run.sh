@@ -38,6 +38,12 @@ busy() {
   return 1
 }
 if why="$(busy)"; then echo "safe-run: refusing to start: $why" >&2; exit 2; fi
+# A GPU reset leaves the kernel driver in doubt for the rest of the boot: the console froze on 2026-12-23,
+# minutes after a run, in a boot with ten resets (none in the boots before). No new game until a restart.
+if [ "${ALLOW_AFTER_GPU_RESET:-0}" != 1 ]; then
+  resets="$(journalctl -b -k --no-pager -q 2>/dev/null | grep -c 'hangcheck recover' || true)"
+  if [ "${resets:-0}" -gt 0 ]; then echo "safe-run: refusing to start: the GPU was reset $resets times since the console started; restart the console" >&2; exit 2; fi
+fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 # Give the kernel and GPU driver time to release the previous run's memory before a new one.
 COOLDOWN_S="${COOLDOWN_S:-45}"

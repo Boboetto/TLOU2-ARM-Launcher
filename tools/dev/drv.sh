@@ -1,6 +1,6 @@
 #!/bin/bash
 # drv.sh: builds our copy of the Turnip driver inside the capped container, cooler while a core is above 72 C
-S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}; cd ~/Progetti/TLOU2-ARM/work/turnip
+S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; cd ~/Progetti/TLOU2-ARM/work/turnip
 pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo "the game runs: FAILED"; exit 2; }
 CID=$(podman inspect -f '{{.Id}}' shadps4-dev); systemctl --user set-property --runtime libpod-$CID.scope MemoryHigh=5G MemoryMax=6G MemorySwapMax=3G
 now=balanced; armada-power profile balanced
