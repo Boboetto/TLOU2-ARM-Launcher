@@ -1,0 +1,16 @@
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3316,7 +3316,12 @@
+       }
+ 
+       const struct nir_lower_compute_system_values_options compute_sysval_options = {
+-         .has_base_workgroup_id = true,
++         /* Our only user never calls vkCmdDispatchBase. With a base every
++          * shader that knows its group reads driver params, for which each
++          * indirect dispatch waits for idle twice and throws the caches away
++          * (tu_emit_compute_driver_params).
++          */
++         .has_base_workgroup_id = false,
+       };
+       NIR_PASS(_, nir, nir_lower_compute_system_values,
+                &compute_sysval_options);

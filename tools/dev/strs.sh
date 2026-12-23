@@ -1,6 +1,6 @@
 #!/bin/bash
 # strs.sh <start> <end>: calls, and the texts the game's code between two addresses refers to
-S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}; bash $S/dis.sh $1 $2 > $S/strs.asm; python3 -I - $S/strs.asm ${3:-text} <<'E'
+S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; bash $S/dis.sh $1 $2 > $S/strs.asm; python3 -I - $S/strs.asm ${3:-text} <<'E'
 import re,sys
 d=open("/home/armada/Progetti/TLOU2-ARM/work/rx/eboot.elf","rb").read()
 def text(a):

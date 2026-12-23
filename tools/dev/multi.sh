@@ -1,6 +1,6 @@
 #!/bin/bash
 # multi.sh <file>: one score.sh run per line "<name> [VAR=VAL...]", one after the other
-S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}
+S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}
 while read -r n rest; do [ -z "$n" ] && continue
   while systemctl --user list-units "tlou2-*" --state=active,activating --no-legend --plain | grep -q "tlou2-\(test\|game\)"; do sleep 3; done
   tail -3 $S/multi.res 2>/dev/null | grep -q "fps: *pic: *$\|:  *pic: *$" && sleep 45

@@ -82,6 +82,15 @@ failure cannot take the whole handheld down.
 
 `patches/turnip-0001-*`: keeps early depth rejection for passes whose shaders write depth, which is
 safe when the GPU draws in order (`TU_DEBUG=sysmem`).
+`patches/turnip-0003-*`: no base group for compute shaders, so that an indirect dispatch does not
+wait for an idle GPU (nobody here calls `vkCmdDispatchBase`).
+
+### Shaders of the game on the CPU
+
+A few shaders of the game (cloth, hair) are single groups that keep a mobile GPU almost idle. They can
+run on the CPU: `tools/dev/gcn/gdis.py` and `gcn2cpp.py` turn the machine code of your own copy
+(`SHADPS4_DUMP_GCN=<folder>`) into C++ for `src/video_core/cpu_shaders/generated/`. That code belongs
+to the game and is not part of this repository; without it everything stays on the GPU.
 
 ### Memory
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # flick.sh <name> [VAR=VAL...]: menu run; tells whether the fog flickers (pictures 1 s apart) and records one frame
-S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
+S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
 pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo busy; exit 1; }
 (DUR=${DUR:-100} setsid bash $S/play.sh $n SHADPS4_NATIVE_MODULE=$PWD/opt/rx/librx_game.so SHADPS4_NATIVE_HOT= SHADPS4_AUTO_SCREENSHOT=1 SHADPS4_DUMP_FROM=${FROM:-0} "$@" > $S/$n.out 2>&1 &)
 sleep 10; while ! find ~/.local/share/shadPS4/screenshots -name '*.png' -newer $S/$n.start | grep -q .; do sleep 2; done; sleep ${AT:-50}
