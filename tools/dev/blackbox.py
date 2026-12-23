@@ -46,6 +46,7 @@ def num(p):
 zones = [(z + '/temp', rd(z + '/type')) for z in glob.glob('/sys/class/thermal/thermal_zone*')]
 gpu = (glob.glob('/sys/class/devfreq/*gpu*') or [''])[0]
 P = '/sys/class/power_supply/'
+fan = next((h for h in glob.glob('/sys/class/hwmon/hwmon*') if rd(h + '/name') == 'pwmfan'), '')
 def kernel():
     p = subprocess.Popen(['journalctl', '-kf', '-n0', '-o', 'cat', '-p', 'warning'], stdout=subprocess.PIPE, text=True, errors='replace')
     n = 0; last = 0
@@ -67,5 +68,5 @@ while True:
     bat = num(P + 'battery/voltage_now') * num(P + 'battery/current_now') / 1e12
     put(f"game={g or '-'} {t/1000:.1f}C {z} avail={m['MemAvailable']} swapused={m['SwapTotal']-m['SwapFree']} slab={m['Slab']} unrecl={m['SUnreclaim']} "
         f"gpu={num(gpu + '/cur_freq')//1000000}MHz usb={usb:.1f}W battery={bat:+.1f}W {rd(P + 'battery/status')} {rd(P + 'battery/capacity')}% "
-        f"io={pressure('io')} mem={pressure('memory')} disk={max(waiting[1], time.monotonic() - waiting[0] if waiting[0] else 0):.1f}s stuck={stuck()}"); waiting[1] = 0.0
+        f"fan={rd(fan + '/pwm1')}/{rd(fan + '/fan1_input')}rpm io={pressure('io')} mem={pressure('memory')} disk={max(waiting[1], time.monotonic() - waiting[0] if waiting[0] else 0):.1f}s stuck={stuck()}"); waiting[1] = 0.0
     time.sleep(2 if g else 15)
