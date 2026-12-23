@@ -11,69 +11,56 @@ running ArmadaOS (Fedora 44, immutable/bootc).
 
 ## How it works
 
-PS4 games are x86-64 programs. [shadPS4](https://github.com/shadps4-emu/shadPS4) runs them on
-x86-64 PCs, but it has no x86→ARM CPU recompiler, so a native ARM64 shadPS4 cannot run games.
-This project instead:
+The game's x86-64 code is **recompiled ahead of time** into native ARM64 code. The system it expects
+around itself comes from a native ARM64 build of [shadPS4](https://github.com/shadps4-emu/shadPS4).
 
 | Layer | Approach |
 |---|---|
-| CPU | shadPS4 is cross-compiled for x86-64 and run through [FEX-Emu](https://github.com/FEX-Emu/FEX); FEX's code cache (`FEXOfflineCompiler`) is used as the AOT translation cache |
-| GPU | Vulkan on Mesa Turnip (Adreno); shader + pipeline caches pre-built before launch |
-| Tools | A native ARM64 shadPS4 build provides the GCN→SPIR-V shader recompiler for host-side tools |
+| Game code | Translated to C++ and compiled for the handheld's CPU ([`recompiler/`](recompiler/), derived from [RecompileX](https://github.com/icbto09/RecompileX)); the game's own `libc` and `libSceFios2` too |
+| What cannot be translated yet | About 150 functions run in an embedded [FEX](https://github.com/FEX-Emu/FEX) JIT ([`cpu/`](cpu/)) |
+| System libraries, GPU commands | shadPS4, built for ARM64 with the changes in [`patches/`](patches/) |
+| GPU | Vulkan on Mesa Turnip (Adreno); shaders are recompiled from the PS4's and kept between runs |
+| Memory | The game's memory is shared with the GPU without copies (cache-coherent buffers of the `msm` driver) |
 
-It is still emulation: pre-translation removes stutter and load time, not the runtime cost of
-CPU translation, HLE system libraries and GPU command processing.
+You recompile **your own** copy. The result is the game's code in another form and must not be shared.
 
 ## Status
 
-| Step | State |
+Work in progress: it starts and can be played, but it is not fast enough yet.
+
+| Part | State |
 |---|---|
-| Native ARM64 shadPS4 build (Linux/AArch64 fixes) | ✅ |
-| x86-64 shadPS4 cross-build from ARM64, running under FEX | ✅ (`--help` runs; no game boot tested yet) |
-| PKG → game folder install | ✅ via [orbis](https://github.com/videobitva/orbis) |
-| First game boot | ✅ boots to the main menu (CUSA10249 v1.00), stability testing in progress |
-| AOT CPU cache (FEX code cache) | 🔜 |
-| Shader baker + Vulkan pipeline cache | 🔜 |
-| Gamepad launcher GUI (game folder/PKG, language, RAM/ZRAM check, one-button start) | 🔜 |
+| Whole executable, `libc` and `libSceFios2` recompiled for ARM64 | ✅ |
+| Title screen, menus, intro, first playable scenes | ✅ they run and look right, some defects are left |
+| Speed in heavy scenes (Snapdragon 8 Gen 2, 1280x720) | 🚧 about 9-11 fps, the goal is a steady 30; it was 3.7 at first |
+| Sound in step with the picture | 🚧 needs the full speed |
+| Button icons (shown as "?") | 🚧 |
+| Rest of the story | not tested yet |
+| Launcher: takes your PKG, recompiles it, play button, settings | 🚧 |
 
 ## Requirements
 
-- AArch64 Linux, kernel with ≥ 48-bit VA (39-bit VA kernels are not supported) and 4K pages
-- FEX-Emu with an x86-64 RootFS (preinstalled on ArmadaOS)
+- AArch64 Linux, kernel with 48-bit addresses and 4K pages, `msm` GPU driver with cache-coherent buffers
+- Adreno 7xx with Mesa Turnip, 12 GB of RAM
 - `distrobox` + `podman` (all build tools live in a container; the host is not modified)
-- Vulkan driver: Mesa Turnip
-- ~10 GB free for builds, plus space for your game
+- For the recompilation: a Linux PC with 16 GB of RAM
 
 ## Build
 
+There is no one-button build yet. These are the pieces:
+
 ```bash
-scripts/setup-container.sh          # Fedora 44 build container + toolchain
-scripts/build-shadps4.sh x86_64     # emulator that runs games (under FEX)
-scripts/build-fex.sh                # patched FEX into ../opt/fex
-scripts/build-shadps4.sh arm64      # optional: native build for host tools
+scripts/setup-container.sh          # Fedora build container + toolchain
+scripts/build-shadps4.sh arm64      # native shadPS4
+scripts/build-guestcpu.sh           # JIT for what is not recompiled
+scripts/build-turnip.sh             # private copy of the Turnip driver (optional)
 scripts/install-game.sh my-dump.pkg /path/to/Games/CUSAxxxxx
+recompiler/laptop-inner.sh          # on the PC, see recompiler/README.md
+scripts/tlou2-play                  # starts the game
 ```
 
-Layout (clone the repo inside a project folder):
-
-```
-TLOU2-ARM/
-├── TLOU2-ARM-Launcher/   this repo
-├── work/                 shadPS4, FEX, orbis sources + x86-64 sysroot
-└── opt/fex/              patched FEX
-```
-
-Paths can be overridden with `PROJECT_DIR`, `WORK_DIR`, `SHADPS4_DIR`, `SYSROOT_X86_64`, `FEX_PREFIX`, `JOBS`.
-
-### Known issue: FEX Vulkan thunk
-
-On this setup FEX's host Vulkan thunk crashes (SIGILL) right after opening the display.
-`fex/shadps4.json` disables the Vulkan/GL/DRM thunks for shadPS4 so it uses the guest x86-64
-Turnip driver instead, which works (with some extra CPU cost). Install it with:
-
-```bash
-mkdir -p ~/.fex-emu/AppConfig && cp fex/shadps4.json ~/.fex-emu/AppConfig/
-```
+Tests and builds run with memory caps (`scripts/safe-run.sh`, `scripts/safe-build.sh`), so that a
+failure cannot take the whole handheld down.
 
 ## Patches
 
@@ -91,14 +78,10 @@ mkdir -p ~/.fex-emu/AppConfig && cp fex/shadps4.json ~/.fex-emu/AppConfig/
 - Shared memory: fallback LDS segment when a dispatch allocates none; diagnostic for undefined aliases
 - Debug aid: host backtrace on unhandled fatal signals
 
-### FEX-Emu
+### Turnip
 
-`patches/fex-0001-*` backports a signal-return fix ([StonkGuy/FEX#16](https://github.com/StonkGuy/FEX/pull/16))
-onto FEX-2610: after a guest `rt_sigreturn` the interrupted JIT code no longer runs with a stale
-`InSyscallInfo`, which corrupted callee-saved registers (same symptom as
-[FEX-Emu/FEX#6217](https://github.com/FEX-Emu/FEX/issues/6217)). Build it with `scripts/build-fex.sh`.
-`fex/shadps4.json` also enables full x86 TSO memory-order emulation (vector, memcpy, no half barriers,
-strict split locks), which shadPS4's GPU command processing needs on ARM.
+`patches/turnip-0001-*`: keeps early depth rejection for passes whose shaders write depth, which is
+safe when the GPU draws in order (`TU_DEBUG=sysmem`).
 
 ### Memory
 
@@ -127,13 +110,14 @@ with or endorsed by Sony Interactive Entertainment or Naughty Dog.
 
 ## Italiano
 
-Launcher e toolchain per giocare la **tua** copia PS4 di *The Last of Us Parte II* su handheld
-Linux ARM64 (Retroid Pocket 6, ArmadaOS). **Il repository non contiene dati di gioco né chiavi**:
-serve un PKG o una cartella estratta dalla tua console e dal tuo gioco.
+Port per handheld Linux ARM64 (Retroid Pocket 6, ArmadaOS) della **tua** copia PS4 di *The Last of
+Us Parte II*. **Il repository non contiene dati di gioco né chiavi**: serve un PKG o una cartella
+estratta dalla tua console e dal tuo gioco.
 
-shadPS4 viene compilato per x86-64 ed eseguito tramite FEX-Emu (che traduce x86→ARM e mantiene
-una cache del codice tradotto); la GPU usa Vulkan su Mesa Turnip con cache di shader e pipeline
-preparate prima dell'avvio. Resta un'emulazione: la traduzione anticipata elimina scatti e
-attese, non il costo di base.
+Il codice del gioco viene ricompilato in anticipo in codice ARM64 nativo, sul tuo computer e dalla
+tua copia. Il resto (librerie di sistema, grafica) è shadPS4 compilato per ARM64, con Vulkan su Mesa
+Turnip.
 
-Stato attuale e istruzioni di build: vedi le sezioni in inglese sopra.
+A che punto siamo: menu, introduzione e prime scene giocabili funzionano e si vedono bene, ma le scene
+pesanti girano a 9-11 fps. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
+inglese qui sopra.
