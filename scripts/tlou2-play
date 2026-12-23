@@ -61,7 +61,12 @@ envs=(
   SHADPS4_DMAHEAP=2 SHADPS4_DMAHEAP_MAX_MB=5000 SHADPS4_ZC_WRITE=1 SHADPS4_ZERO_COPY_MIN_KB=64
   SHADPS4_SPARSE_WRITTEN=1 SHADPS4_SRT_SYNC=2 SHADPS4_EOP_WAIT=6 SHADPS4_CLAMP_ARRAY_LAYERS=1
   SHADPS4_GAME_HEIGHT="$height" MIN_AVAIL_MB=160
+  # films and movements follow real time also after a hitch; background models a little lighter
+  SHADPS4_MIN_FPS=3 SHADPS4_LOD_SCALE=1.5
 )
+
+# our own build of the graphics driver, when it is there
+if [ -f "$OPT/turnip/icd.json" ]; then envs+=(VK_DRIVER_FILES="$OPT/turnip/icd.json" TU_DEBUG=sysmem); fi
 
 started="$(mktemp)"
 env "${envs[@]}" "$@" bash "$here/safe-run.sh" "$game_dir" "${LIMIT:-86400}" >&2 &

@@ -1,0 +1,1 @@
+{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_TLOU2_gpc","type":"GLOBAL","library_path":"work/s/gpc/libgpc.so","api_version":"1.3.0","implementation_version":"1","description":"GPU counters per command buffer or pass","functions":{"vkGetInstanceProcAddr":"gpc_GetInstanceProcAddr","vkGetDeviceProcAddr":"gpc_GetDeviceProcAddr"}}}

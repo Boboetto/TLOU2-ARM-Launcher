@@ -1,20 +1,20 @@
-"""runs.py <trace> <frames>: how dispatches follow each other: same shader or another, in the same command buffer"""
-import sys,re,collections
-prev=None; kinds=collections.Counter(); ms=collections.Counter(); t0=None; pair=collections.Counter(); pms=collections.Counter()
-F=float(sys.argv[2])
+"""runs.py <frame record>: runs of draws into the same targets: draws, indices, samples passed (in screens of 1280x720)"""
+import re,sys
+cur=None; P=[]
 for l in open(sys.argv[1],errors='replace'):
-    m=re.match(r'(\d{16})\s+([+-]\d+): (\w+) ?(.*)',l)
-    if not m: continue
-    t=int(m[1]); n=m[3]
-    if n=='start_compute' or n=='start_compute_indirect':
-        s=re.search(r'cs_sha1=(\w{10})',m[4]); s=s[1] if s else 'indirect'
-        k='same' if prev==s else 'first' if prev is None else 'change'
-        cur=(s,k); t0=t; p=prev
-    elif n in('end_compute','end_compute_indirect') and t0:
-        kinds[cur[1]]+=1; ms[cur[1]]+=t-t0
-        if cur[1]=='change': pair[(p,cur[0])]+=1; pms[(p,cur[0])]+=t-t0
-        prev=cur[0]; t0=None
-    elif n.startswith('end_'): pass
-    elif n.startswith('start_') and n not in('start_compute','start_compute_indirect'): prev=None
-for k in kinds: print(f'{k:8} {kinds[k]/F:7.1f} per frame {ms[k]/F/1e6:6.2f} ms')
-for k,v in pms.most_common(24): print(f'{v/F/1e6:6.2f} ms x{pair[k]/F:6.1f}  {k[0]} -> {k[1]}')
+    m=re.match(r'F pass (\d+) (DRAW|CS) (\S+)(.*)',l)
+    if m: cur={'n':int(m[1]),'k':m[2],'t':[],'s':0,'i':0}; P.append(cur); continue
+    if not cur: continue
+    t=l.split()
+    if len(t)>1 and t[1]=='target': cur['t'].append((t[2],t[3]))
+    elif 'samples passed:' in l: cur['s']+=int(re.search(r'passed: (\d+)',l)[1])
+    elif len(t)>1 and t[1]=='state:':
+        m=re.search(r'indices (\d+) instances (\d+)',l); cur['i']=int(m[1])*int(m[2]) if m else 0
+runs=[]; last=None
+for p in P:
+    key='CS' if p['k']=='CS' else tuple(p['t'])
+    if last!=key: runs.append([key,p['n'],0,0,0]); last=key
+    r=runs[-1]; r[2]+=1; r[3]+=p['s']; r[4]+=p['i']
+for k,n,c,s,i in runs:
+    if k!='CS': print(f"{n:5d} {c:4d} draws {i/1e3:8.0f}k idx {s/921600:6.2f} screens  {len(k)} targets {k[0][1] if k else '-'} {' '.join(a[0][-8:] for a in k)}")
+print('samples in all: %.1f screens, draws %d'%(sum(r[3] for r in runs)/921600,sum(r[2] for r in runs if r[0]!='CS')))

@@ -17,6 +17,8 @@ only holds the tools.
 | `lib_patch.py` | memory and string functions come from the host; `setjmp` and C++ exceptions stay in the JIT |
 | `lod_patch.py` | lighter background models from nearer on (`SHADPS4_LOD_SCALE`), none disappears |
 | `icon_patch.py` | pictures of the buttons in texts and menus: the 1440 version when there is no other, instead of "?" |
+| `dt_patch.py` | the longest time step of the game: `SHADPS4_MIN_FPS=<n>` replaces its limit of 10 fps, `SHADPS4_TIME_LOG=1` prints its clock |
+| `sync_log.py` | `SHADPS4_TIME_LOG=1` prints how far the picture of a film is behind its sound |
 | `midjump.py`, `lea.py`, `strfn.py`, `xref.py`, `waits.py` | analysis: jumps into functions, users of a variable or text, waits |
 
 Scalar loads and stores outside the stack are acquire/release, to keep the memory order of x86.

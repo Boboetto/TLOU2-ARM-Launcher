@@ -37,6 +37,10 @@ busy() {
   pgrep -x "ninja|ld.lld|clang\+\+|clang|cc1plus" >/dev/null && { echo "a build is running"; return 0; }
   return 1
 }
+# One run at a time, from here to the end of this script: a check alone lets two runs through that both wait for the
+# cooldown below (two games at once on 2026-12-23).
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/tlou2-safe-run.lock"
+flock -n 9 || { echo "safe-run: refusing to start: another run has not ended yet" >&2; exit 2; }
 if why="$(busy)"; then echo "safe-run: refusing to start: $why" >&2; exit 2; fi
 # The console froze on 2026-12-23 in a boot with ten GPU resets; no cause was found. After a reset the game may
 # start again once the GPU has had MIN_AFTER_RESET_S of rest and draws a small test without another reset. From the
@@ -66,6 +70,7 @@ if [ -f "$LOG_DIR/.last-game-end" ]; then
   wait_s=$(( COOLDOWN_S - ( $(date +%s) - $(stat -c %Y "$LOG_DIR/.last-game-end") ) ))
   [ "$wait_s" -gt 0 ] && { echo "safe-run: cooldown ${wait_s}s after the previous run" >&2; sleep "$wait_s"; }
 fi
+if why="$(busy)"; then echo "safe-run: refusing to start: $why" >&2; exit 2; fi # once more, after the wait
 if [ "$(avail)" -lt 4000 ]; then
   echo "safe-run: only $(avail) MiB available, close something first" >&2; exit 2
 fi
@@ -92,7 +97,7 @@ cd "$HOME/.local/share/shadPS4"
 systemd-run --user --scope --quiet --unit="$UNIT" \
   -p MemoryHigh="$GAME_MEM_HIGH" -p MemoryMax="$GAME_MEM_MAX" -p MemorySwapMax="$GAME_SWAP_MAX" \
   env FEX_ROOTFS="${FEX_ROOTFS:-/usr/share/guestos/fex-mesa}" FEX_X87REDUCEDPRECISION=1 FEX_MULTIBLOCK=0 \
-  ${RUNNER[@]+"${RUNNER[@]}"} "$SHADPS4_BIN" -g "$GAME_DIR" "$@" >"$OUTLOG" 2>&1 &
+  ${RUNNER[@]+"${RUNNER[@]}"} "$SHADPS4_BIN" -g "$GAME_DIR" "$@" >"$OUTLOG" 2>&1 9>&- &
 LAUNCH=$!
 
 stop_game() {
