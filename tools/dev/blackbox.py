@@ -1,12 +1,42 @@
-"""blackbox.py <folder>: flight recorder. Writes temperature, memory, clocks, watts and every kernel warning to disk at once,
-so that the last seconds before a freeze can be read after the restart. Every 2 s while the game runs, every 15 s otherwise."""
-import sys, os, glob, time, subprocess, threading
+"""blackbox.py <folder> [ssh host]: flight recorder. Writes temperature, memory, clocks, watts and every kernel warning to disk at once,
+so that the last seconds before a freeze can be read after the restart. Every 2 s while the game runs, every 15 s otherwise.
+With a host the same lines go there too (blackbox-<date>.log in its home): they still arrive when the disk of this one stops.
+"disk=" is how long the disk has kept the last line waiting, "stuck=" the processes that wait for the kernel."""
+import sys, os, glob, time, subprocess, threading, queue
 out = sys.argv[1]; os.makedirs(out, exist_ok=True)
 f = open(os.path.join(out, time.strftime('%Y%m%d-%H%M%S.log')), 'a')
-lock = threading.Lock()
+to_disk = queue.Queue(); to_host = queue.Queue(maxsize=2000); waiting = [0.0, 0.0]  # since when; longest wait since the last line
+def disk():
+    while True:
+        lines = [to_disk.get()]
+        while not to_disk.empty(): lines.append(to_disk.get())
+        waiting[0] = time.monotonic()
+        f.write(''.join(lines)); f.flush(); os.fsync(f.fileno())
+        waiting[1] = max(waiting[1], time.monotonic() - waiting[0]); waiting[0] = 0.0
+def host(name):
+    file = 'blackbox-' + time.strftime('%Y%m%d-%H%M%S') + '.log'
+    while True:
+        p = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=15', name, 'cat >> ' + file],
+                             stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                p.stdin.write(to_host.get().encode()); p.stdin.flush()
+        except OSError: pass
+        p.kill(); p.wait(); time.sleep(60)
+threading.Thread(target=disk, daemon=True).start()
+if len(sys.argv) > 2: threading.Thread(target=host, args=(sys.argv[2],), daemon=True).start()
 def put(s):
-    with lock:
-        f.write(time.strftime('%H:%M:%S ') + s + '\n'); f.flush(); os.fsync(f.fileno())
+    line = time.strftime('%H:%M:%S ') + s + '\n'
+    to_disk.put(line)
+    if len(sys.argv) > 2 and not to_host.full(): to_host.put(line)
+def stuck():
+    found = []
+    for d in glob.glob('/proc/[0-9]*/stat'):
+        try: c = open(d).read()
+        except OSError: continue
+        if c[c.rfind(')') + 2] == 'D': found.append(c[c.find('(') + 1:c.rfind(')')])
+    return ','.join(sorted(found)[:8])
+def pressure(what): return rd('/proc/pressure/' + what).split('avg10=')[1].split()[0] if os.path.exists('/proc/pressure/' + what) else '?'
 def rd(p):
     try: return open(p).read().strip()
     except OSError: return ''
@@ -36,5 +66,6 @@ while True:
     usb = num(P + 'qcom-battmgr-usb/voltage_now') * num(P + 'qcom-battmgr-usb/current_now') / 1e12 if num(P + 'qcom-battmgr-usb/online') else 0.0
     bat = num(P + 'battery/voltage_now') * num(P + 'battery/current_now') / 1e12
     put(f"game={g or '-'} {t/1000:.1f}C {z} avail={m['MemAvailable']} swapused={m['SwapTotal']-m['SwapFree']} slab={m['Slab']} unrecl={m['SUnreclaim']} "
-        f"gpu={num(gpu + '/cur_freq')//1000000}MHz usb={usb:.1f}W battery={bat:+.1f}W {rd(P + 'battery/status')} {rd(P + 'battery/capacity')}%")
+        f"gpu={num(gpu + '/cur_freq')//1000000}MHz usb={usb:.1f}W battery={bat:+.1f}W {rd(P + 'battery/status')} {rd(P + 'battery/capacity')}% "
+        f"io={pressure('io')} mem={pressure('memory')} disk={max(waiting[1], time.monotonic() - waiting[0] if waiting[0] else 0):.1f}s stuck={stuck()}"); waiting[1] = 0.0
     time.sleep(2 if g else 15)
