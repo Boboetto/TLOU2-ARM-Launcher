@@ -1,0 +1,44 @@
+diff -ru a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+--- a/src/freedreno/vulkan/tu_lrz.cc	2026-10-28 16:17:44.000000000 +0100
++++ b/src/freedreno/vulkan/tu_lrz.cc	2026-12-23 05:42:06.679739070 +0100
+@@ -1310,6 +1310,13 @@
+          temporary_disable_lrz = true;
+    }
+ 
++   /* The cases below are about the binning pass, which writes the LRZ of all
++    * draws before the first of them is rendered. When nothing is ever binned
++    * LRZ is written in the order of the draws, as depth is, so that a draw is
++    * only tested against the ones before it.
++    */
++   const bool in_order = TU_DEBUG(SYSMEM);
++
+    /* Writing depth with blend enabled means we need to invalidate LRZ,
+     * because the written depth value could mean that a later draw with
+     * depth enabled (where we would otherwise write LRZ) could have
+@@ -1331,7 +1338,7 @@
+     * enable LRZ write.  But this would cause early-z/lrz to discard
+     * fragments from draw A which should be visible due to draw B.
+     */
+-   if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
++   if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE && !in_order &&
+        z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
+    }
+@@ -1340,7 +1347,7 @@
+     * renderpass starts with depth-only draw calls, or consists entirely
+     * of them, but also has color attachments.
+     */
+-   if (blend_status == TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED &&
++   if (blend_status == TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED && !in_order &&
+        z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+       if (cmd->state.lrz.color_written_with_z_test) {
+          tu_lrz_disable_write_for_rp(cmd, "Depth write + no color writes");
+@@ -1365,7 +1372,7 @@
+     * test will also pass, but if it may be written when the depth or stencil
+     * test fails then we need to disable the LRZ test for the draw as well.
+     */
+-   if (cmd->state.stencil_written_based_on_depth_test) {
++   if (cmd->state.stencil_written_based_on_depth_test && !in_order) {
+       tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
+    }
+ 

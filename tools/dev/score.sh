@@ -4,11 +4,18 @@
 S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/scratch}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
 pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo busy; exit 1; }
 export HOT=${HOT:-76000} COOL=${COOL:-70000}
-(DUR=420 FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-cross:75,cross:83,cross:92,cross:101} SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=1 "$@" > $S/$n.sum 2>&1 &)
+(DUR=420 FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=1 ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)
 for i in $(seq 1 45); do pgrep -f "^[^ ]*/shadps4 -g " >/dev/null && break; sleep 2; done; sleep 12
 L=$(ls -t logs/run-*.out.log | head -1); echo $L > $S/$n.log
 while pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; do
-  x=$(tail -c 200000 $L | grep -a "\[stats\]" | tail -1 | grep -aoE "draws [0-9]+" | cut -d' ' -f2); [ "${x:-0}" -gt 1200 ] && break; sleep 2; done
+  if tail -c 20000 $L | grep -aq "WaitRegMem stalled [3-9][0-9]s"; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); echo "STUCK: stacks in $S/$n.stacks"
+    timeout 60 eu-stack -p $P > $S/$n.stacks 2>/dev/null; bash $S/stop.sh >/dev/null; echo "waits: -"; exit; fi
+  x=$(tail -c 200000 $L | grep -a "\[stats\]" | tail -1 | grep -aoE "draws [0-9]+" | cut -d' ' -f2); [ "${x:-0}" -gt 1200 ] && break
+  # the menu draws 150 to 400 things: press cross every 9 s until it has gone (loading draws fewer)
+  if [ -z "$PRESS" ] && [ -z "$begun" ]; then
+    if [ "${x:-0}" -ge 150 ] && [ "$x" -le 400 ]; then menu=$((menu+1)); [ $((menu % 4)) = 2 ] && { echo x > $S/press; pressed=$((pressed+1)); }
+    elif [ "${pressed:-0}" -ge 4 ]; then begun=1; echo "menu passed after $pressed presses"; fi; fi
+  sleep 2; done
 gone() { pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && [ "$(ls -t logs/run-*.out.log | head -1)" = "$L" ] && return; echo 'the game has ended'; echo 'waits: -'; exit; }
 gone; date +%T; sleep 18; from=$(grep -ac "\[stats\]" $L)
 if [ -n "$PROF" ]; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); cp /proc/$P/maps $S/$n.maps
@@ -19,7 +26,12 @@ if [ -n "$PROF" ]; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); cp /proc/$
 read g0 t0 < <(bash $S/gbusy.sh)
 for i in $(seq 1 ${SECS:-60}); do sleep 1; armada-power profile; done | sort | uniq -c | tr '\n' ' '; echo
 read g1 t1 < <(bash $S/gbusy.sh); [ "$t1" -gt "$t0" ] 2>/dev/null && echo "GPU busy $(( (g1-g0)*100/(t1-t0) )) %"
-gone; bash $S/stop.sh > /dev/null
+gone
+# FRAME=<empty folder>: records one whole frame there at the end
+if [ -n "$FRAME" ]; then touch $FRAME/go; for i in $(seq 1 60); do sleep 2; grep -aq "\[frame\] end" $L && break; done; grep -a "\[frame\] end" $L | tail -1 | cut -c1-120; fi
+bash $S/stop.sh > /dev/null
+# bright colours in the right half of the pictures of the garage: garbage (saturation, brightest red and blue, mean)
+for f in $(find ~/.local/share/shadPS4/screenshots -name '*.png' -newer $S/$n.log -size +1500k | sort); do bash $S/cmp2/one.sh $f | awk '{split($1,a,"_"); printf "%s:%d/%d/%d/%d%s ", a[2], $2,$4,$5,$6, ($4>200||$5>200)?"=LOOK":""}'; done; echo
 sed 's/\x1b\[[0-9;]*m//g' $L | grep -a "\[stats\]" | tail -n +$((from+1)) > $S/$n.stats
 python3 -I $S/score.py $S/$n.stats; tail -2 work/frames/$n/heat.txt
 grep -aE "Critical|Device lost|SRT walker: load" $L | cut -c1-160 | tail -3

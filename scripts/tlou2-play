@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Starts the recompiled game for the launcher and lives as long as the game does.
+#
+# Reads ~/.config/tlou2-arm/settings.json (language, height, game_dir). Writes for the launcher:
+#   PROGRESS <n> <total> <text>   while the game loads
+#   DONE                          the player closed the game
+#   ERROR <text>                  anything else
+# Everything it changes (the emulator's configuration) is put back when it ends, however it ends.
+# VAR=value arguments are passed on to the emulator.
+set -uo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export PROJECT_DIR="${PROJECT_DIR:-$(dirname "$(dirname "$here")")}"
+OPT="${TLOU2_OPT:-$PROJECT_DIR/opt}"
+SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/tlou2-arm/settings.json"
+DATA="$HOME/.local/share/shadPS4"
+CFG="$DATA/config.json"
+
+fail() { echo "ERROR $1"; exit 1; }
+setting() { python3 -I -c '
+import json, sys
+try: v = json.load(open(sys.argv[1])).get(sys.argv[2])
+except Exception: v = None
+print(sys.argv[3] if v in (None, "") else v)' "$SETTINGS" "$1" "$2"; }
+
+game_dir="$(setting game_dir "")"
+height="$(setting height 720)"
+language="$(setting language it)"
+[ -f "$game_dir/eboot.bin" ] || fail "Il gioco non è in ${game_dir:-nessuna cartella}"
+for f in shadps4-arm64/shadps4 rx/librx_game.so rx/libs; do
+  [ -e "$OPT/$f" ] || fail "Manca $OPT/$f"
+done
+[[ "$height" =~ ^[0-9]+$ ]] || height=720
+
+# Codes of the PS4 system software.
+case "$language" in
+  ja) code=0 ;; en) code=1 ;; fr) code=2 ;; es) code=3 ;; de) code=4 ;; it) code=5 ;; nl) code=6 ;;
+  pt) code=7 ;; ru) code=8 ;; pl) code=16 ;; *) code=1 ;;
+esac
+
+[ -f "$CFG" ] || fail "Manca $CFG"
+# A backup left over means the last session was cut off (power loss): that one is the original.
+backup="$CFG.before-tlou2-play"
+[ -f "$backup" ] || cp -p "$CFG" "$backup" || fail "Non riesco a salvare la configurazione"
+child=""
+restore() { [ -f "$backup" ] && mv -f "$backup" "$CFG"; }
+finish() {
+  trap - TERM INT HUP
+  [ -n "$child" ] && { kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; }
+  exit 143
+}
+trap restore EXIT
+trap finish TERM INT HUP
+sed -i "s/\"readbacks_mode\": [0-9]*/\"readbacks_mode\": 2/; s/\"console_language\": [0-9]*/\"console_language\": $code/" "$CFG"
+
+envs=(
+  LD_BIND_NOW=1 MESA_VK_ENABLE_SUBMIT_THREAD=1 FEX_BIN=none
+  SHADPS4_BIN="$OPT/shadps4-arm64/shadps4"
+  SHADPS4_NATIVE_MODULE="$OPT/rx/librx_game.so" SHADPS4_NATIVE_LIBS="$OPT/rx/libs"
+  SHADPS4_HLE_LIBC_HOT=1 SHADPS4_TLOU2_POOLS=1=830,4=858,a8=768
+  SHADPS4_DMAHEAP=2 SHADPS4_DMAHEAP_MAX_MB=5000 SHADPS4_ZC_WRITE=1 SHADPS4_ZERO_COPY_MIN_KB=64
+  SHADPS4_SPARSE_WRITTEN=1 SHADPS4_SRT_SYNC=2 SHADPS4_EOP_WAIT=6 SHADPS4_CLAMP_ARRAY_LAYERS=1
+  SHADPS4_GAME_HEIGHT="$height" MIN_AVAIL_MB=160
+)
+
+started="$(mktemp)"
+env "${envs[@]}" "$@" bash "$here/safe-run.sh" "$game_dir" "${LIMIT:-86400}" >&2 &
+child=$!
+
+# The emulator says how far it is. Nothing here may hold up the game.
+log=""
+step=0
+total=100
+while kill -0 "$child" 2>/dev/null; do
+  if [ -z "$log" ]; then
+    log="$(find "$PROJECT_DIR/logs" -name 'run-*.out.log' -newer "$started" 2>/dev/null | sort | tail -1)"
+  fi
+  if [ "$step" -lt "$total" ]; then
+    seen=5 text="Preparo la memoria"
+    if [ -n "$log" ]; then
+      seen=15 text="Preparo gli shader"
+      grep -aq "Preloaded [0-9]* pipelines" "$log" && seen=50 text="Avvio il gioco"
+      grep -aq "sceVideoOutOpen\|VideoOutOpen" "$log" && seen=100 text="Si parte"
+    fi
+    [ "$seen" -gt "$step" ] && step=$seen
+    echo "PROGRESS $step $total $text"
+  fi
+  sleep 1
+done
+rm -f "$started"
+wait "$child"
+status=$?
+child=""
+
+if [ $status -eq 2 ]; then
+  fail "Memoria occupata o gioco già aperto: chiudi le altre app e riprova"
+elif [ -n "$log" ] && grep -aq "Unhandled access violation\|Unreachable code" "$log"; then
+  fail "Il gioco si è chiuso per un errore (registro: $log)"
+elif [ -f "${log%.out.log}.mem.log" ] && grep -aq "WATCHDOG: low memory" "${log%.out.log}.mem.log"; then
+  fail "Memoria esaurita: il gioco è stato chiuso per proteggere la console"
+elif [ -f "${log%.out.log}.mem.log" ] && grep -aq "WATCHDOG: GPU hang" "${log%.out.log}.mem.log"; then
+  fail "La GPU si è bloccata: il gioco è stato chiuso"
+fi
+echo DONE
