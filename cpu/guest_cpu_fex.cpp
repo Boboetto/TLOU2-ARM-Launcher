@@ -742,7 +742,13 @@ uintptr_t guest_cpu_host_pc(const void* ucontext) {
     return static_cast<const ucontext_t*>(ucontext)->uc_mcontext.pc;
 }
 
+static bool MakeAccessPlain(uintptr_t pc);
+
 int guest_cpu_handle_fault(int sig, siginfo_t* info, void* ucontext) {
+    if (sig == SIGBUS && info->si_code == BUS_ADRALN &&
+        MakeAccessPlain(static_cast<ucontext_t*>(ucontext)->uc_mcontext.pc)) {
+        return 1;
+    }
     GuestThread* t = self;
     if (!t) {
         return 0;
@@ -827,6 +833,7 @@ uint64_t guest_cpu_tsc_frequency(void) {
 #include <link.h>
 #include <algorithm>
 #include "rx/Runtime.hpp"
+#include "plain_access.h"
 
 namespace {
 
@@ -1492,6 +1499,45 @@ static bool RedirectCode(void* from, void* to) {
     std::memcpy(fn + 2, &target, 8);
     __builtin___clear_cache(reinterpret_cast<char*>(fn), reinterpret_cast<char*>(fn + 4));
     return mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_EXEC) == 0;
+}
+
+// An access of translated code that crosses 16 bytes: from now on without an order.
+static bool MakeAccessPlain(uintptr_t pc) {
+    const unsigned modules = native_module_count.load(std::memory_order_acquire);
+    bool translated = false;
+    for (unsigned i = 0; i < modules; ++i) {
+        translated |= pc >= native_modules[i].code_begin && pc < native_modules[i].code_end;
+    }
+    if (!translated) return false;
+    auto* const code = reinterpret_cast<uint32_t*>(pc);
+    const uint32_t plain = PlainAccess(__atomic_load_n(code, __ATOMIC_RELAXED));
+    if (!plain) {
+        // Another thread was faster, or this memory allows no unaligned access at all.
+        static thread_local uintptr_t last;
+        static thread_local unsigned repeats;
+        repeats = last == pc ? repeats + 1 : 0;
+        last = pc;
+        return repeats < 1000;
+    }
+    static std::atomic_flag busy;
+    while (busy.test_and_set(std::memory_order_acquire)) {}
+    void* const page = reinterpret_cast<void*>(pc & ~uintptr_t(4095));
+    const bool done = mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    if (done) {
+        __atomic_store_n(code, plain, __ATOMIC_RELAXED);
+        __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + 1));
+        mprotect(page, 4096, PROT_READ | PROT_EXEC);
+        static std::atomic<unsigned> count;
+        const unsigned n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 20 || n % 100 == 0) {
+            char text[96];
+            const int length = std::snprintf(text, sizeof(text), "[unaligned] %u: %#llx is plain now\n", n,
+                                             (unsigned long long)(pc - native_modules[0].code_begin));
+            (void)!write(2, text, length);
+        }
+    }
+    busy.clear(std::memory_order_release);
+    return done;
 }
 
 // SHADPS4_HOT_SKIP=elf_addr,... or elf_from-elf_to,...: those functions keep their old copy.

@@ -1,0 +1,7 @@
+#version 460
+layout(local_size_x=64) in; layout(set=0,binding=0,std430) buffer B{vec4 v[];}; layout(push_constant) uniform P{uint n;float k;};
+void main(){ vec4 a=vec4(gl_GlobalInvocationID.x,1.25,2.5,k); vec4 b=a.yzwx*k;
+#define S a=1.0/(a+b); b=inversesqrt(abs(a)+k);
+#define S4 S S S S
+for(uint i=0;i<n;i++){ S4 S4 S4 S4 S4 S4 S4 S4 }
+if(a.x==123.25) v[gl_GlobalInvocationID.x&1023]=a+b; }

@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sched.h>
 #include <sys/mman.h>
 
 extern const unsigned rx_hot_count;
@@ -15,8 +16,12 @@ extern const std::uint32_t rx_all_functions[];
 void rx_set_outside(unsigned index, rx::GuestFunction function);
 
 extern "C" {
+#if defined(RX_FIXED_BASE)
+RX_LOCAL rx::GuestFunction rx_direct_table[rx::DirectTableEntries];
+#else
 RX_LOCAL std::uint64_t rx_module_base = 0;
 RX_LOCAL rx::GuestFunction* rx_direct_table = nullptr;
+#endif
 RX_LOCAL std::uint32_t rx_scene_width = 1920, rx_scene_height = 1080, rx_fog_height = 900;
 
 // The size of the scene; the fog code knows 900, 1080, 1440 and 2160 lines: another height takes the place of 900.
@@ -36,14 +41,19 @@ RX_LOCAL rx::GuestFunction rx_lookup(std::uint64_t address) {
 __attribute__((visibility("default"))) rx::GuestFunction (*rx_game_init(std::uint64_t base))(std::uint64_t) {
     using namespace rx;
     if (rx_outside_count != 0 || rx_hot_count != rx_all_count) return nullptr;
+#if defined(RX_FIXED_BASE)
+    if (base != rx_module_base) return nullptr;
+#else
     void* table = mmap(nullptr, DirectTableEntries * sizeof(GuestFunction), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (table == MAP_FAILED) return nullptr;
     rx_module_base = base;
     rx_direct_table = static_cast<GuestFunction*>(table);
+#endif
     for (unsigned index = 0; index < rx_hot_count; ++index) rx_direct_table[rx_hot_functions[index].address >> 4] = rx_hot_functions[index].function;
     return &rx_lookup;
 }
 
+#if !defined(RX_FIXED_BASE)
 // redirect(from, to): makes the function `from` a jump to `to`. Returns the number of functions in use.
 __attribute__((visibility("default"))) long rx_hot_init(std::uint64_t base, rx::GuestFunction (*lookup)(std::uint64_t),
                                                         bool (*redirect)(void* from, void* to), bool (*skipped)(std::uint64_t elf)) {
@@ -77,4 +87,36 @@ __attribute__((visibility("default"))) long rx_hot_init(std::uint64_t base, rx::
     redirect(reinterpret_cast<void*>(lookup), reinterpret_cast<void*>(&rx_lookup));
     return used;
 }
+#endif
+}
+
+// A turn of a loop that waits for the word at `address` to change (a spin lock of the game). The first
+// turn only remembers the word: the loop looks at it once more. After that the core rests until somebody
+// writes to its cache line, or for 100 us at most: the kernel sends an event that often.
+extern "C" RX_LOCAL __attribute__((noinline)) void rx_pause_on(std::uint64_t address, unsigned size) {
+    static thread_local struct { std::uint64_t address, value; unsigned rests; } last;
+    if ((address & (size - 1)) != 0) {
+        asm volatile("isb" ::: "memory");
+        return;
+    }
+    if (last.address != address) {
+        last = {address, ~0ull, 0};
+    }
+    std::uint64_t value = 0;
+    // sevl and the first wfe take back an event that is left over, which would end the rest at once.
+#define RX_REST(load, reg)                                                                                                                  \
+    asm volatile("sevl\nwfe\n" load " %" reg "0, [%1]\ncmp %x0, %2\nb.ne 1f\nwfe\n1:\n" : "=&r"(value) : "r"(address), "r"(last.value) : "cc", "memory")
+    switch (size) {
+    case 1: RX_REST("ldaxrb", "w"); break;
+    case 2: RX_REST("ldaxrh", "w"); break;
+    case 4: RX_REST("ldaxr", "w"); break;
+    default: RX_REST("ldaxr", "x"); break;
+    }
+#undef RX_REST
+    if (value != last.value) {
+        last.value = value;
+        last.rests = 0;
+    } else if (++last.rests > 2) {
+        sched_yield(); // the thread that holds the lock may wait for this core
+    }
 }

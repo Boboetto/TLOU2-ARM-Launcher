@@ -1,0 +1,47 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10335,6 +10335,21 @@
+ 
+    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+ 
++   /* TLOU2-ARM: with this stage and value it writes the 64 bit number of
++    * samples that have passed the depth test so far, as PIXEL_PIPE_STAT_DUMP
++    * of the console does. It does not wait for anything. Only announced in
++    * driverInfo ("+samples") when nothing is drawn in tiles.
++    */
++   if (marker == TU_SAMPLE_COUNT_MARKER &&
++       pipelineStage == VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) {
++      tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
++      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = ZPASS_DONE,
++                                       .write_sample_count = true).value);
++      tu_cs_emit_qw(cs, va);
++      return;
++   }
++
+    struct tu_cache_state *cache =
+       cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
+ 
+--- a/src/freedreno/vulkan/tu_common.h
++++ b/src/freedreno/vulkan/tu_common.h
+@@ -232,4 +232,6 @@
+         layer++) \
+       if (!(layer_mask) || ((layer_mask) & BIT(layer)))
+ 
++#define TU_SAMPLE_COUNT_MARKER 0x5a504153
++
+ #endif /* TU_COMMON_H */
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -983,7 +983,10 @@
+             "turnip Mesa driver");
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
++            TU_DEBUG(SYSMEM) && pdevice->info->chip == A7XX &&
++                  pdevice->info->props.has_event_write_sample_count
++               ? " +samples" : "");
+    if (pdevice->info->chip >= 7) {
+       p->conformanceVersion = (VkConformanceVersion) {
+          .major = 1,

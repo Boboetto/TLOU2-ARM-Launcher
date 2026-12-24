@@ -6,9 +6,11 @@ ninja -C b -j$3 rx_hot 2>&1 | tail -1
 ./b/rx_hot eboot.elf $1 $N $2 || exit 1
 f=$(grep -lE '^void F_(16e4620|f20)\(rx::GuestContext\* ctx\) \{' $N/Part*.cpp)
 [ -n "$f" ] && { python3 -I idle_patch.py $f || exit 1; }
-python3 -I fallback_patch.py $N/Part*.cpp | grep -E "fallback: ." ; cp tool/hot_init.cpp $N/; cd $N
+python3 -I fallback_patch.py $N/Part*.cpp | grep -E "fallback: ." ; cp tool/hot_init.cpp $N/
+# waits for spin locks rest; constants become part of the code
+ls $N/Part*.cpp | xargs -P $3 -n 70 python3 -I pause_patch.py eboot.elf || exit 1; cd $N
 T="--target=aarch64-linux-gnu --sysroot=/work/sysroot-aarch64"
-F="$T -std=c++20 -O2 -w -fdeclspec -mcpu=cortex-a715+nosve+nobf16 -ffp-contract=off -fno-math-errno -fno-strict-aliasing -fPIC -fvisibility=hidden -fno-exceptions -fno-stack-protector -DRX_DIRECT_TABLE $HOT_FLAGS"
+F="$T -std=c++20 -O2 -w -fdeclspec -mcpu=cortex-a715+nosve+nobf16 -ffp-contract=off -fno-math-errno -fno-strict-aliasing -fPIC -fvisibility=hidden -fno-exceptions -fno-stack-protector -DRX_DIRECT_TABLE -DRX_TRAP_UNALIGNED -DRX_FIXED_BASE=0x400000ull $HOT_FLAGS"
 {
   echo "rule cc"; echo "  command = nice -n 10 clang++ $F -I../tool/include -I. -c \$in -o \$out"
   echo "rule ld"; echo "  command = clang++ $T -shared -fuse-ld=lld -Wl,-Bsymbolic,-z,now,--gc-sections,-soname,librx_hot.so -o \$out \$in"

@@ -32,7 +32,7 @@ Work in progress: it starts and can be played, but it is not fast enough yet.
 |---|---|
 | Whole executable, `libc` and `libSceFios2` recompiled for ARM64 | ✅ |
 | Title screen, menus, intro, first playable scenes | ✅ they run and look right, some defects are left |
-| Speed in heavy scenes (Snapdragon 8 Gen 2, 1280x720) | 🚧 about 9-11 fps, the goal is a steady 30; it was 3.7 at first |
+| Speed in heavy scenes (Snapdragon 8 Gen 2, 1280x720) | 🚧 about 15-16 fps, the opening film about 19; the goal is a steady 30; it was 3.7 at first |
 | Sound in step with the picture | 🚧 needs the full speed |
 | Button icons (shown as "?") | 🚧 |
 | Rest of the story | not tested yet |
@@ -84,6 +84,8 @@ failure cannot take the whole handheld down.
 safe when the GPU draws in order (`TU_DEBUG=sysmem`).
 `patches/turnip-0003-*`: no base group for compute shaders, so that an indirect dispatch does not
 wait for an idle GPU (nobody here calls `vkCmdDispatchBase`).
+`patches/turnip-0004-*`: with a marker value of its own, `vkCmdWriteBufferMarker2AMD` writes the number
+of samples drawn so far, as the console's pixel counters do. The game leaves hidden meshes out with it.
 
 ### Shaders of the game on the CPU
 
@@ -128,5 +130,5 @@ tua copia. Il resto (librerie di sistema, grafica) è shadPS4 compilato per ARM6
 Turnip.
 
 A che punto siamo: menu, introduzione e prime scene giocabili funzionano e si vedono bene, ma le scene
-pesanti girano a 9-11 fps. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
+pesanti girano a 15-16 fps e il filmato iniziale a circa 19. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
 inglese qui sopra.

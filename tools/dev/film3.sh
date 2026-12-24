@@ -2,7 +2,7 @@
 # film3.sh <name> [VAR=VAL...]: the whole opening film, then the first playable scene. Records one whole frame when picture REC of the reference film REF comes (work/frames/<name>-dump), tells the stops of the picture, and plays the steps of the file STEPS (see SHADPS4_PRESS_FILE) once picture GAME comes
 S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; cd ~/Progetti/TLOU2-ARM; n=$1; shift; D=$PWD/work/frames/$n-dump; mkdir -p $D; F=work/light/$n.rgb; REF=${REF:-work/light/fi2.rgb}
 while pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; do sleep 1; done
-rm -f $S/$n.log $F; (SECS=${SECS:-300} bash $S/intro.sh $n SHADPS4_NATIVE_MODULE=$PWD/opt/rx/test/librx_catch.so SHADPS4_TIME_LOG=1 ${REC:+SHADPS4_DUMP_FRAME_DIR=$D} "$@" > $S/$n.iout 2>&1 &)
+rm -f $S/$n.log $F; (SECS=${SECS:-300} bash $S/intro.sh $n SHADPS4_NATIVE_MODULE=$PWD/opt/rx/librx_game.so SHADPS4_TIME_LOG=1 ${REC:+SHADPS4_DUMP_FRAME_DIR=$D} "$@" > $S/$n.iout 2>&1 &)
 mine() { [ -f $S/$n.log ] && [ "$(ls -t logs/run-*.out.log | head -1)" = "$(cat $S/$n.log)" ] && pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; }
 for i in $(seq 75); do sleep 2; mine && break; done; mine || { echo "the game is not running"; exit 1; }
 (timeout 480 python3 -I $S/stall.py $F /var/tmp/$n 440 > $S/$n.stalls 2>&1 &)

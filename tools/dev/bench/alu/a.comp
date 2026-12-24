@@ -1,0 +1,12 @@
+#version 460
+layout(local_size_x=64) in; layout(set=0,binding=0,std430) buffer B{vec4 v[];}; layout(push_constant) uniform P{uint n;float k;};
+layout(constant_id=0) const int MODE=0;
+void main(){ vec4 a=vec4(gl_GlobalInvocationID.x,1.25,2.5,k); vec4 b=a.yzwx*k;
+#define S a=fma(a,b,b.wxyz); b=fma(b,a,a.yzwx);
+#define S4 S S S S
+#define S16 S4 S4 S4 S4
+#ifdef BR
+#define S if(a.x>float(n)*b.y){a=fma(a,b,b.wxyz);} b=fma(b,a,a.yzwx);
+#endif
+for(uint i=0;i<n;i++){ S16 S16 S16 S16 }
+if(a.x==123.25) v[gl_GlobalInvocationID.x&1023]=a+b; }

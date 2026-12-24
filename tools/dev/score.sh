@@ -6,7 +6,7 @@ pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo busy; exit 1; }
 # saved games of its own, the same at every start: "Continua" always leads to the garage of the prologue
 tpl=work/${TPL:-testhome.tpl}; [ -d $tpl ] && { rsync -a --delete $tpl/ work/testhome/; rm -rf work/testhome.download; mkdir work/testhome.download; set -- SHADPS4_HOME_DIR=$PWD/work/testhome SHADPS4_IGNORE_PADS=1 "$@"; }
 export HOT=${HOT:-76000} COOL=${COOL:-70000}
-(DUR=${DUR:-420} FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=1 ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)
+(DUR=${DUR:-420} FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=${TRAIL:-0} ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)
 for i in $(seq 1 45); do pgrep -f "^[^ ]*/shadps4 -g " >/dev/null && break; sleep 2; done; sleep 12
 L=$(ls -t logs/run-*.out.log | head -1); echo $L > $S/$n.log
 while pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; do
@@ -15,11 +15,11 @@ while pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; do
   x=$(tail -c 200000 $L | grep -a "\[stats\]" | tail -1 | grep -aoE "draws [0-9]+" | cut -d' ' -f2); [ "${x:-0}" -gt 1200 ] && break
   # lost in the menu, or short of memory: stop at once (the credits fill the memory)
   if [ -z "$PRESS" ] && [ -z "$begun" ] && [ "${pressed:-0}" -gt 9 ]; then echo "lost in the menu after $pressed presses, stopped"; bash $S/stop.sh >/dev/null; echo "the game has ended"; echo "waits: -"; exit; fi
-  if [ "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" -lt 700 ]; then echo "memory low, stopped"; bash $S/stop.sh >/dev/null; echo "the game has ended"; echo "waits: -"; exit; fi
+  if [ "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" -lt 450 ]; then echo "memory low, stopped"; bash $S/stop.sh >/dev/null; echo "the game has ended"; echo "waits: -"; exit; fi
   # the menu draws 150 to 400 things: press cross every 9 s until it has gone (loading draws fewer)
   if [ -z "$PRESS" ] && [ -z "$begun" ]; then
-    if [ "${x:-0}" -ge 150 ] && [ "$x" -le 400 ]; then menu=$((menu+1)); [ $((menu % 4)) = 2 ] && { echo x > $S/press; pressed=$((pressed+1)); }
-    elif [ "${pressed:-0}" -ge 4 ]; then begun=1; echo "menu passed after $pressed presses"; [ -n "$SOON" ] && break; fi; fi
+    if [ "${x:-0}" -ge 150 ] && [ "$x" -le 400 ]; then menu=$((menu+1)); away=0; [ $((menu % 4)) = 2 ] && { echo x > $S/press; pressed=$((pressed+1)); }
+    elif [ "${pressed:-0}" -ge 4 ] && { away=$((away+1)); [ $away -ge 3 ]; }; then begun=1; echo "menu passed after $pressed presses"; [ -n "$SOON" ] && break; fi; fi
   sleep 2; done
 gone() { pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && [ "$(ls -t logs/run-*.out.log | head -1)" = "$L" ] && return; echo 'the game has ended'; echo 'waits: -'; exit; }
 gone; date +%T; sleep 18; from=$(grep -ac "\[stats\]" $L)

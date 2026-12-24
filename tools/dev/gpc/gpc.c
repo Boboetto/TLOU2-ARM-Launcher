@@ -16,13 +16,13 @@
 static PFN_vkGetInstanceProcAddr gipa; static PFN_vkGetDeviceProcAddr gdpa;
 static VkInstance inst; static VkDevice dev; static VkQueryPool pool;
 static uint32_t nc; static VkPerformanceCounterKHR cnt[MAXC]; static VkPerformanceCounterDescriptionKHR desc[MAXC];
-static int by_pass, every=60; static volatile int active; static const char*out_path,*go_path;
+static int by_pass, by_draw, every=60; static volatile int active; static const char*out_path,*go_path;
 static pthread_mutex_t mx=PTHREAD_MUTEX_INITIALIZER;
-static struct Key{char name[96];double sum[MAXC];double clocks;uint64_t n,calls,groups;}keys[KEYS]; static int nkeys;
+static struct Key{char name[176];double sum[MAXC];double clocks;uint64_t n,calls,groups;}keys[KEYS]; static int nkeys;
 static int slot_key[QUERIES]; static uint32_t next_q; static uint64_t frames,lost; static int clock_index=-1;
 #define NAMES 65536
-static struct{uint64_t h;char name[64];}names[NAMES];
-enum{NONE,PASS,CS,COPY};typedef struct{VkCommandBuffer cb;int q,kind,key;VkPipeline cs;}State; static State st[256];
+static struct{uint64_t h;char name[128];}names[NAMES];
+enum{NONE,PASS,CS,COPY};typedef struct{VkCommandBuffer cb;int q,kind,key;VkPipeline cs,gfx;char in[48];int rendering;}State; static State st[256];
 #define F(n) static PFN_vk##n p##n;
 F(CreateQueryPool)F(ResetQueryPool)F(GetQueryPoolResults)F(CmdBeginQuery)F(CmdEndQuery)F(BeginCommandBuffer)F(EndCommandBuffer)F(CmdBeginRendering)F(CmdEndRendering)F(CmdBindPipeline)F(CmdDispatch)F(CmdDispatchIndirect)F(QueuePresentKHR)F(AcquireProfilingLockKHR)F(QueueWaitIdle)F(SetDebugUtilsObjectNameEXT)F(CmdCopyBuffer)F(CmdCopyImage)F(CmdCopyBufferToImage)F(CmdCopyImageToBuffer)F(CmdFillBuffer)F(CmdUpdateBuffer)F(CmdDraw)F(CmdDrawIndexed)F(CmdDrawIndirect)F(CmdDrawIndexedIndirect)
 static State*state(VkCommandBuffer cb){for(int i=0;i<256;i++){if(st[i].cb==cb)return&st[i];if(!st[i].cb){VkCommandBuffer no=0;if(__atomic_compare_exchange_n(&st[i].cb,&no,cb,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)){st[i].q=-1;return&st[i];}if(no==cb)return&st[i];}}return&st[255];}
@@ -35,22 +35,22 @@ static void add(State*s,uint64_t groups){if(s->q>=0){keys[s->key].calls++;keys[s
 static void end(VkCommandBuffer cb,State*s){if(s->q>=0){pCmdEndQuery(cb,pool,s->q);s->q=-1;s->kind=NONE;}}
 static VKAPI_ATTR VkResult VKAPI_CALL xBeginCommandBuffer(VkCommandBuffer cb,const VkCommandBufferBeginInfo*i){VkResult r=pBeginCommandBuffer(cb,i);State*s=state(cb);s->q=-1;s->cs=0;if(active&&!by_pass)begin(cb,s,"command buffers",NONE);return r;}
 static VKAPI_ATTR VkResult VKAPI_CALL xEndCommandBuffer(VkCommandBuffer cb){end(cb,state(cb));return pEndCommandBuffer(cb);}
-static VKAPI_ATTR void VKAPI_CALL xCmdBeginRendering(VkCommandBuffer cb,const VkRenderingInfo*i){State*s=state(cb);if(by_pass){end(cb,s);if(active){char t[96];int c=0;for(uint32_t k=0;k<i->colorAttachmentCount;k++)c+=i->pColorAttachments[k].imageView!=0;snprintf(t,sizeof t,"pass %ux%u colours %d depth %d",i->renderArea.extent.width,i->renderArea.extent.height,c,i->pDepthAttachment&&i->pDepthAttachment->imageView);begin(cb,s,t,PASS);}}pCmdBeginRendering(cb,i);}
-static VKAPI_ATTR void VKAPI_CALL xCmdEndRendering(VkCommandBuffer cb){pCmdEndRendering(cb);if(by_pass)end(cb,state(cb));}
+static VKAPI_ATTR void VKAPI_CALL xCmdBeginRendering(VkCommandBuffer cb,const VkRenderingInfo*i){State*s=state(cb);if(by_pass){end(cb,s);if(active){char t[96];int c=0;for(uint32_t k=0;k<i->colorAttachmentCount;k++)c+=i->pColorAttachments[k].imageView!=0;snprintf(t,sizeof t,"pass %ux%u colours %d depth %d",i->renderArea.extent.width,i->renderArea.extent.height,c,i->pDepthAttachment&&i->pDepthAttachment->imageView);snprintf(s->in,sizeof s->in,"%ux%u c%d",i->renderArea.extent.width,i->renderArea.extent.height,c);s->gfx=0;s->rendering=1;begin(cb,s,t,PASS);}}pCmdBeginRendering(cb,i);}
+static VKAPI_ATTR void VKAPI_CALL xCmdEndRendering(VkCommandBuffer cb){if(by_draw){State*s=state(cb);if(s->rendering)end(cb,s);s->rendering=0;}pCmdEndRendering(cb);if(by_pass)end(cb,state(cb));}
 static const char*name_of(uint64_t h){for(uint32_t i=(h>>4)*2654435761u%NAMES,n=0;n<64;n++,i=(i+1)%NAMES)if(names[i].h==h)return names[i].name;return"?";}
-static VKAPI_ATTR VkResult VKAPI_CALL xSetDebugUtilsObjectNameEXT(VkDevice d,const VkDebugUtilsObjectNameInfoEXT*i){if(i->objectType==VK_OBJECT_TYPE_PIPELINE&&i->pObjectName){uint64_t h=i->objectHandle;pthread_mutex_lock(&mx);for(uint32_t k=(h>>4)*2654435761u%NAMES,n=0;n<64;n++,k=(k+1)%NAMES)if(!names[k].h||names[k].h==h){names[k].h=h;snprintf(names[k].name,64,"%s",i->pObjectName);break;}pthread_mutex_unlock(&mx);}return pSetDebugUtilsObjectNameEXT?pSetDebugUtilsObjectNameEXT(d,i):VK_SUCCESS;}
-static VKAPI_ATTR void VKAPI_CALL xCmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint b,VkPipeline p){if(b==VK_PIPELINE_BIND_POINT_COMPUTE&&by_pass){State*s=state(cb);if(s->cs!=p){end(cb,s);s->cs=p;}}pCmdBindPipeline(cb,b,p);}
+static VKAPI_ATTR VkResult VKAPI_CALL xSetDebugUtilsObjectNameEXT(VkDevice d,const VkDebugUtilsObjectNameInfoEXT*i){if(i->objectType==VK_OBJECT_TYPE_PIPELINE&&i->pObjectName){uint64_t h=i->objectHandle;pthread_mutex_lock(&mx);for(uint32_t k=(h>>4)*2654435761u%NAMES,n=0;n<64;n++,k=(k+1)%NAMES)if(!names[k].h||names[k].h==h){names[k].h=h;snprintf(names[k].name,128,"%s",i->pObjectName);break;}pthread_mutex_unlock(&mx);}return pSetDebugUtilsObjectNameEXT?pSetDebugUtilsObjectNameEXT(d,i):VK_SUCCESS;}
+static VKAPI_ATTR void VKAPI_CALL xCmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint b,VkPipeline p){if(b==VK_PIPELINE_BIND_POINT_COMPUTE&&by_pass){State*s=state(cb);if(s->cs!=p){end(cb,s);s->cs=p;}}pCmdBindPipeline(cb,b,p);if(b==VK_PIPELINE_BIND_POINT_GRAPHICS&&by_draw&&active){State*s=state(cb);if(s->rendering&&s->gfx!=p){char t[176];snprintf(t,sizeof t,"draws %s %s",s->in,name_of((uint64_t)p));end(cb,s);begin(cb,s,t,PASS);s->gfx=p;}}}
 static void before_dispatch(VkCommandBuffer cb,uint64_t groups){State*s=state(cb);if(by_pass&&s->kind==COPY)end(cb,s);if(by_pass&&active&&s->q<0){char t[96];snprintf(t,sizeof t,"cs %s",name_of((uint64_t)s->cs));begin(cb,s,t,CS);}add(s,groups);}
-static void before_copy(VkCommandBuffer cb){State*s=state(cb);if(by_pass&&s->kind==CS)end(cb,s);if(by_pass&&active&&s->q<0)begin(cb,s,"copies",COPY);add(s,1);}
+static void before_copy(VkCommandBuffer cb,const char*what,uint32_t w,uint32_t h,uint32_t n){State*s=state(cb);char t[96];if(w)snprintf(t,sizeof t,"copies %s %ux%u",what,w,h);else snprintf(t,sizeof t,"copies %s",what);if(by_pass&&(s->kind==CS||s->kind==COPY&&s->q>=0&&strcmp(keys[s->key].name,t)))end(cb,s);if(by_pass&&active&&s->q<0)begin(cb,s,t,COPY);add(s,n);}
 static VKAPI_ATTR void VKAPI_CALL xCmdDispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){before_dispatch(cb,(uint64_t)x*y*z);pCmdDispatch(cb,x,y,z);}
 static VKAPI_ATTR void VKAPI_CALL xCmdDispatchIndirect(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o){before_dispatch(cb,0);pCmdDispatchIndirect(cb,b,o);}
 #define HOOK(n,W,P,A) static VKAPI_ATTR void VKAPI_CALL x##n P{W;p##n A;}
-HOOK(CmdCopyBuffer,before_copy(cb),(VkCommandBuffer cb,VkBuffer a,VkBuffer b,uint32_t n,const VkBufferCopy*r),(cb,a,b,n,r))
-HOOK(CmdCopyImage,before_copy(cb),(VkCommandBuffer cb,VkImage a,VkImageLayout la,VkImage b,VkImageLayout lb,uint32_t n,const VkImageCopy*r),(cb,a,la,b,lb,n,r))
-HOOK(CmdCopyBufferToImage,before_copy(cb),(VkCommandBuffer cb,VkBuffer a,VkImage b,VkImageLayout l,uint32_t n,const VkBufferImageCopy*r),(cb,a,b,l,n,r))
-HOOK(CmdCopyImageToBuffer,before_copy(cb),(VkCommandBuffer cb,VkImage a,VkImageLayout l,VkBuffer b,uint32_t n,const VkBufferImageCopy*r),(cb,a,l,b,n,r))
-HOOK(CmdFillBuffer,before_copy(cb),(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize z,uint32_t v),(cb,b,o,z,v))
-HOOK(CmdUpdateBuffer,before_copy(cb),(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize z,const void*v),(cb,b,o,z,v))
+HOOK(CmdCopyBuffer,before_copy(cb,"memory",0,0,n),(VkCommandBuffer cb,VkBuffer a,VkBuffer b,uint32_t n,const VkBufferCopy*r),(cb,a,b,n,r))
+HOOK(CmdCopyImage,before_copy(cb,"image to image",r->extent.width,r->extent.height,n),(VkCommandBuffer cb,VkImage a,VkImageLayout la,VkImage b,VkImageLayout lb,uint32_t n,const VkImageCopy*r),(cb,a,la,b,lb,n,r))
+HOOK(CmdCopyBufferToImage,before_copy(cb,"memory to image",r->imageExtent.width,r->imageExtent.height,n),(VkCommandBuffer cb,VkBuffer a,VkImage b,VkImageLayout l,uint32_t n,const VkBufferImageCopy*r),(cb,a,b,l,n,r))
+HOOK(CmdCopyImageToBuffer,before_copy(cb,"image to memory",r->imageExtent.width,r->imageExtent.height,n),(VkCommandBuffer cb,VkImage a,VkImageLayout l,VkBuffer b,uint32_t n,const VkBufferImageCopy*r),(cb,a,l,b,n,r))
+HOOK(CmdFillBuffer,before_copy(cb,"fill",0,0,1),(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize z,uint32_t v),(cb,b,o,z,v))
+HOOK(CmdUpdateBuffer,before_copy(cb,"small writes",0,0,1),(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize z,const void*v),(cb,b,o,z,v))
 HOOK(CmdDraw,add(state(cb),v),(VkCommandBuffer cb,uint32_t v,uint32_t i,uint32_t fv,uint32_t fi),(cb,v,i,fv,fi))
 HOOK(CmdDrawIndexed,add(state(cb),n),(VkCommandBuffer cb,uint32_t n,uint32_t i,uint32_t f,int32_t o,uint32_t fi),(cb,n,i,f,o,fi))
 HOOK(CmdDrawIndirect,add(state(cb),0),(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,uint32_t n,uint32_t t),(cb,b,o,n,t))
@@ -71,7 +71,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL xCreateDevice(VkPhysicalDevice pd,const Vk
 #define G(n) p##n=(void*)gdpa(dev,"vk" #n);
  G(CreateQueryPool)G(ResetQueryPool)G(GetQueryPoolResults)G(CmdBeginQuery)G(CmdEndQuery)G(BeginCommandBuffer)G(EndCommandBuffer)G(CmdBeginRendering)G(CmdEndRendering)G(CmdBindPipeline)G(CmdDispatch)G(CmdDispatchIndirect)G(QueuePresentKHR)G(QueueWaitIdle)G(CmdCopyBuffer)G(CmdCopyImage)G(CmdCopyBufferToImage)G(CmdCopyImageToBuffer)G(CmdFillBuffer)G(CmdUpdateBuffer)G(CmdDraw)G(CmdDrawIndexed)G(CmdDrawIndirect)G(CmdDrawIndexedIndirect)G(AcquireProfilingLockKHR)G(SetDebugUtilsObjectNameEXT)
  if(!pCmdBeginRendering){pCmdBeginRendering=(void*)gdpa(dev,"vkCmdBeginRenderingKHR");pCmdEndRendering=(void*)gdpa(dev,"vkCmdEndRenderingKHR");}
- const char*e=getenv("GPC_MODE");by_pass=e&&!strcmp(e,"pass");e=getenv("GPC_EVERY");if(e)every=atoi(e);out_path=getenv("GPC_OUT")?:"/var/tmp/gpc.txt";go_path=getenv("GPC_GO")?:"/var/tmp/gpc.go";for(int i=0;i<QUERIES;i++)slot_key[i]=-1;
+ const char*e=getenv("GPC_MODE");by_pass=e&&!strcmp(e,"pass");by_draw=getenv("GPC_MODE")&&!strcmp(getenv("GPC_MODE"),"draw");if(by_draw)by_pass=1;e=getenv("GPC_EVERY");if(e)every=atoi(e);out_path=getenv("GPC_OUT")?:"/var/tmp/gpc.txt";go_path=getenv("GPC_GO")?:"/var/tmp/gpc.go";for(int i=0;i<QUERIES;i++)slot_key[i]=-1;
  fprintf(stderr,"[gpc] performance queries: %s\n",has?"yes":"no");if(!has)return r;
  PFN_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR ec=(void*)g(inst,"vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR");if(!ec)return r;nc=MAXC;for(int i=0;i<MAXC;i++){cnt[i].sType=VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR;desc[i].sType=VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR;}
  VkResult q=ec(pd,0,&nc,cnt,desc);uint32_t idx[MAXC];for(uint32_t i=0;i<nc;i++){idx[i]=i;if(!strcmp(desc[i].name,"Clocks"))clock_index=i;}

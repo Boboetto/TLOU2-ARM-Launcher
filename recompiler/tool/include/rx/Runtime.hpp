@@ -44,6 +44,11 @@ template <typename T>
 #if defined(RX_RELAXED_MEMORY)
     return Load<T>(address);
 #else
+#if defined(RX_TRAP_UNALIGNED)
+    // Within 16 bytes the core reads unaligned as well (FEAT_LSE2). Beyond, it raises SIGBUS and the
+    // emulator turns this instruction into a plain load, once (guest_cpu_handle_fault).
+    return __atomic_load_n(reinterpret_cast<const T*>(address), __ATOMIC_ACQUIRE);
+#endif
     if ((address & (sizeof(T) - 1)) == 0) return __atomic_load_n(reinterpret_cast<const T*>(address), __ATOMIC_ACQUIRE);
     const T value = Load<T>(address);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -56,6 +61,10 @@ template <typename T>
 #if defined(RX_RELAXED_MEMORY)
     Store<T>(address, value);
 #else
+#if defined(RX_TRAP_UNALIGNED)
+    __atomic_store_n(reinterpret_cast<T*>(address), value, __ATOMIC_RELEASE);
+    return;
+#endif
     if ((address & (sizeof(T) - 1)) == 0) {
         __atomic_store_n(reinterpret_cast<T*>(address), value, __ATOMIC_RELEASE);
         return;
@@ -123,16 +132,28 @@ std::uint64_t ModuleBaseOf(std::uint64_t address);
 #else
 #define RX_LOCAL
 #endif
+#if defined(RX_FIXED_BASE)
+// The emulator always loads the game there; rx_game_init refuses any other place.
+inline constexpr std::uint64_t rx_module_base = RX_FIXED_BASE;
+#else
 extern "C" RX_LOCAL std::uint64_t rx_module_base;
+#endif
+extern "C" RX_LOCAL void rx_pause_on(std::uint64_t address, unsigned size);
 extern "C" RX_LOCAL rx::GuestFunction rx_lookup(std::uint64_t address);
 
 namespace rx {
 
 #if defined(RX_DIRECT_TABLE)
 }
-extern "C" __attribute__((visibility("hidden"))) rx::GuestFunction* rx_direct_table;
 namespace rx {
 inline constexpr std::uint64_t DirectTableEntries = 0x26A0000 >> 4;
+}
+#if defined(RX_FIXED_BASE)
+extern "C" __attribute__((visibility("hidden"))) rx::GuestFunction rx_direct_table[rx::DirectTableEntries];
+#else
+extern "C" __attribute__((visibility("hidden"))) rx::GuestFunction* rx_direct_table;
+#endif
+namespace rx {
 #endif
 
 [[gnu::always_inline]] inline void Dispatch(GuestContext* context, std::uint64_t source, std::uint64_t target) {
