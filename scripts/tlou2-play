@@ -43,7 +43,11 @@ esac
 backup="$CFG.before-tlou2-play"
 [ -f "$backup" ] || cp -p "$CFG" "$backup" || fail "Non riesco a salvare la configurazione"
 child=""
-restore() { [ -f "$backup" ] && mv -f "$backup" "$CFG"; }
+heat=""
+restore() {
+  [ -n "$heat" ] && { kill -TERM "$heat" 2>/dev/null; wait "$heat" 2>/dev/null; }
+  [ -f "$backup" ] && mv -f "$backup" "$CFG"
+}
 finish() {
   trap - TERM INT HUP
   [ -n "$child" ] && { kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; }
@@ -51,7 +55,8 @@ finish() {
 }
 trap restore EXIT
 trap finish TERM INT HUP
-sed -i "s/\"readbacks_mode\": [0-9]*/\"readbacks_mode\": 2/; s/\"console_language\": [0-9]*/\"console_language\": $code/" "$CFG"
+sed -i "s/\"readbacks_mode\": [0-9]*/\"readbacks_mode\": 2/; s/\"console_language\": [0-9]*/\"console_language\": $code/
+  s/\"full_screen\": false/\"full_screen\": true/; s/\"full_screen_mode\": \"[^\"]*\"/\"full_screen_mode\": \"Fullscreen (Borderless)\"/" "$CFG"
 
 envs=(
   LD_BIND_NOW=1 MESA_VK_ENABLE_SUBMIT_THREAD=1 FEX_BIN=none
@@ -63,10 +68,17 @@ envs=(
   SHADPS4_GAME_HEIGHT="$height" MIN_AVAIL_MB=160
   # films and movements follow real time also after a hitch; background models a little lighter
   SHADPS4_MIN_FPS=3 SHADPS4_LOD_SCALE=1.5
+  # a paired keyboard in a bag once pressed keys in the menu; SHADPS4_IGNORE_KEYBOARD=0 lets keyboards play
+  SHADPS4_IGNORE_KEYBOARD=1
 )
+# fewer lines than the screen has: enlarged to its real pixels and sharpened
+[ "$height" -lt 1080 ] && envs+=(SHADPS4_FSR=1 SHADPS4_FULL_DENSITY=1)
 
 # our own build of the graphics driver, when it is there
 if [ -f "$OPT/turnip/icd.json" ]; then envs+=(VK_DRIVER_FILES="$OPT/turnip/icd.json" TU_DEBUG=sysmem); fi
+
+# Keeps the console below about 75 degrees while the game runs (lowers the clock of the part that is hot).
+if command -v armada-power >/dev/null; then python3 -I "$here/heat.py" 86400 >&2 & heat=$!; fi
 
 started="$(mktemp)"
 env "${envs[@]}" "$@" bash "$here/safe-run.sh" "$game_dir" "${LIMIT:-86400}" >&2 &

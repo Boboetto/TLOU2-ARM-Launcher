@@ -50,7 +50,8 @@ def end(*_):
     print('hottest %d %s, highest mean of a second %.1f; pauses %d; mean limits %s MHz'%(top*1000,where,topm,pauses,' '.join('%s %.0f (last %.0f)'%(c.name,c.sum/c.n/1000,c.at/1000) for c in C.values() if c.n)),flush=True); os._exit(0)
 signal.signal(signal.SIGTERM,end); signal.signal(signal.SIGINT,end); profile('eco'); t0=time.time()
 try:
-    while (el:=time.time()-t0)<S:
+    user=lambda: os.path.exists(os.environ.get("XDG_RUNTIME_DIR","/tmp")+"/tlou2-user-plays") # as long as they like
+    while (el:=time.time()-t0)<S or user():
         T={'gpu':0,'policy0':0,'policy3':0,'policy7':0,None:0}; h=(0,''); hk=None
         for t,k,f in zones:
             try: f.seek(0); v=int(f.read())/1000
@@ -70,7 +71,7 @@ try:
             except OSError: pass
             paused=0; H.clear(); continue
         gpu_eco=M['gpu']>=TARGET if not gpu_eco else M['gpu']>=TARGET-8
-        want='eco' if el<LOAD or el>S-20 or gpu_eco else 'balanced'
+        want='eco' if el<LOAD or (el>S-20 and not user()) or gpu_eco else 'balanced'
         if want!=now_p:
             profile(want); now_p=want; out('%.1f %s: %s'%(h[0],h[1],want))
             if want=='balanced': time.sleep(0.1); [c.begin() for c in C.values()]

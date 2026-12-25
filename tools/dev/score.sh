@@ -9,7 +9,11 @@ export HOT=${HOT:-76000} COOL=${COOL:-70000}
 (DUR=${DUR:-420} FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=${TRAIL:-0} ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)
 for i in $(seq 1 45); do pgrep -f "^[^ ]*/shadps4 -g " >/dev/null && break; sleep 2; done; sleep 12
 L=$(ls -t logs/run-*.out.log | head -1); echo $L > $S/$n.log
+# somebody took the controls (safe-run.sh sees it): the game is theirs, nothing here presses or ends anything any more
+user() { [ -e "$XDG_RUNTIME_DIR/tlou2-user-plays" ] || grep -aqm1 '\[user\] plays now' $L; }
+theirs() { user && { echo "the user plays: test over, the game goes on"; echo "waits: -"; exit; }; }
 while pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; do
+  theirs
   if tail -c 20000 $L | grep -aq "WaitRegMem stalled [3-9][0-9]s"; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); echo "STUCK: stacks in $S/$n.stacks"
     timeout 60 eu-stack -p $P > $S/$n.stacks 2>/dev/null; bash $S/stop.sh >/dev/null; echo "waits: -"; exit; fi
   x=$(tail -c 200000 $L | grep -a "\[stats\]" | tail -1 | grep -aoE "draws [0-9]+" | cut -d' ' -f2); [ "${x:-0}" -gt 1200 ] && break
@@ -29,11 +33,12 @@ if [ -n "$PROF" ]; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); cp /proc/$
   snap > $S/$n.th0; LD_LIBRARY_PATH=opt/perf/lib taskset -c 0-2 opt/perf/perf record -F 1499 --call-graph fp -t $T -o $S/$n-pf.data -- sleep 10 >/dev/null 2>&1; snap > $S/$n.th1
   LD_LIBRARY_PATH=opt/perf/lib taskset -c 0-2 opt/perf/perf stat -e cycles:u,instructions:u,cache-misses:u,stalled-cycles-backend:u -t $T -- sleep 3 2> $S/$n.pstat; fi
 read g0 t0 < <(bash $S/gbusy.sh)
-for i in $(seq 1 ${SECS:-60}); do sleep 1; armada-power profile; done | sort | uniq -c | tr '\n' ' '; echo
+for i in $(seq 1 ${SECS:-60}); do sleep 1; user && break; armada-power profile; done | sort | uniq -c | tr '\n' ' '; echo
 read g1 t1 < <(bash $S/gbusy.sh); [ "$t1" -gt "$t0" ] 2>/dev/null && echo "GPU busy $(( (g1-g0)*100/(t1-t0) )) %"
-gone
+theirs; gone
 # FRAME=<empty folder>: records one whole frame there at the end
 if [ -n "$FRAME" ]; then touch $FRAME/go; for i in $(seq 1 60); do sleep 2; grep -aq "\[frame\] end" $L && break; done; grep -a "\[frame\] end" $L | tail -1 | cut -c1-120; fi
+theirs
 bash $S/stop.sh > /dev/null
 # bright colours in the right half of the pictures of the garage: garbage (saturation, brightest red and blue, mean)
 for f in $(find ~/.local/share/shadPS4/screenshots -name '*.png' -newer $S/$n.log -size +1500k | sort); do bash $S/cmp2/one.sh $f | awk '{split($1,a,"_"); printf "%s:%d/%d/%d/%d%s ", a[2], $2,$4,$5,$6, ($4>200||$5>200)?"=LOOK":""}'; done; echo

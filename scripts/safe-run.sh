@@ -139,6 +139,8 @@ proc_mem() {
     }' /proc/$pid/fdinfo/* 2>/dev/null
 }
 low=0; t0=$SECONDS; reason=""
+# There while somebody plays in a run that began as a test: it must not be ended by a time limit then.
+USER_PLAYS="${XDG_RUNTIME_DIR:-/tmp}/tlou2-user-plays"; rm -f "$USER_PLAYS"
 while kill -0 $LAUNCH 2>/dev/null; do
   # Fast check every 0.5 s: dma-heap and GPU memory escape the cgroup cap, so a sudden spike
   # must stop the game before the kernel runs out of memory.
@@ -157,6 +159,10 @@ while kill -0 $LAUNCH 2>/dev/null; do
   if [ "$STOP_ON_GPU_HANG" = 1 ] && journalctl -k --since "$START_TS" --no-pager -q 2>/dev/null | grep -q "hangcheck detected gpu lockup"; then
     reason="GPU hang reported by the kernel"; break
   fi
+  if [ ! -e "$USER_PLAYS" ] && grep -aqm1 '\[user\] plays now' "$OUTLOG"; then
+    touch "$USER_PLAYS"; LIMIT=86400; [ "$MIN_AVAIL_MB" -gt 160 ] && MIN_AVAIL_MB=160
+    echo "$(date +%T) the user plays: no time limit" >>"$MEMLOG"
+  fi
   if [ $((SECONDS - t0)) -ge "$LIMIT" ]; then
     reason="time limit ${LIMIT}s"
     # Thread stacks of the still-running game (shows where a stuck run is waiting); read-only.
@@ -168,6 +174,7 @@ while kill -0 $LAUNCH 2>/dev/null; do
   fi
 done
 [ -n "$reason" ] && stop_game "$reason"
+rm -f "$USER_PLAYS"
 wait $LAUNCH 2>/dev/null || true
 
 # Make sure nothing of the game is left before anything else (like a build) starts.

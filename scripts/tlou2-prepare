@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Usage: tlou2-prepare <your-game.pkg | folder with the unpacked game>
+# Makes your own copy ready for tlou2-play: unpacks a PKG into game_dir of ~/.config/tlou2-arm/settings.json (a folder is used
+# as it is), then checks that everything the game needs is there. Words for the launcher: PROGRESS <n> <total> <text>, DONE,
+# ERROR <text>. Recompiling the game's code here is not done yet: it takes a PC (see recompiler/README.md).
+set -uo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export PROJECT_DIR="${PROJECT_DIR:-$(dirname "$(dirname "$here")")}"
+OPT="${TLOU2_OPT:-$PROJECT_DIR/opt}"
+SETTINGS="$HOME/.config/tlou2-arm/settings.json"
+fail() { echo "ERROR $1"; exit 1; }
+src="${1:?usage: tlou2-prepare <pkg|folder>}"
+dest="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("game_dir", ""))' "$SETTINGS" 2>/dev/null)"
+child=""
+trap '[ -n "$child" ] && { kill -TERM -- "-$child" 2>/dev/null; wait "$child"; }; exit 143' TERM INT HUP
+
+if [ -d "$src" ]; then
+  dest="$src"
+elif [ -f "$src" ]; then
+  [ -n "$dest" ] || fail "Nelle impostazioni manca la cartella del gioco"
+  if [ ! -f "$dest/eboot.bin" ] || [ -e "$dest.unfinished" ]; then
+    mkdir -p "$(dirname "$dest")" && : > "$dest.unfinished" || fail "Non posso scrivere in $(dirname "$dest")"
+    need=$(( $(stat -c %s "$src") / 1048576 + 1 ))
+    setsid bash "$here/install-game.sh" "$src" "$dest" >&2 &
+    child=$!
+    while kill -0 "$child" 2>/dev/null; do
+      have=$(du -sm "$dest" 2>/dev/null | cut -f1); have=${have:-0}
+      [ "$have" -ge "$need" ] && have=$((need - 1))
+      echo "PROGRESS $have $need Estraggo i file del gioco"
+      sleep 3
+    done
+    wait "$child" || fail "L'estrazione non è riuscita"
+    child=""; rm -f "$dest.unfinished"
+  fi
+else
+  fail "Non trovo $src"
+fi
+
+echo "PROGRESS 95 100 Controllo il gioco"
+[ -f "$dest/eboot.bin" ] && [ -f "$dest/sce_sys/param.sfo" ] || fail "In $dest non c'è il gioco completo"
+grep -aq CUSA10249 "$dest/sce_sys/param.sfo" || fail "Questa copia non è la CUSA10249: per ora funziona solo quella"
+for f in shadps4-arm64/shadps4 shadps4-arm64/libshadguestcpu.so rx/libs; do
+  [ -e "$OPT/$f" ] || fail "Manca $OPT/$f"
+done
+[ -f "$OPT/rx/librx_game.so" ] || fail "Manca il gioco ricompilato: per ora va creato su un PC"
+echo DONE

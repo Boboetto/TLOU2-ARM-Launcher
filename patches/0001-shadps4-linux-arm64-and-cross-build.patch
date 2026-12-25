@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..28df3f77 100644
+index bb5e1418..0008a475 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
@@ -165,7 +165,7 @@ index bb5e1418..28df3f77 100644
  target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
  target_link_libraries(shadps4 PRIVATE zstd::libzstd)
  target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
-@@ -1557,6 +1624,25 @@ if (NOT MSVC)
+@@ -1557,6 +1624,27 @@ if (NOT MSVC)
      target_compile_options(shadps4 PRIVATE -Wno-invalid-offsetof)
  endif()
  
@@ -182,6 +182,8 @@ index bb5e1418..28df3f77 100644
 +                      -Wno-profile-instr-out-of-date)
 +    endif()
 +    file(GLOB_RECURSE PGO_SOURCES CONFIGURE_DEPENDS src/video_core/*.cpp src/common/*.cpp)
++    # Their inner loops run billions of times and would make everything else look cold.
++    list(FILTER PGO_SOURCES EXCLUDE REGEX "cpu_shaders/generated/")
 +    set_property(SOURCE ${PGO_SOURCES} APPEND PROPERTY COMPILE_OPTIONS ${PGO_FLAGS})
 +    if (NOT SHADPS4_PGO STREQUAL "generate")
 +        set_property(SOURCE ${PGO_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${SHADPS4_PGO})
@@ -191,7 +193,7 @@ index bb5e1418..28df3f77 100644
  add_compile_definitions(BOOST_ASIO_STANDALONE)
  
  target_include_directories(shadps4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-@@ -1610,3 +1696,14 @@ else()
+@@ -1610,3 +1698,14 @@ else()
      enable_testing()
      add_subdirectory(tests)
  endif()
@@ -204,7 +206,7 @@ index bb5e1418..28df3f77 100644
 +       src/video_core/texture_cache/*.cpp src/video_core/renderer_vulkan/*.cpp
 +       src/video_core/page_manager.cpp src/common/recursive_lock.cpp
 +       src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp)
-+  set_source_files_properties(${LINE_TABLE_FILES} PROPERTIES COMPILE_OPTIONS "-gline-tables-only")
++  set_property(SOURCE ${LINE_TABLE_FILES} APPEND PROPERTY COMPILE_OPTIONS "-gline-tables-only")
 +endif()
 diff --git a/src/common/interval_set.h b/src/common/interval_set.h
 index e1fc5f77..d70da66a 100644
@@ -348,10 +350,10 @@ index 00000000..c00a1d3c
 +} // namespace Common::KernelTimes
 diff --git a/src/common/reader_lock.h b/src/common/reader_lock.h
 new file mode 100644
-index 00000000..b31083c2
+index 00000000..896c855a
 --- /dev/null
 +++ b/src/common/reader_lock.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,83 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -367,7 +369,8 @@ index 00000000..b31083c2
 +
 +/// A shared mutex for data that is read thousands of times per frame and hardly ever changed: each
 +/// reading thread counts in a cache line of its own, so that readers do not slow each other down.
-+/// A writer has to look at all of them.
++/// A writer has to look at all of them. It never keeps readers out while it waits: a reader may hold
++/// another lock that an earlier reader needs before it can go on, and all three would wait forever.
 +class ReaderLock {
 +public:
 +    void lock_shared() {
@@ -388,11 +391,10 @@ index 00000000..b31083c2
 +
 +    void lock() {
 +        writers.lock();
-+        is_writing.store(true, std::memory_order_seq_cst);
-+        for (const auto& slot : slots) {
-+            while (slot.readers.load(std::memory_order_seq_cst) != 0) {
-+                std::this_thread::yield();
-+            }
++        while (!TryStopReaders()) {
++            is_writing.store(false, std::memory_order_release);
++            is_writing.notify_all();
++            std::this_thread::yield();
 +        }
 +    }
 +
@@ -404,6 +406,21 @@ index 00000000..b31083c2
 +
 +private:
 +    static constexpr u32 NUM_SLOTS = 64;
++    static constexpr u32 MAX_LOOKS = 4096; ///< tens of microseconds, longer than most readers stay
++
++    /// True: nobody reads, and nobody can begin to. False: somebody stays longer.
++    bool TryStopReaders() {
++        is_writing.store(true, std::memory_order_seq_cst);
++        u32 looks = 0;
++        for (const auto& slot : slots) {
++            while (slot.readers.load(std::memory_order_seq_cst) != 0) {
++                if (++looks == MAX_LOOKS) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
 +
 +    static u32 SlotOfThread() {
 +        static std::atomic<u32> next{0};
@@ -6440,7 +6457,7 @@ index 5738cea9..c84ef3fb 100644
  
  } // namespace Core
 diff --git a/src/input/controller.cpp b/src/input/controller.cpp
-index 1fe9157c..e5ed4fe6 100644
+index 1fe9157c..ea65010e 100644
 --- a/src/input/controller.cpp
 +++ b/src/input/controller.cpp
 @@ -1,7 +1,14 @@
@@ -6458,7 +6475,15 @@ index 1fe9157c..e5ed4fe6 100644
  #include <cmath>
  #include <cstdio>
  #include <cstring>
-@@ -63,9 +70,175 @@ void CalculateOrientation(const Libraries::Pad::OrbisFVector3& angular_velocity,
+@@ -19,6 +26,7 @@
+ #include "core/libraries/system/userservice.h"
+ #include "core/user_settings.h"
+ #include "input/controller.h"
++#include "input/input_handler.h"
+ 
+ namespace Input {
+ 
+@@ -63,9 +71,178 @@ void CalculateOrientation(const Libraries::Pad::OrbisFVector3& angular_velocity,
  
  GameController::GameController() : m_states_queue(64) {}
  
@@ -6582,6 +6607,9 @@ index 1fe9157c..e5ed4fe6 100644
 +}
 +
 +static void ApplyAutoPress(State& state) {
++    if (g_user_plays) {
++        return;
++    }
 +    ApplyPressFile(state);
 +    struct Press {
 +        u32 button;
@@ -6635,7 +6663,7 @@ index 1fe9157c..e5ed4fe6 100644
  }
  
  int GameController::ReadStates(State* states, int states_num) {
-@@ -83,6 +256,7 @@ int GameController::ReadStates(State* states, int states_num) {
+@@ -83,6 +260,7 @@ int GameController::ReadStates(State* states, int states_num) {
          // Retained history can make a later multi-sample read return up to 64 stale reports, so
          // mixed single- and multi-sample reads require dedicated tests.
          states[0] = m_state;
@@ -6643,7 +6671,7 @@ index 1fe9157c..e5ed4fe6 100644
          return 1;
      }
  
-@@ -92,7 +266,8 @@ int GameController::ReadStates(State* states, int states_num) {
+@@ -92,7 +270,8 @@ int GameController::ReadStates(State* states, int states_num) {
          if (!state) {
              break;
          }
@@ -6653,6 +6681,122 @@ index 1fe9157c..e5ed4fe6 100644
      }
      return read_count;
  }
+@@ -314,6 +493,20 @@ void GameControllers::TryOpenSDLControllers() {
+     SDL_JoystickID* new_joysticks = SDL_GetGamepads(&controller_count);
+     LOG_INFO(Input, "{} controllers are currently connected", controller_count);
+ 
++    // The first player's gamepad is gone and another is there: play goes on with that one.
++    const auto connected = [&](SDL_Gamepad* pad) {
++        return pad && std::ranges::contains(new_joysticks, new_joysticks + controller_count,
++                                            SDL_GetGamepadID(pad));
++    };
++    if (controllers[0]->m_sdl_gamepad && !connected(controllers[0]->m_sdl_gamepad)) {
++        for (int i = 1; i < 4; i++) {
++            if (connected(controllers[i]->m_sdl_gamepad)) {
++                MakeFirst(SDL_GetGamepadID(controllers[i]->m_sdl_gamepad));
++                break;
++            }
++        }
++    }
++
+     std::unordered_set<SDL_JoystickID> assigned_ids;
+     std::array<bool, 4> slot_taken{false, false, false, false};
+ 
+@@ -503,6 +696,27 @@ u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
+     return -1;
+ }
+ 
++bool GameControllers::MakeFirst(SDL_JoystickID id) {
++    SDL_Gamepad* const pad = SDL_GetGamepadFromID(id);
++    if (!pad || controllers[0]->m_sdl_gamepad == pad) {
++        return false;
++    }
++    for (int i = 1; i < 4; i++) {
++        GameController &first = *controllers[0], &other = *controllers[i];
++        if (other.m_sdl_gamepad != pad) {
++            continue;
++        }
++        std::swap(first.m_sdl_gamepad, other.m_sdl_gamepad);
++        std::swap(first.m_pad_name, other.m_pad_name);
++        std::swap(first.m_low_battery_notified, other.m_low_battery_notified);
++        std::swap(first.m_pending_handover_notif, other.m_pending_handover_notif);
++        ReleaseGamepadInputs();
++        LOG_INFO(Input, "[pad] {} plays now", first.m_pad_name);
++        return true;
++    }
++    return false;
++}
++
+ std::optional<u8> GameControllers::GetControllerIndexFromUserID(s32 user_id) {
+     auto const u = UserManagement.GetUserByID(user_id);
+     if (!u) {
+diff --git a/src/input/controller.h b/src/input/controller.h
+index 67a39b20..57c0bf80 100644
+--- a/src/input/controller.h
++++ b/src/input/controller.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <array>
+ #include <chrono>
+ #include <mutex>
+@@ -19,6 +20,9 @@
+ 
+ namespace Input {
+ 
++/// Somebody took the controls of a test (SHADPS4_IGNORE_PADS=1): theirs count from then on.
++inline std::atomic<bool> g_user_plays{false};
++
+ enum class Axis {
+     LeftX = 0,
+     LeftY = 1,
+@@ -151,6 +155,10 @@ public:
+     void OnGamepadBatteryEvent(SDL_JoystickID id);
+     void FlushPendingNotifications();
+     u8 GetGamepadIndexFromJoystickId(SDL_JoystickID id);
++    /// Makes this gamepad the one of the first player, the only one this game listens to; the one it
++    /// replaces takes its place. A handheld has a gamepad of its own, which would otherwise stay the
++    /// first when another is connected. False: it was the first already, or is not open.
++    bool MakeFirst(SDL_JoystickID id);
+     static std::optional<u8> GetControllerIndexFromUserID(s32 user_id);
+     static std::optional<u8> GetControllerIndexFromControllerID(s32 controller_id);
+ 
+diff --git a/src/input/input_handler.cpp b/src/input/input_handler.cpp
+index 91a8b887..960ebff5 100644
+--- a/src/input/input_handler.cpp
++++ b/src/input/input_handler.cpp
+@@ -875,6 +875,16 @@ void ControllerOutput::FinalizeUpdate(u8 gamepad_index) {
+ 
+ // Updates the list of pressed keys with the given input.
+ // Returns whether the list was updated or not.
++void ReleaseGamepadInputs() {
++    pressed_keys.remove_if([](const auto& key) { return key.first.input.type == InputType::Controller; });
++    for (auto& [event, flag] : pressed_keys) {
++        if (event.input.type == InputType::Axis) {
++            event.axis_value = 0;
++        }
++    }
++    ActivateOutputsFromInputs();
++}
++
+ bool UpdatePressedKeys(InputEvent event) {
+     // Skip invalid inputs
+     InputID input = event.input;
+diff --git a/src/input/input_handler.h b/src/input/input_handler.h
+index 5746a2bf..15e1221f 100644
+--- a/src/input/input_handler.h
++++ b/src/input/input_handler.h
+@@ -611,6 +611,8 @@ public:
+ // Updates the list of pressed keys with the given input.
+ // Returns whether the list was updated or not.
+ bool UpdatePressedKeys(InputEvent event);
++// Lets go of all buttons and sticks of the gamepads: they change their numbers when another plays.
++void ReleaseGamepadInputs();
+ 
+ void ActivateOutputsFromInputs();
+ 
 diff --git a/src/main.cpp b/src/main.cpp
 index 8d1d17a6..ef487c83 100644
 --- a/src/main.cpp
@@ -6682,7 +6826,7 @@ index 8d1d17a6..ef487c83 100644
          EmulatorSettings.SetShowFpsCounter(true);
  
 diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
-index 08a969e6..0317dfd7 100644
+index 08a969e6..f72e6b0d 100644
 --- a/src/sdl_window.cpp
 +++ b/src/sdl_window.cpp
 @@ -1,6 +1,14 @@
@@ -6700,7 +6844,24 @@ index 08a969e6..0317dfd7 100644
  #include <SDL3/SDL_events.h>
  #include <SDL3/SDL_hints.h>
  #include <SDL3/SDL_init.h>
-@@ -207,8 +215,11 @@ void WindowSDL::WaitEvent() {
+@@ -122,6 +130,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+     SDL_SetNumberProperty(props, "flags", SDL_WINDOW_VULKAN);
++    // SHADPS4_FULL_DENSITY=1: one pixel of the window is one of the screen, also on a scaled desktop.
++    if (const char* density = std::getenv("SHADPS4_FULL_DENSITY"); density && *density == '1') {
++        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
++    }
+     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+     // Creating the window directly in fullscreen avoids a visible windowed -> fullscreen
+     // transition on startup. SDL sizes the window to the display and keeps the requested
+@@ -203,12 +215,17 @@ void WindowSDL::SetIcon(std::span<const u8> png_data) {
+     SetWindowIcon(window, std::vector<u8>(png_data.begin(), png_data.end()));
+ }
+ 
++static bool NoteInput(const SDL_Event& event);
++
+ void WindowSDL::WaitEvent() {
      // Called on main thread
      SDL_Event event;
  
@@ -6713,7 +6874,7 @@ index 08a969e6..0317dfd7 100644
          return;
      }
      controllers.FlushPendingNotifications();
-@@ -240,12 +251,22 @@ void WindowSDL::WaitEvent() {
+@@ -240,12 +257,24 @@ void WindowSDL::WaitEvent() {
          break;
      case SDL_EVENT_MOUSE_BUTTON_DOWN:
      case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -6731,23 +6892,44 @@ index 08a969e6..0317dfd7 100644
 +    case SDL_EVENT_FINGER_MOTION:
 +    case SDL_EVENT_FINGER_UP:
 +    case SDL_EVENT_FINGER_CANCELED:
-+        OnTouchScreen(event.tfinger);
++        if (NoteInput(event)) {
++            OnTouchScreen(event.tfinger);
++        }
 +        break;
      case SDL_EVENT_GAMEPAD_ADDED:
      case SDL_EVENT_GAMEPAD_REMOVED:
          controllers.TryOpenSDLControllers();
-@@ -389,7 +410,51 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
+@@ -389,7 +418,99 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
      return 0;
  }
  
++// Not what a worn stick or a pad that lies on a table does by itself.
++static bool MeansToPlay(const SDL_Event& event) {
++    static constexpr int Far = 20000; // of 32767
++    return event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_FINGER_DOWN ||
++           event.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN ||
++           (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int{event.gaxis.value}) > Far);
++}
++
 +// Says which device pressed or let go of what, sticks and triggers past a quarter of their way: a
 +// menu that moved by itself could not be explained afterwards. False: the event is to be left alone
-+// (SHADPS4_IGNORE_PADS=1, for tests that press the buttons themselves).
++// (SHADPS4_IGNORE_PADS=1, for tests that press the buttons themselves). Such a test ends as soon as
++// somebody means to play: a button, a stick pushed far or a finger on the screen. From then on the
++// real controls count and no button is pressed for them. Keyboards stay out: a paired one that lay
++// in a bag kept pressing its keys.
 +static bool NoteInput(const SDL_Event& event) {
 +    static const bool ignore = [] {
 +        const char* env = std::getenv("SHADPS4_IGNORE_PADS");
 +        return env && env[0] == '1';
 +    }();
++    static const bool ignore_keys = [] {
++        const char* env = std::getenv("SHADPS4_IGNORE_KEYBOARD");
++        return env && env[0] == '1';
++    }();
++    if (ignore && !Input::g_user_plays && MeansToPlay(event)) {
++        Input::g_user_plays = true;
++        LOG_WARNING(Input, "[user] plays now: the test ends, no more buttons are pressed for them");
++    }
 +    if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
 +        // Which key is nobody's business unless it plays: only the arrows are named.
 +        const SDL_Keycode key = event.key.key;
@@ -6757,7 +6939,7 @@ index 08a969e6..0317dfd7 100644
 +                     arrow ? SDL_GetKeyName(key) : "key",
 +                     event.type == SDL_EVENT_KEY_DOWN ? "down" : "up");
 +        }
-+        return !ignore;
++        return !ignore && !ignore_keys;
 +    }
 +    const auto name = [](SDL_JoystickID id) {
 +        const char* text = SDL_GetGamepadNameForID(id);
@@ -6778,7 +6960,36 @@ index 08a969e6..0317dfd7 100644
 +                     event.gaxis.value);
 +        }
 +    }
-+    return !ignore;
++    return !ignore || Input::g_user_plays;
++}
++
++// A handheld has no key to close a game that fills the screen: View and Menu (touchpad and options)
++// held together for two seconds do.
++static void QuitWhenHeld(const SDL_GamepadButtonEvent& event) {
++    static bool view{}, menu{};
++    static std::atomic<u32> turn{};
++    if (event.button == SDL_GAMEPAD_BUTTON_BACK || event.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
++        view = event.down;
++    } else if (event.button == SDL_GAMEPAD_BUTTON_START) {
++        menu = event.down;
++    } else {
++        return;
++    }
++    const u32 mine = ++turn;
++    if (view && menu) {
++        SDL_AddTimer(
++            2000,
++            [](void* began, SDL_TimerID, u32) -> u32 {
++                if (turn == static_cast<u32>(reinterpret_cast<uintptr_t>(began))) {
++                    LOG_WARNING(Input, "[user] closes the game");
++                    SDL_Event quit{};
++                    quit.type = SDL_EVENT_QUIT;
++                    SDL_PushEvent(&quit);
++                }
++                return 0;
++            },
++            reinterpret_cast<void*>(static_cast<uintptr_t>(mine)));
++    }
 +}
 +
  void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
@@ -6788,7 +6999,7 @@ index 08a969e6..0317dfd7 100644
      using Libraries::Pad::OrbisPadButtonDataOffset;
  
      // get the event's id, if it's keyup or keydown
-@@ -413,7 +478,78 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
+@@ -413,7 +534,84 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
      }
  }
  
@@ -6863,6 +7074,12 @@ index 08a969e6..0317dfd7 100644
  void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
 +    if (!NoteInput(*event)) {
 +        return;
++    }
++    if (MeansToPlay(*event)) {
++        controllers.MakeFirst(event->gdevice.which); // the gamepad in use is the first player's
++    }
++    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
++        QuitWhenHeld(event->gbutton);
 +    }
      bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
                        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
@@ -26584,7 +26801,7 @@ index b8f5f9f1..acd94519 100644
      SetObjectName(device, handle, debug_name);
  }
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index 0a9b41fe..98afd660 100644
+index 0a9b41fe..ef35959a 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
 @@ -17,6 +17,7 @@
@@ -26595,7 +26812,18 @@ index 0a9b41fe..98afd660 100644
  #include "video_core/buffer_cache/buffer.h"
  #include "video_core/renderdoc.h"
  #include "video_core/renderer_vulkan/vk_platform.h"
-@@ -530,8 +531,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+@@ -480,6 +481,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+ 
+     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
+     fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
++    // SHADPS4_FSR=0|1: overrides the settings, with sharpening.
++    if (const char* fsr = std::getenv("SHADPS4_FSR"); fsr && *fsr) {
++        fsr_settings.enable = fsr_settings.use_rcas = std::atoi(fsr) != 0;
++    }
+     fsr_settings.rcas_attenuation =
+         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+ 
+@@ -530,8 +535,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
      }
  
      const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -26605,7 +26833,7 @@ index 0a9b41fe..98afd660 100644
          .imageType = vk::ImageType::e2D,
          .format = format,
          .extent = {width, height, 1},
-@@ -657,12 +658,199 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
+@@ -657,12 +662,199 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
      return {};
  }
  
@@ -26806,7 +27034,7 @@ index 0a9b41fe..98afd660 100644
      Frame* frame = GetRenderFrame();
  
      const auto frame_subresources = vk::ImageSubresourceRange{
-@@ -693,6 +881,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -693,6 +885,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
  
      VideoCore::ImageViewInfo view_info{};
      view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
@@ -26816,7 +27044,7 @@ index 0a9b41fe..98afd660 100644
      // Exclude alpha from output frame to avoid blending with UI.
      view_info.mapping.a = AmdGpu::CompSwizzle::One;
  
-@@ -701,16 +892,34 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -701,16 +896,34 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
      const vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
      expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
  
@@ -26853,7 +27081,7 @@ index 0a9b41fe..98afd660 100644
              image_size.width, image_size.height, view_info.format, hdr_encoded);
          const vk::BufferImageCopy copy_region = {
              .bufferOffset = 0,
-@@ -742,13 +951,17 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -742,13 +955,17 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
      pp_settings.srgb_input =
          attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
      pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);

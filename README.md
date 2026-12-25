@@ -56,8 +56,12 @@ scripts/build-guestcpu.sh           # JIT for what is not recompiled
 scripts/build-turnip.sh             # private copy of the Turnip driver (optional)
 scripts/install-game.sh my-dump.pkg /path/to/Games/CUSAxxxxx
 recompiler/laptop-inner.sh          # on the PC, see recompiler/README.md
-scripts/tlou2-play                  # starts the game
+scripts/tlou2-prepare <pkg|folder>   # unpacks and checks your copy (called by the launcher)
+scripts/tlou2-play                  # starts the game (called by the launcher)
 ```
+
+In the game: hold View and Menu together for two seconds to close it. The gamepad you use is the first
+player's; with several connected, press a button on the one you want.
 
 Tests and builds run with memory caps (`scripts/safe-run.sh`, `scripts/safe-build.sh`), so that a
 failure cannot take the whole handheld down.
