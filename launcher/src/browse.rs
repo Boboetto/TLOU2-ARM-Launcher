@@ -25,8 +25,8 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn new(home: &Path, italian: bool) -> Self {
-        let mut places = vec![(if italian { "Cartella personale" } else { "Home folder" }.to_string(), home.to_path_buf())];
+    pub fn new(home: &Path, home_name: &str) -> Self {
+        let mut places = vec![(home_name.to_string(), home.to_path_buf())];
         for d in ["Scaricati", "Downloads", "Games"] {
             if home.join(d).is_dir() {
                 places.push((d.to_string(), home.join(d)));

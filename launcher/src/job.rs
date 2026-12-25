@@ -66,6 +66,18 @@ pub fn available(name: &str) -> bool {
     find(name).is_some()
 }
 
+/// For a script that answers at once: the words after DONE, or those after ERROR.
+pub fn once(name: &str, arg: &str) -> Result<String, String> {
+    let exe = find(name).ok_or_else(|| format!("{name}: ?"))?;
+    let out = Command::new(&exe).arg(arg).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let last = text.lines().last().unwrap_or("").trim();
+    match last.strip_prefix("DONE") {
+        Some(rest) => Ok(rest.trim().to_string()),
+        None => Err(last.strip_prefix("ERROR").unwrap_or(last).trim().to_string()),
+    }
+}
+
 impl Job {
     pub fn start(name: &str, args: &[&Path], state: &Path) -> Result<Self, String> {
         let exe = find(name).ok_or_else(|| format!("{name}: ?"))?;

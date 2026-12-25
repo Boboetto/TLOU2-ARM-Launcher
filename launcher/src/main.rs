@@ -6,6 +6,7 @@ mod config;
 mod game;
 mod gfx;
 mod job;
+mod lang;
 mod platform;
 
 use audio::{Audio, Sound};
@@ -54,6 +55,7 @@ enum Screen {
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     Play,
+    Steam(bool),
     Prepare,
     PrepareAnyway,
     Choose,
@@ -101,6 +103,7 @@ struct App {
     hits: Vec<([f32; 4], Hit)>,
     pads: Pads,
     quit: bool,
+    in_steam: bool,
 }
 
 fn bytes(n: u64) -> String {
@@ -113,16 +116,8 @@ fn bytes(n: u64) -> String {
 }
 
 impl App {
-    fn it(&self) -> bool {
-        self.settings.language == "it"
-    }
-
     fn tr(&self, it: &'static str, en: &'static str) -> &'static str {
-        if self.it() {
-            it
-        } else {
-            en
-        }
+        lang::tr(&self.settings.language, it, en)
     }
 
     fn short(&self, p: &Path) -> String {
@@ -182,7 +177,7 @@ impl App {
     fn count(&self) -> usize {
         match self.screen {
             Screen::Browse => self.browser.as_ref().map_or(0, |b| b.entries.len()),
-            Screen::Settings => 5,
+            Screen::Settings => 6,
             // With two disks the first row chooses where to install.
             Screen::Check => 2 + (self.places.len() > 1) as usize,
             _ => self.items().len(),
@@ -232,7 +227,7 @@ impl App {
             Act::Quit => self.quit = true,
             Act::Settings => self.go(Screen::Settings),
             Act::Choose => {
-                self.browser = Some(Browser::new(&self.paths.home, self.it()));
+                self.browser = Some(Browser::new(&self.paths.home, self.tr("Cartella personale", "Home folder")));
                 self.go(Screen::Browse);
             }
             Act::Stop => {
@@ -244,8 +239,47 @@ impl App {
             }
             Act::Prepare | Act::PrepareAnyway => return self.prepare(a == Act::PrepareAnyway),
             Act::Play => return self.play(),
+            Act::Steam(yes) => {
+                self.dialog = None;
+                self.state.asked_steam = true;
+                self.save();
+                if yes {
+                    return self.steam(true);
+                }
+            }
         }
         Sound::Accept
+    }
+
+    /// Asked at the first start only, and not when the game is there already.
+    fn ask_steam(&mut self) {
+        if self.state.asked_steam || self.in_steam || !job::available("tlou2-steam") {
+            return;
+        }
+        let title = self.tr("Aggiungere il gioco a Steam?", "Add the game to Steam?");
+        let text = self.tr("Così lo trovi anche in modalità gioco. Lo chiedo solo ora: poi si fa dalle impostazioni.", "Then you find it in game mode too. Asked only once: later it is in the settings.");
+        let options = vec![(self.tr("Aggiungi", "Add").to_string(), Act::Steam(true)), (self.tr("Non ora", "Not now").to_string(), Act::Steam(false))];
+        self.ask(title, text, options);
+    }
+
+    fn steam(&mut self, add: bool) -> Sound {
+        if self.missing("tlou2-steam") {
+            return Sound::Wrong;
+        }
+        match job::once("tlou2-steam", if add { "add" } else { "remove" }) {
+            Ok(answer) => {
+                self.in_steam = add;
+                if add {
+                    let later = self.tr("Lo trovi tra i giochi non Steam al prossimo avvio di Steam.", "It is among the non-Steam games the next time Steam starts.");
+                    self.tell(self.tr("Aggiunto a Steam", "Added to Steam"), if answer == "later" { later } else { "" });
+                }
+                Sound::Accept
+            }
+            Err(e) => {
+                self.tell("Steam", &lang::script(&self.settings.language, &e));
+                Sound::Wrong
+            }
+        }
     }
 
     fn prepare(&mut self, anyway: bool) -> Sound {
@@ -339,7 +373,8 @@ impl App {
             1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), config::HEIGHTS.len())],
             2 => s.fps = config::FPS[step(at(config::FPS.iter().position(|v| *v == s.fps)), 2)],
             3 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
-            _ => self.state.sound = !self.state.sound,
+            4 => self.state.sound = !self.state.sound,
+            _ => return Some(self.steam(!self.in_steam)),
         }
         self.save();
         Some(Sound::Move(row + 1))
@@ -527,6 +562,7 @@ impl App {
                 };
                 let name = if playing { "tlou2-play" } else { "tlou2-prepare" };
                 let log = self.paths.state.join(format!("{name}.log"));
+                let e = lang::script(&self.settings.language, &e);
                 let text = format!("{e}\n{} {}", self.tr("Dettagli in", "Details in"), self.short(&log));
                 self.tell(title, &text);
                 Some(Sound::Wrong)
@@ -603,7 +639,7 @@ impl App {
 
     fn heading(&self, g: &mut Gfx, text: &str) {
         let a = self.arrive(0);
-        g.text(Font::Title, 118.0, 3.0, X, 210.0, 1.0, alpha(BONE, a), text);
+        g.text(Font::Title, 118.0, 3.0, X, 210.0, 1.0, alpha(BONE, a), &text.to_uppercase());
     }
 
     /// Menu line with the brush stroke behind it when chosen.
@@ -819,6 +855,7 @@ impl App {
                 Some(j) => (j.text.clone(), j.left(), j.stopping()),
                 None => (String::new(), None, false),
             };
+            let text = lang::script(&self.settings.language, &text);
             let text = if stopping {
                 self.tr("Mi fermo e salvo il punto raggiunto", "Stopping and saving where we are").to_string()
             } else if text.is_empty() {
@@ -849,8 +886,7 @@ impl App {
     fn draw_settings(&mut self, g: &mut Gfx) {
         self.heading(g, self.tr("Impostazioni", "Settings"));
         let s = self.settings.clone();
-        let it = self.it();
-        let lang = config::LANGUAGES.iter().find(|l| l.0 == s.language).map_or(s.language.as_str(), |l| if it { l.1 } else { l.2 });
+        let lang = config::LANGUAGES.iter().find(|l| l.0 == s.language).map_or(s.language.as_str(), |l| l.1);
         let power = match s.power.as_str() {
             "powersave" => self.tr("Risparmio", "Power saving"),
             "balanced" => self.tr("Bilanciato", "Balanced"),
@@ -858,18 +894,20 @@ impl App {
             o => o,
         };
         let sound = if self.state.sound { self.tr("Accesi", "On") } else { self.tr("Spenti", "Off") };
+        let steam = if self.in_steam { self.tr("Aggiunto", "Added") } else { self.tr("Aggiungi", "Add") };
         let rows = [
-            (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game. These menus are in Italian or English.")),
+            (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game and of these menus.")),
             (self.tr("Altezza della scena", "Scene height"), s.height.to_string(), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
             (self.tr("Limite fps", "Fps limit"), s.fps.to_string(), self.tr("Ancora da collegare: per ora il gioco va più veloce che può.", "Not connected yet: for now the game runs as fast as it can.")),
             (self.tr("Profilo energia", "Power profile"), power.to_string(), self.tr("Vale solo durante il gioco. Alla chiusura torna quello di prima.", "Only while playing. The previous one comes back afterwards.")),
             (self.tr("Suoni del launcher", "Launcher sounds"), sound.to_string(), self.tr("Le corde e la pioggia di questi menu.", "The strings and the rain of these menus.")),
+            ("Steam", steam.to_string(), self.tr("Per trovarlo anche in modalità gioco.", "To find it in game mode too.")),
         ];
         for (i, (label, value, _)) in rows.iter().enumerate() {
-            self.dial(g, i, 350.0 + i as f32 * 96.0, self.arrive(i + 1), label, value, "", false);
+            self.dial(g, i, 330.0 + i as f32 * 86.0, self.arrive(i + 1), label, value, "", false);
         }
-        let a = self.arrive(6) * ease(self.on_choice / 0.25);
-        g.text(Font::Body, 34.0, 0.0, X, 880.0, 0.0, alpha(ASH, a), rows[self.sel.min(4)].2);
+        let a = self.arrive(7) * ease(self.on_choice / 0.25);
+        g.text(Font::Body, 34.0, 0.0, X, 880.0, 0.0, alpha(ASH, a), rows[self.sel.min(5)].2);
         self.hints(g, None, Some(self.tr("Indietro", "Back")));
     }
 
@@ -878,7 +916,7 @@ impl App {
         let Some(j) = &self.job else { return };
         let (text, part) = (j.text.clone(), j.part as f32);
         let a = ease((self.on_screen - 3.6) / 1.0);
-        let text = if text.is_empty() { self.tr("Avvio", "Starting").to_string() } else { text };
+        let text = if text.is_empty() { self.tr("Avvio", "Starting").to_string() } else { lang::script(&self.settings.language, &text) };
         let w = g.width(Font::Body, 32.0, 0.0, &text);
         let pulse = 0.65 + 0.35 * (self.on_screen * 1.7).sin();
         g.text(Font::Body, 32.0, 0.0, (W - w) / 2.0, 900.0, 0.0, alpha(ASH, a * pulse), &text);
@@ -1058,7 +1096,10 @@ fn run() -> Result<(), String> {
         hits: vec![],
         pads: Pads::default(),
         quit: false,
+        in_steam: false,
     };
+    app.in_steam = game::in_steam(&app.paths.home);
+    app.ask_steam();
     let mut script = Script::new();
     let mut sound = None;
     while show(&mut app, &mut script, sound.take())? {

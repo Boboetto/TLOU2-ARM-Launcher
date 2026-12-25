@@ -158,6 +158,15 @@ pub fn memory() -> (u64, u64) {
     (get("MemTotal:").unwrap_or(0), get("SwapTotal:").unwrap_or(0))
 }
 
+/// Whether Steam's list of other games has this launcher.
+pub fn in_steam(home: &Path) -> bool {
+    std::fs::read_dir(home.join(".local/share/Steam/userdata")).into_iter().flatten().flatten().any(|user| {
+        let list = std::fs::read(user.path().join("config/shortcuts.vdf")).unwrap_or_default();
+        list.windows(ID.len()).any(|w| w == ID)
+    })
+}
+const ID: &[u8] = b"io.github.Boboetto.TLOU2ARM";
+
 #[cfg(test)]
 mod tests {
     use super::*;

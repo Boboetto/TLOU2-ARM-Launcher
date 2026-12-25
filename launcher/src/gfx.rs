@@ -53,8 +53,8 @@ pub struct Gfx {
     pub has_face: bool,
     has_city: bool,
     target: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
-    fonts: [fontdue::Font; 3],
-    glyphs: HashMap<(Font, char, u32), Glyph>,
+    fonts: [fontdue::Font; 6],
+    glyphs: HashMap<(usize, char, u32), Glyph>,
     pen: (i32, i32, i32),
     verts: Vec<f32>,
     size: (i32, i32),
@@ -142,6 +142,10 @@ impl Gfx {
             font(include_bytes!("../assets/fonts/BebasNeue-Regular.ttf"))?,
             font(include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf"))?,
             font(include_bytes!("../assets/fonts/BarlowCondensed-Medium.ttf"))?,
+            // The same three for letters that those lack: Russian.
+            font(include_bytes!("../assets/fonts/Oswald.ttf"))?,
+            font(include_bytes!("../assets/fonts/FiraSansCondensed-SemiBold.ttf"))?,
+            font(include_bytes!("../assets/fonts/FiraSansCondensed-Medium.ttf"))?,
         ];
         let (face, has_face) = picture(&gl, &art.join("banner.jpg"))?;
         let (city, has_city) = picture(&gl, &art.join("skyline.jpg"))?;
@@ -353,12 +357,18 @@ impl Gfx {
         self.quad(r, [80.0 / 738.0, 104.0 / 414.0, 197.0 / 738.0, 332.0 / 414.0], c, [7.0, 0.0, 0.0, 0.0]);
     }
 
-    fn glyph(&mut self, font: Font, ch: char, px: f32) -> Glyph {
+    /// The font for the whole text: one missing letter is enough to take the second one.
+    fn face_for(&self, font: Font, s: &str) -> usize {
+        let lacks = |c: char| !c.is_whitespace() && self.fonts[font as usize].lookup_glyph_index(c) == 0;
+        font as usize + if s.chars().any(lacks) { 3 } else { 0 }
+    }
+
+    fn glyph(&mut self, font: usize, ch: char, px: f32) -> Glyph {
         let key = (font, ch, (px * 4.0) as u32);
         if let Some(g) = self.glyphs.get(&key) {
             return *g;
         }
-        let (m, bits) = self.fonts[font as usize].rasterize(ch, px);
+        let (m, bits) = self.fonts[font].rasterize(ch, px);
         let (w, h) = (m.width as i32, m.height as i32);
         if self.pen.0 + w + 1 > ATLAS {
             self.pen = (1, self.pen.1 + self.pen.2 + 1, 0);
@@ -400,7 +410,8 @@ impl Gfx {
 
     pub fn width(&mut self, font: Font, size: f32, track: f32, s: &str) -> f32 {
         let px = size * self.scale;
-        let w: f32 = s.chars().map(|c| self.fonts[font as usize].metrics(c, px).advance_width / self.scale + track).sum();
+        let font = self.face_for(font, s);
+        let w: f32 = s.chars().map(|c| self.fonts[font].metrics(c, px).advance_width / self.scale + track).sum();
         (w - track).max(0.0)
     }
 
@@ -411,6 +422,7 @@ impl Gfx {
         let mut pen = self.origin.0 + x * self.scale;
         let base = (self.origin.1 + y * self.scale).round();
         let mode = if worn > 0.0 { 2.0 } else { 1.0 };
+        let font = self.face_for(font, s);
         for ch in s.chars() {
             let g = self.glyph(font, ch, px);
             if g.size[0] > 0.0 {

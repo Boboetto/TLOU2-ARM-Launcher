@@ -85,21 +85,23 @@ impl Settings {
 pub const HEIGHTS: [i64; 4] = [540, 720, 900, 1080];
 pub const FPS: [i64; 2] = [30, 60];
 pub const POWER: [&str; 3] = ["powersave", "balanced", "performance"];
-pub const LANGUAGES: [(&str, &str, &str); 8] = [
-    ("it", "Italiano", "Italiano"),
-    ("en", "English", "English"),
-    ("fr", "Français", "Français"),
-    ("de", "Deutsch", "Deutsch"),
-    ("es", "Español", "Español"),
-    ("pt", "Português", "Português"),
-    ("pl", "Polski", "Polski"),
-    ("ru", "Russo", "Russian"),
+pub const LANGUAGES: [(&str, &str); 8] = [
+    ("it", "Italiano"),
+    ("en", "English"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("pt", "Português"),
+    ("pl", "Polski"),
+    ("ru", "Русский"),
 ];
 
 pub struct State {
     pub source: Option<PathBuf>,
     pub prepared: bool,
     pub sound: bool,
+    /// The question about Steam comes once.
+    pub asked_steam: bool,
 }
 
 impl State {
@@ -109,11 +111,12 @@ impl State {
             source: m.get("source").and_then(Value::as_str).map(PathBuf::from),
             prepared: m.get("prepared").and_then(Value::as_bool).unwrap_or(false),
             sound: m.get("sound").and_then(Value::as_bool).unwrap_or(true),
+            asked_steam: m.get("asked_steam").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
     pub fn save(&self, p: &Path) -> std::io::Result<()> {
         let source = self.source.as_ref().map(|s| s.to_string_lossy());
-        save(&p.join("launcher.json"), &json!({"source": source, "prepared": self.prepared, "sound": self.sound}))
+        save(&p.join("launcher.json"), &json!({"source": source, "prepared": self.prepared, "sound": self.sound, "asked_steam": self.asked_steam}))
     }
 }
