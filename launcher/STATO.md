@@ -39,15 +39,24 @@ tocco simulato, crash durante il gioco, sessione KDE Wayland virtuale. Binario a
   `TLOU2_LAUNCHER_WINDOW=1` per averlo in finestra.
 - Immagini dell'utente: `~/.local/share/tlou2-arm/art/banner.jpg` (738x414) e `skyline.jpg` (399x501). Mai nel repo.
 
+## Flatpak
+- `launcher/flatpak/build.sh <versione>` → `launcher/dist/TLOU2-ARM-<versione>.flatpak` (serve solo `flatpak`, non `flatpak-builder`).
+- Contiene solo il launcher. `tlou2-play` e `tlou2-prepare` nel Flatpak sono ponti (`on-host.sh`) verso gli script veri, fuori dalla
+  sandbox: driver proprio, limite di memoria di systemd e profili energia lì dentro non funzionano. Cartella degli script: una riga in
+  `~/.config/tlou2-arm/scripts`, altrimenti `~/TLOU2-ARM/TLOU2-ARM-Launcher/scripts`.
+- `powerprofilesctl` nel Flatpak traduce per `armada-power`.
+- Stato e registri: `~/.var/app/io.github.Boboetto.TLOU2ARM/.local/state/tlou2-arm/`.
+
 ## Manca
-- Voce nel menu di KDE / modalità gioco, icona, installazione sulla RP6.
-- `tlou2-prepare` e `tlou2-play` veri.
+- La ricompilazione del codice del gioco sulla console: per ora `tlou2-prepare` estrae il PKG e controlla, la libreria si crea su un PC.
+- Il limite fps non è collegato.
+- `heat.py` alterna Eco e Bilanciato per la temperatura: "prestazioni" vale solo fino al suo primo intervento.
 
 ## Dubbi
-1. Quali codici di lingua accetta il gioco? Ora: it en fr de es pt pl ru.
-2. Su ArmadaOS c'è `powerprofilesctl`? Se manca, il profilo energia viene ignorato.
-3. Quanto spazio serve davvero oltre al gioco? Ora il launcher chiede 4 GB in più.
-4. Serve anche il PKG dell'aggiornamento? Ora viene rifiutato.
+1. Quanto spazio serve davvero oltre al gioco? Ora il launcher chiede 4 GB in più.
+2. Serve anche il PKG dell'aggiornamento? Ora viene rifiutato.
 
 ## Risolti
 - Nativo o shadPS4: gioco ricompilato ARM64 (`librx_game.so`) dentro shadPS4 ARM64 nativo. Confermato da chi lavora sulla RP6.
+- Lingue: `tlou2-play` traduce it en fr de es pt pl ru nei codici della PS4.
+- Su ArmadaOS `powerprofilesctl` manca: c'è `armada-power`.

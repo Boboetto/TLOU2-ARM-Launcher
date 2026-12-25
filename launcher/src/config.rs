@@ -82,7 +82,7 @@ impl Settings {
     }
 }
 
-pub const HEIGHTS: [i64; 3] = [720, 900, 1080];
+pub const HEIGHTS: [i64; 4] = [540, 720, 900, 1080];
 pub const FPS: [i64; 2] = [30, 60];
 pub const POWER: [&str; 3] = ["powersave", "balanced", "performance"];
 pub const LANGUAGES: [(&str, &str, &str); 8] = [

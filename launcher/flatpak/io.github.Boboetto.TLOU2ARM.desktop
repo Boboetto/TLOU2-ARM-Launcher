@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TLOU2 ARM
+Comment=Launcher for your own copy of the game
+Comment[it]=Launcher per la tua copia del gioco
+Exec=tlou2-arm-launcher
+Icon=io.github.Boboetto.TLOU2ARM
+Categories=Game;
+Terminal=false

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# ArmadaOS has armada-power instead of power-profiles-daemon: same words for the launcher.
+case "$1" in
+  get) p=$(flatpak-spawn --host armada-power profile) || exit 1
+       case "$p" in *[Ee]co*) echo power-saver ;; *[Bb]alanced*) echo balanced ;; *[Pp]erf*) echo performance ;; *) exit 1 ;; esac ;;
+  set) case "$2" in power-saver) p=eco ;; balanced|performance) p=$2 ;; *) exit 1 ;; esac
+       exec flatpak-spawn --host armada-power profile "$p" ;;
+  *) exit 1 ;;
+esac

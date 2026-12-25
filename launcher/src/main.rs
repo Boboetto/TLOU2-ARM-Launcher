@@ -336,7 +336,7 @@ impl App {
         let at = |i: Option<usize>| i.unwrap_or(0);
         match row {
             0 => s.language = config::LANGUAGES[step(at(config::LANGUAGES.iter().position(|l| l.0 == s.language)), config::LANGUAGES.len())].0.into(),
-            1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), 3)],
+            1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), config::HEIGHTS.len())],
             2 => s.fps = config::FPS[step(at(config::FPS.iter().position(|v| *v == s.fps)), 2)],
             3 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
             _ => self.state.sound = !self.state.sound,
@@ -713,7 +713,7 @@ impl App {
                 self.option(g, i, on, X, y, 176.0, a, &text);
                 let s = &self.settings;
                 let line = if self.state.prepared {
-                    format!("{}p   {} fps", s.height, s.fps)
+                    format!("{}p   {}", s.height, self.tr("Per uscire dal gioco: View + Menu per 2 secondi", "To leave the game: hold View + Menu for 2 seconds"))
                 } else if self.state.source.is_some() {
                     self.tr("La preparazione riprende da dove era rimasta", "The preparation resumes where it was").into()
                 } else {
@@ -860,8 +860,8 @@ impl App {
         let sound = if self.state.sound { self.tr("Accesi", "On") } else { self.tr("Spenti", "Off") };
         let rows = [
             (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game. These menus are in Italian or English.")),
-            (self.tr("Altezza della scena", "Scene height"), s.height.to_string(), self.tr("Quante righe disegna il gioco. Meno righe, più fluidità.", "How many lines the game draws. Fewer lines, smoother play.")),
-            (self.tr("Limite fps", "Fps limit"), s.fps.to_string(), self.tr("30 è stabile e consuma meno. 60 solo se la scena è leggera.", "30 is steady and uses less power. 60 only when the scene is light.")),
+            (self.tr("Altezza della scena", "Scene height"), s.height.to_string(), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
+            (self.tr("Limite fps", "Fps limit"), s.fps.to_string(), self.tr("Ancora da collegare: per ora il gioco va più veloce che può.", "Not connected yet: for now the game runs as fast as it can.")),
             (self.tr("Profilo energia", "Power profile"), power.to_string(), self.tr("Vale solo durante il gioco. Alla chiusura torna quello di prima.", "Only while playing. The previous one comes back afterwards.")),
             (self.tr("Suoni del launcher", "Launcher sounds"), sound.to_string(), self.tr("Le corde e la pioggia di questi menu.", "The strings and the rain of these menus.")),
         ];
