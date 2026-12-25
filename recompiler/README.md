@@ -7,8 +7,14 @@ uses [Zydis](https://github.com/zyantific/zydis) to decode instructions.
 Nothing the recompiler produces may be shared: it is the game's code in another form. This folder
 only holds the tools.
 
+`recompile.sh <folder of your game> <output folder>` does all of it: `librx_game.so` and `libs/`. It works
+on the console itself (in a container, see `scripts/tlou2-prepare`) or on a PC with an ARM64 sysroot.
+
 | File | What it does |
 |---|---|
+| `recompile.sh` | from your copy to the finished libraries; stopped half way it goes on from there |
+| `unself.py` | the ELF inside `eboot.bin` or a `.prx` of a dumped copy |
+| `x87diff.cpp` | compares translated functions of the C library with the original x86 code, on a PC, with random numbers |
 | `tool/` | `rx_hot <game.elf> all <output> <bytes per file>` writes `Part*.cpp` with one function per function of the game |
 | `laptop-inner.sh` | translates and compiles the whole executable (about 550 files, `librx_hot.so`) |
 | `mod-inner.sh` | the same for a library of the game (`libc`, `libSceFios2`) |
@@ -24,4 +30,5 @@ only holds the tools.
 
 Scalar loads and stores outside the stack are acquire/release, to keep the memory order of x86. The few
 that cross 16 bytes raise SIGBUS once; `cpu/guest_cpu_fex.cpp` then makes them plain ones.
-About 150 of the game's functions (x87 `long double`, `setjmp`, exceptions) still run in the JIT.
+The x87 stack (`long double`) is done in software with 80-bit numbers (`tool/include/rx/X87.hpp`). `setjmp`, C++
+exceptions, `fxsave`/`fxrstor` and `fxtract` (12 functions of the C library) still run in the JIT.

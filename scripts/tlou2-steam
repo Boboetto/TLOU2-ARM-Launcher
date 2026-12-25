@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""tlou2-steam add|remove: the launcher among the non-Steam games, so that game mode shows it. Prints DONE, DONE later (Steam
+was closed: it sees it at its next start) or ERROR <text>. The old list stays next to the new one as shortcuts.vdf.before-tlou2."""
+import binascii, os, shutil, struct, subprocess, sys, urllib.parse
+from pathlib import Path
+
+ID, NAME = "io.github.Boboetto.TLOU2ARM", "The Last of Us Part II"
+STEAM = Path(os.environ.get("TLOU2_STEAM_DIR", Path.home() / ".local/share/Steam"))
+SHARE = Path.home() / ".local/share"
+
+
+def fail(text):
+    print("ERROR", text)
+    sys.exit(1)
+
+
+def read(d, i):
+    """One level of Steam's binary format: [type, key, value], up to its closing 8."""
+    out = []
+    while d[i] != 8:
+        kind = d[i]
+        end = d.index(b"\0", i + 1)
+        key, i = d[i + 1:end], end + 1
+        if kind == 0:
+            value, i = read(d, i)
+        elif kind == 1:
+            end = d.index(b"\0", i)
+            value, i = d[i:end], end + 1
+        elif kind == 2:
+            value, i = d[i:i + 4], i + 4
+        else:
+            raise ValueError(kind)
+        out.append([kind, key, value])
+    return out, i + 1
+
+
+def write(level):
+    out = b""
+    for kind, key, value in level:
+        out += bytes([kind]) + key + b"\0" + (write(value) if kind == 0 else value + b"\0" if kind == 1 else value)
+    return out + b"\x08"
+
+
+def mine(entry):
+    return any(kind == 1 and ID.encode() in value for kind, _, value in entry[2])
+
+
+def entry():
+    exe = '"flatpak"'
+    appid = binascii.crc32((exe + NAME).encode()) | 0x80000000
+    icon = next(iter(sorted(SHARE.glob(f"flatpak/exports/share/icons/hicolor/*/apps/{ID}.*"))), "")
+    text = lambda k, v: [1, k.encode(), str(v).encode()]
+    num = lambda k, v: [2, k.encode(), struct.pack("<I", v)]
+    return appid, [
+        num("appid", appid), text("AppName", NAME), text("Exe", exe), text("StartDir", "/usr/bin"), text("icon", icon),
+        text("ShortcutPath", ""), text("LaunchOptions", f"run {ID}"), num("IsHidden", 0), num("AllowDesktopConfig", 1),
+        num("AllowOverlay", 1), num("OpenVR", 0), num("Devkit", 0), text("DevkitGameID", ""), num("DevkitOverrideAppID", 0),
+        num("LastPlayTime", 0), text("FlatpakAppID", ""), text("sortas", ""), [0, b"tags", []]]
+
+
+def change(config, add):
+    path = config / "shortcuts.vdf"
+    old = path.read_bytes() if path.exists() else write([[0, b"shortcuts", []]])
+    tree, _ = read(old, 0)
+    # A list that does not come out the same after reading and writing is not one to touch.
+    if write(tree) != old or len(tree) != 1 or tree[0][1].lower() != b"shortcuts":
+        fail("shortcuts.vdf ?")
+    games = [g for g in tree[0][2] if not mine(g)]
+    if add:
+        appid, new = entry()
+        games.append([0, b"", new])
+        for source, target in (("banner.jpg", f"{appid}.jpg"), ("skyline.jpg", f"{appid}_hero.jpg"), ("cover.jpg", f"{appid}p.jpg")):
+            picture = SHARE / "tlou2-arm/art" / source
+            if picture.is_file() and not (config / "grid" / target).exists():
+                (config / "grid").mkdir(exist_ok=True)
+                shutil.copyfile(picture, config / "grid" / target)
+    for n, g in enumerate(games):
+        g[1] = str(n).encode()
+    tree[0][2] = games
+    if path.exists():
+        shutil.copy2(path, config / "shortcuts.vdf.before-tlou2")
+    new_file = config / "shortcuts.vdf.tlou2-new"
+    new_file.write_bytes(write(tree))
+    os.replace(new_file, path)
+
+
+add = sys.argv[1:] == ["add"]
+if not add and sys.argv[1:] != ["remove"]:
+    sys.exit(__doc__)
+running = "TLOU2_STEAM_DIR" not in os.environ and subprocess.run(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL).returncode == 0
+if running:
+    # An open Steam writes its own list when it closes: it has to add the game itself.
+    desktop = SHARE / f"flatpak/exports/share/applications/{ID}.desktop"
+    if not add or not desktop.exists():
+        fail("Steam è aperto: chiudilo e riprova.")
+    subprocess.Popen(["steam", "steam://addnonsteamgame/" + urllib.parse.quote(str(desktop), safe="")],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print("DONE")
+    sys.exit()
+configs = [p for p in STEAM.glob("userdata/*/config") if p.parent.name.isdigit() and p.parent.name != "0"]
+if not configs:
+    fail("Non trovo Steam su questa console.")
+for c in configs:
+    change(c, add)
+print("DONE later")

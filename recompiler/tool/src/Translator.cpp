@@ -1074,8 +1074,141 @@ private:
         }
     }
 
+    // The x87 stack (rx/X87.hpp). Visible operands: a stack register, two of them (target first), or memory.
+    bool EmitX87(const Decoded& decoded) {
+        const auto mnemonic = decoded.instruction.mnemonic;
+        const ZydisDecodedOperand* memory = nullptr;
+        int st[2] = {-1, -1};
+        for (unsigned index = 0; index < decoded.Visible(); ++index) {
+            const auto& operand = decoded.Op(index);
+            if (IsMemory(operand)) memory = &operand;
+            else if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER && operand.reg.value >= ZYDIS_REGISTER_ST0 && operand.reg.value <= ZYDIS_REGISTER_ST7 && index < 2)
+                st[index] = operand.reg.value - ZYDIS_REGISTER_ST0;
+            else return false;
+        }
+        const unsigned size = memory ? memory->size : 0;
+        const int last = st[1] >= 0 ? st[1] : st[0]; // the register that is not the implied st0
+        const auto run = [&](const std::string& text) {
+            out_ << "    {\n";
+            if (memory) Line(std::format("const std::uint64_t ea = {};", EffectiveAddress(decoded, *memory)));
+            Line(text);
+            out_ << "    }\n";
+            return true;
+        };
+        const auto number = [&](bool integer) -> std::string {
+            if (integer) return std::format("rx::x87::LoadInt<std::int{}_t>(ea)", size);
+            return size == 32 ? "rx::x87::Load32(ea)" : size == 64 ? "rx::x87::Load64(ea)" : "";
+        };
+        const auto math = [&](char op, bool reverse, bool pop, bool integer = false) {
+            std::string a, b;
+            int target = 0;
+            if (memory) {
+                a = "rx::x87::Get(ctx, 0)";
+                b = number(integer);
+                if (b.empty()) return false;
+            } else {
+                target = st[0] >= 0 ? st[0] : 1;
+                a = std::format("rx::x87::Get(ctx, {})", target);
+                b = std::format("rx::x87::Get(ctx, {})", st[1] >= 0 ? st[1] : 0);
+            }
+            if (reverse) std::swap(a, b);
+            return run(std::format("rx::x87::Set(ctx, {}, {} {} {});{}", target, a, op, b, pop ? " rx::x87::Pop(ctx);" : ""));
+        };
+        const auto compare = [&](unsigned pops, bool flags, bool integer = false) {
+            const std::string other = memory ? number(integer) : std::format("rx::x87::Get(ctx, {})", last >= 0 ? last : 1);
+            if (other.empty()) return false;
+            std::string text = std::format("rx::x87::Compare{}, rx::x87::Get(ctx, 0), {});", flags ? "Flags(flags" : "(ctx", other);
+            for (unsigned n = 0; n < pops; ++n) text += " rx::x87::Pop(ctx);";
+            return run(text);
+        };
+        const auto constant = [&](std::string_view top, std::string_view mantissa) {
+            return run(std::format("rx::x87::Push(ctx, rx::x87::FromParts({}ull, {}));", mantissa, top));
+        };
+        const auto choose = [&](std::string_view condition) {
+            return run(std::format("if ({}) rx::x87::CopyFrom(ctx, {});", condition, last));
+        };
+        const auto store = [&](bool pop) {
+            const std::string tail = pop ? " rx::x87::Pop(ctx);" : "";
+            if (!memory) return run(std::format("rx::x87::CopyTo(ctx, {});{}", last, tail));
+            if (size != 32 && size != 64 && size != 80) return false;
+            return run(std::format("rx::x87::Store{}(ctx, ea);{}", size, tail));
+        };
+        const auto whole = [&](bool pop, std::string_view mode) {
+            return run(std::format("rx::x87::StoreInt<std::int{}_t>(ctx, ea, {});{}", size, mode, pop ? " rx::x87::Pop(ctx);" : ""));
+        };
+        switch (mnemonic) {
+        case ZYDIS_MNEMONIC_FLD:
+            if (!memory) return run(std::format("rx::x87::PushCopy(ctx, {});", last));
+            if (size == 80) return run("rx::x87::PushLoad80(ctx, ea);");
+            return !number(false).empty() && run(std::format("rx::x87::Push(ctx, {});", number(false)));
+        case ZYDIS_MNEMONIC_FILD: return run(std::format("rx::x87::Push(ctx, {});", number(true)));
+        case ZYDIS_MNEMONIC_FST: return store(false);
+        case ZYDIS_MNEMONIC_FSTP: return store(true);
+        case ZYDIS_MNEMONIC_FIST: return whole(false, "rx::x87::Rounding(ctx)");
+        case ZYDIS_MNEMONIC_FISTP: return whole(true, "rx::x87::Rounding(ctx)");
+        case ZYDIS_MNEMONIC_FISTTP: return whole(true, "3");
+        case ZYDIS_MNEMONIC_FXCH: return run(std::format("rx::x87::Exchange(ctx, {});", last >= 0 ? last : 1));
+        case ZYDIS_MNEMONIC_FLDZ: return constant("0", "0");
+        case ZYDIS_MNEMONIC_FLD1: return constant("0x3FFF", "0x8000000000000000");
+        case ZYDIS_MNEMONIC_FLDPI: return constant("0x4000", "0xC90FDAA22168C235");
+        case ZYDIS_MNEMONIC_FLDL2E: return constant("0x3FFF", "0xB8AA3B295C17F0BC");
+        case ZYDIS_MNEMONIC_FLDL2T: return constant("0x4000", "0xD49A784BCD1B8AFE");
+        case ZYDIS_MNEMONIC_FLDLG2: return constant("0x3FFD", "0x9A209A84FBCFF799");
+        case ZYDIS_MNEMONIC_FLDLN2: return constant("0x3FFE", "0xB17217F7D1CF79AC");
+        case ZYDIS_MNEMONIC_FCHS: return run("rx::x87::ChangeSign(ctx);");
+        case ZYDIS_MNEMONIC_FABS: return run("rx::x87::Absolute(ctx);");
+        case ZYDIS_MNEMONIC_FSQRT: return run("rx::x87::Set(ctx, 0, rx::x87::SquareRoot(rx::x87::Get(ctx, 0)));");
+        case ZYDIS_MNEMONIC_FRNDINT: return run("rx::x87::Set(ctx, 0, rx::x87::Whole(rx::x87::Get(ctx, 0), rx::x87::Rounding(ctx)));");
+        case ZYDIS_MNEMONIC_FPREM: return run("rx::x87::Remainder(ctx, false);");
+        case ZYDIS_MNEMONIC_FPREM1: return run("rx::x87::Remainder(ctx, true);");
+        case ZYDIS_MNEMONIC_FSCALE: return run("rx::x87::Scale(ctx);");
+        case ZYDIS_MNEMONIC_FXAM: return run("rx::x87::Examine(ctx);");
+        case ZYDIS_MNEMONIC_FTST: return run("rx::x87::Compare(ctx, rx::x87::Get(ctx, 0), 0);");
+        case ZYDIS_MNEMONIC_FADD: return math('+', false, false);
+        case ZYDIS_MNEMONIC_FADDP: return math('+', false, true);
+        case ZYDIS_MNEMONIC_FIADD: return math('+', false, false, true);
+        case ZYDIS_MNEMONIC_FMUL: return math('*', false, false);
+        case ZYDIS_MNEMONIC_FMULP: return math('*', false, true);
+        case ZYDIS_MNEMONIC_FIMUL: return math('*', false, false, true);
+        case ZYDIS_MNEMONIC_FSUB: return math('-', false, false);
+        case ZYDIS_MNEMONIC_FSUBP: return math('-', false, true);
+        case ZYDIS_MNEMONIC_FISUB: return math('-', false, false, true);
+        case ZYDIS_MNEMONIC_FSUBR: return math('-', true, false);
+        case ZYDIS_MNEMONIC_FSUBRP: return math('-', true, true);
+        case ZYDIS_MNEMONIC_FISUBR: return math('-', true, false, true);
+        case ZYDIS_MNEMONIC_FDIV: return math('/', false, false);
+        case ZYDIS_MNEMONIC_FDIVP: return math('/', false, true);
+        case ZYDIS_MNEMONIC_FIDIV: return math('/', false, false, true);
+        case ZYDIS_MNEMONIC_FDIVR: return math('/', true, false);
+        case ZYDIS_MNEMONIC_FDIVRP: return math('/', true, true);
+        case ZYDIS_MNEMONIC_FIDIVR: return math('/', true, false, true);
+        case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FCOM: return compare(0, false);
+        case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FCOMP: return compare(1, false);
+        case ZYDIS_MNEMONIC_FUCOMPP: case ZYDIS_MNEMONIC_FCOMPP: return compare(2, false);
+        case ZYDIS_MNEMONIC_FICOM: return compare(0, false, true);
+        case ZYDIS_MNEMONIC_FICOMP: return compare(1, false, true);
+        case ZYDIS_MNEMONIC_FUCOMI: case ZYDIS_MNEMONIC_FCOMI: return compare(0, true);
+        case ZYDIS_MNEMONIC_FUCOMIP: case ZYDIS_MNEMONIC_FCOMIP: return compare(1, true);
+        case ZYDIS_MNEMONIC_FCMOVB: return choose("flags.cf");
+        case ZYDIS_MNEMONIC_FCMOVNB: return choose("!flags.cf");
+        case ZYDIS_MNEMONIC_FCMOVE: return choose("flags.zf");
+        case ZYDIS_MNEMONIC_FCMOVNE: return choose("!flags.zf");
+        case ZYDIS_MNEMONIC_FCMOVBE: return choose("flags.cf || flags.zf");
+        case ZYDIS_MNEMONIC_FCMOVNBE: return choose("!(flags.cf || flags.zf)");
+        case ZYDIS_MNEMONIC_FCMOVU: return choose("flags.pf");
+        case ZYDIS_MNEMONIC_FCMOVNU: return choose("!flags.pf");
+        case ZYDIS_MNEMONIC_FNSTENV: return run("rx::x87::StoreEnvironment(ctx, ea);");
+        case ZYDIS_MNEMONIC_FLDENV: return run("rx::x87::LoadEnvironment(ctx, ea);");
+        case ZYDIS_MNEMONIC_FNCLEX: return run("ctx->x87Status &= 0x7F00;");
+        case ZYDIS_MNEMONIC_FNINIT: return run("ctx->x87Control = 0x37F; ctx->x87Status = 0; ctx->x87Top = 0; ctx->x87Tag = 0xFFFF;");
+        case ZYDIS_MNEMONIC_FWAIT: return true;
+        default: return false;
+        }
+    }
+
     void EmitInstruction(const Decoded& decoded) {
         const auto& instruction = decoded.instruction;
+        if (EmitX87(decoded)) return;
         if (!SupportedOperands(decoded)) {
             Unsupported(decoded, "operands");
             return;
@@ -1150,8 +1283,8 @@ private:
             Line("ctx->x87Control = rx::Load<std::uint16_t>(ea);");
             return;
         case ZYDIS_MNEMONIC_FNSTSW:
-            if (IsMemory(op0)) Line("rx::Store<std::uint16_t>(ea, ctx->x87Status);");
-            else Line(Write(op0, 16, "ctx->x87Status"));
+            if (IsMemory(op0)) Line("rx::Store<std::uint16_t>(ea, rx::x87::StatusWord(ctx));");
+            else Line(Write(op0, 16, "rx::x87::StatusWord(ctx)"));
             return;
         case ZYDIS_MNEMONIC_CLC: Line("flags.cf = false;"); return;
         case ZYDIS_MNEMONIC_STC: Line("flags.cf = true;"); return;
@@ -1854,6 +1987,21 @@ private:
         }
         const auto half = [&](unsigned operand, unsigned part) { return Half(decoded.Op(registers.at(operand)), part); };
         switch (mnemonic) {
+        case ZYDIS_MNEMONIC_VPCMPISTRI:
+        case ZYDIS_MNEMONIC_VPCLMULQDQ: {
+            const bool text = mnemonic == ZYDIS_MNEMONIC_VPCMPISTRI;
+            const auto& right = decoded.Op(text ? 1 : 2);
+            if (wide) return false;
+            const std::string value = IsMemory(right) ? "rx::LoadVector(ea)" : std::format("v{}", VectorIndex(right.reg.value));
+            const auto mode = decoded.Op(text ? 2 : 3).imm.value.u;
+            if (text) {
+                Line(std::format("{{ const rx::V128 right = {}; r1 = rx::x87::CompareText(flags, &v{}, &right, {}); }}", value, VectorIndex(decoded.Op(0).reg.value), mode));
+            } else {
+                Line(std::format("{{ const rx::V128 left = v{}, right = {}; v{} = rx::x87::CarrylessMultiply(left.{}, right.{}); }}", VectorIndex(decoded.Op(1).reg.value), value,
+                    VectorIndex(decoded.Op(0).reg.value), mode & 1 ? "hi" : "lo", mode & 16 ? "hi" : "lo"));
+            }
+            return true;
+        }
         case ZYDIS_MNEMONIC_VPTEST:
             if (wide) Line(std::format("rx::TestFlags(flags, {}, {}, {}, {});", half(0, 0), half(1, 0), half(0, 1), half(1, 1)));
             else Line(std::format("rx::TestFlags(flags, {}, {});", half(0, 0), half(1, 0)));
@@ -2293,7 +2441,7 @@ SplitTranslation TranslateSplit(const ElfImage& image, const std::vector<ImageSy
     }
 
     std::ostringstream header;
-    header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n\n";
+    header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n#include \"rx/X87.hpp\"\n\n";
     header << "extern \"C\" std::uint64_t rx_module_base;\n\n";
     header << "#pragma GCC visibility push(hidden)\n";
     header << "namespace rx_guest {\n\n";
@@ -2417,7 +2565,7 @@ TranslationReport TranslateSplitToDirectory(const ElfImage& image, const std::ve
         const auto path = directory / "Module.hpp";
         std::ofstream header(path, std::ios::binary | std::ios::trunc);
         if (!header) throw std::runtime_error("cannot create translated source Module.hpp");
-        header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n\n";
+        header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n#include \"rx/X87.hpp\"\n\n";
         header << "extern \"C\" std::uint64_t rx_module_base;\n\n";
         header << "#pragma GCC visibility push(hidden)\n";
         header << "namespace rx_guest {\n\n";
@@ -2557,7 +2705,7 @@ TranslationReport TranslateSelected(const ElfImage& image, const std::vector<Ima
     }
     close();
     std::ofstream header(directory / "Module.hpp", std::ios::binary | std::ios::trunc);
-    header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n\nextern \"C\" RX_LOCAL std::uint32_t rx_scene_width, rx_scene_height, rx_fog_height;\n\nnamespace rx_guest {\n\n";
+    header << "#pragma once\n\n#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n#include \"rx/X87.hpp\"\n\nextern \"C\" RX_LOCAL std::uint32_t rx_scene_width, rx_scene_height, rx_fog_height;\n\nnamespace rx_guest {\n\n";
     for (const auto address : done) header << "void " << FunctionName(address) << "(rx::GuestContext* ctx);\n";
     for (const auto address : callees) header << "void " << FunctionName(address) << "(rx::GuestContext* ctx);\n";
     header << "\n}\n";
@@ -2594,7 +2742,7 @@ TranslationOutput Translate(const ElfImage& image, const std::vector<ImageSymbol
     TranslationOutput output;
     const auto starts = FunctionStarts(functions);
     std::ostringstream source;
-    source << "#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n\n";
+    source << "#include \"rx/Vector.hpp\"\n#include \"rx/Jumps.hpp\"\n#include \"rx/X87.hpp\"\n\n";
     source << "extern \"C\" std::uint64_t rx_module_base = 0;\n\n";
     for (const auto& function : functions) source << "static void " << FunctionName(function.address) << "(rx::GuestContext* ctx);\n";
     source << "\n";

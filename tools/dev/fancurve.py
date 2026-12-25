@@ -3,7 +3,7 @@ Without "apply" it only prints the file it would write. The curve before is in w
 import sys
 sys.path.insert(0, '/usr/share/decky-plugins/armada-control/py_modules')
 from armada_control import fan_curves as fc
-CURVE = '55:0,56:51,62:64,67:82,71:102,75:130,79:166,84:210,90:255'
+CURVE = sys.argv[2] if len(sys.argv) > 2 else '55:0,56:51,62:70,67:102,71:150,75:200,79:240,84:255'
 state = fc.get_state()
 curves = {n: dict(c) for n, c in state['fanCurves'].items()}
 curves['moderate']['curve'] = CURVE

@@ -3,11 +3,12 @@
 # Usage: tlou2-prepare <your-game.pkg | folder with the unpacked game>
 # Makes your own copy ready for tlou2-play: unpacks a PKG into game_dir of ~/.config/tlou2-arm/settings.json (a folder is used
 # as it is), then checks that everything the game needs is there. Words for the launcher: PROGRESS <n> <total> <text>, DONE,
-# ERROR <text>. Recompiling the game's code here is not done yet: it takes a PC (see recompiler/README.md).
+# ERROR <text>. The last step is recompiler/recompile.sh, unless the recompiled game is there already.
 set -uo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export PROJECT_DIR="${PROJECT_DIR:-$(dirname "$(dirname "$here")")}"
 OPT="${TLOU2_OPT:-$PROJECT_DIR/opt}"
+tools="$(dirname "$here")/recompiler"
 SETTINGS="$HOME/.config/tlou2-arm/settings.json"
 fail() { echo "ERROR $1"; exit 1; }
 src="${1:?usage: tlou2-prepare <pkg|folder>}"
@@ -43,5 +44,27 @@ grep -aq CUSA10249 "$dest/sce_sys/param.sfo" || fail "Questa copia non è la CUS
 for f in shadps4-arm64/shadps4 shadps4-arm64/libshadguestcpu.so rx/libs; do
   [ -e "$OPT/$f" ] || fail "Manca $OPT/$f"
 done
-[ -f "$OPT/rx/librx_game.so" ] || fail "Manca il gioco ricompilato: per ora va creato su un PC"
+if [ ! -f "$OPT/rx/librx_game.so" ] || [ -e "$OPT/rx/unfinished" ]; then
+  # The game's code becomes ARM64 code, here on the console: about an hour the first time, and it can be stopped and resumed.
+  : > "$OPT/rx/unfinished"
+  recompile() {
+    if command -v clang++ >/dev/null && command -v ld.lld >/dev/null && command -v cmake >/dev/null && command -v ninja >/dev/null; then
+      JOBS="${JOBS:-4}" exec setsid bash "$tools/recompile.sh" "$dest" "$OPT/rx" "$OPT/rx/work"
+    fi
+    # ArmadaOS has podman but no compiler: a small Fedora with one, without rights on the console.
+    podman image exists tlou2-recompile || podman build -t tlou2-recompile -f - "$tools" >&2 <<'FILE' || { echo "ERROR Non riesco a preparare il compilatore: serve internet"; exit 1; }
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y --setopt=install_weak_deps=False install clang lld cmake ninja-build python3 git && dnf clean all
+FILE
+    exec setsid podman run --rm --init --security-opt label=disable -e JOBS="${JOBS:-4}" -v "$tools:/tools:ro" -v "$dest:/game:ro" \
+      -v "$OPT/rx:/out" tlou2-recompile bash /tools/recompile.sh /game /out /out/work
+  }
+  result="$(mktemp)"
+  ( recompile ) > >(while IFS= read -r line; do case "$line" in DONE|ERROR*) echo "$line" > "$result" ;; *) echo "$line" ;; esac; done) &
+  child=$!
+  wait "$child" && code=0 || code=$?
+  child=""; sleep 0.2; said="$(cat "$result")"; rm -f "$result"
+  [ "$said" = DONE ] && [ $code -eq 0 ] || { echo "${said:-ERROR La ricompilazione si è fermata ($code)}"; exit 1; }
+  rm -rf "$OPT/rx/unfinished" "$OPT/rx/work"
+fi
 echo DONE

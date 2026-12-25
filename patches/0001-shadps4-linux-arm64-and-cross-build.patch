@@ -6826,10 +6826,10 @@ index 8d1d17a6..ef487c83 100644
          EmulatorSettings.SetShowFpsCounter(true);
  
 diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
-index 08a969e6..f72e6b0d 100644
+index 08a969e6..d2f227e2 100644
 --- a/src/sdl_window.cpp
 +++ b/src/sdl_window.cpp
-@@ -1,6 +1,14 @@
+@@ -1,6 +1,15 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
@@ -6839,12 +6839,13 @@ index 08a969e6..f72e6b0d 100644
 +#include <chrono>
 +#include <cmath>
 +#include <map>
++#include <set>
 +#include <thread>
 +#include <utility>
  #include <SDL3/SDL_events.h>
  #include <SDL3/SDL_hints.h>
  #include <SDL3/SDL_init.h>
-@@ -122,6 +130,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+@@ -122,6 +131,10 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
      SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
      SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
      SDL_SetNumberProperty(props, "flags", SDL_WINDOW_VULKAN);
@@ -6855,7 +6856,7 @@ index 08a969e6..f72e6b0d 100644
      SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
      // Creating the window directly in fullscreen avoids a visible windowed -> fullscreen
      // transition on startup. SDL sizes the window to the display and keeps the requested
-@@ -203,12 +215,17 @@ void WindowSDL::SetIcon(std::span<const u8> png_data) {
+@@ -203,12 +216,17 @@ void WindowSDL::SetIcon(std::span<const u8> png_data) {
      SetWindowIcon(window, std::vector<u8>(png_data.begin(), png_data.end()));
  }
  
@@ -6874,7 +6875,7 @@ index 08a969e6..f72e6b0d 100644
          return;
      }
      controllers.FlushPendingNotifications();
-@@ -240,12 +257,24 @@ void WindowSDL::WaitEvent() {
+@@ -240,12 +258,24 @@ void WindowSDL::WaitEvent() {
          break;
      case SDL_EVENT_MOUSE_BUTTON_DOWN:
      case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -6899,7 +6900,7 @@ index 08a969e6..f72e6b0d 100644
      case SDL_EVENT_GAMEPAD_ADDED:
      case SDL_EVENT_GAMEPAD_REMOVED:
          controllers.TryOpenSDLControllers();
-@@ -389,7 +418,99 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
+@@ -389,7 +419,122 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
      return 0;
  }
  
@@ -6963,6 +6964,26 @@ index 08a969e6..f72e6b0d 100644
 +    return !ignore || Input::g_user_plays;
 +}
 +
++// The player saw something wrong: three pictures within a second and the time in the log, for later.
++// View with the right stick pressed, or three fingers on the screen. The gamepad shakes as an answer.
++static void MarkFault(SDL_Gamepad* pad) {
++    static std::atomic<u32> marks{};
++    LOG_WARNING(Input, "[mark] {}: the player saw something wrong", ++marks);
++    VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
++    for (const u32 later : {300u, 1000u}) {
++        SDL_AddTimer(
++            later,
++            [](void*, SDL_TimerID, u32) -> u32 {
++                VideoCore::RequestScreenshot(VideoCore::ScreenshotRequest::GameOnly);
++                return 0;
++            },
++            nullptr);
++    }
++    if (pad) {
++        SDL_RumbleGamepad(pad, 0x5000, 0x5000, 200);
++    }
++}
++
 +// A handheld has no key to close a game that fills the screen: View and Menu (touchpad and options)
 +// held together for two seconds do.
 +static void QuitWhenHeld(const SDL_GamepadButtonEvent& event) {
@@ -6973,6 +6994,9 @@ index 08a969e6..f72e6b0d 100644
 +    } else if (event.button == SDL_GAMEPAD_BUTTON_START) {
 +        menu = event.down;
 +    } else {
++        if (view && event.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK && event.down) {
++            MarkFault(SDL_GetGamepadFromID(event.which));
++        }
 +        return;
 +    }
 +    const u32 mine = ++turn;
@@ -6999,7 +7023,7 @@ index 08a969e6..f72e6b0d 100644
      using Libraries::Pad::OrbisPadButtonDataOffset;
  
      // get the event's id, if it's keyup or keydown
-@@ -413,7 +534,84 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
+@@ -413,7 +558,93 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
      }
  }
  
@@ -7029,6 +7053,15 @@ index 08a969e6..f72e6b0d 100644
 +        }).detach();
 +    };
 +    const bool down = finger.type == SDL_EVENT_FINGER_DOWN;
++    static std::set<SDL_FingerID> on_screen;
++    if (down) {
++        on_screen.insert(finger.fingerID);
++        if (on_screen.size() == 3) {
++            MarkFault(pad->m_sdl_gamepad);
++        }
++    } else if (finger.type != SDL_EVENT_FINGER_MOTION) {
++        on_screen.erase(finger.fingerID);
++    }
 +    auto it = std::ranges::find(fingers, down ? SDL_FingerID{} : finger.fingerID, &Finger::id);
 +    if (it == fingers.end()) {
 +        return;
@@ -24680,10 +24713,10 @@ index b1048095..c1c4d054 100644
  private:
 diff --git a/src/video_core/renderer_vulkan/vk_index_dump.cpp b/src/video_core/renderer_vulkan/vk_index_dump.cpp
 new file mode 100644
-index 00000000..c1e20f44
+index 00000000..7cab0af7
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_index_dump.cpp
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,117 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -24763,6 +24796,11 @@ index 00000000..c1e20f44
 +                            number, draw.vertex_shader, draw.pixel_shader, draw.width, draw.height,
 +                            draw.colors, draw.primitive, draw.indices, draw.is_index16 ? 16 : 32,
 +                            args[0], args[1], args[2], args[3]);
++        for (const auto& v : draw.vertices) {
++            list << fmt::format("V {:x} stride {} count {} fmt {} {} {}\n", v.address, v.stride,
++                                v.count, v.data_format, v.number_format,
++                                v.per_instance ? "instance" : "vertex");
++        }
 +        list.flush();
 +        if (args[0] == 0 || args[0] > 4'000'000) {
 +            return;
@@ -24778,20 +24816,36 @@ index 00000000..c1e20f44
 +                                  size * 8),
 +                      std::ios::binary}
 +            .write(data.data(), data.size());
++        static std::set<std::pair<VAddr, u32>> saved_vertices;
++        for (const auto& v : draw.vertices) {
++            const u64 bytes = u64(v.stride) * v.count;
++            if (v.per_instance || bytes == 0 || bytes > 16'000'000 ||
++                !memory.IsValidMapping(v.address, bytes) ||
++                !saved_vertices.emplace(v.address, v.count).second) {
++                continue;
++            }
++            data.resize(bytes);
++            Read(memory, v.address, data.data(), bytes);
++            std::ofstream{fmt::format("{}/{:x}_{}_{}.vb", Folder(), v.address, v.stride, v.count),
++                          std::ios::binary}
++                .write(data.data(), data.size());
++        }
 +    });
 +}
 +
 +} // namespace Vulkan::IndexDump
 diff --git a/src/video_core/renderer_vulkan/vk_index_dump.h b/src/video_core/renderer_vulkan/vk_index_dump.h
 new file mode 100644
-index 00000000..b83deafc
+index 00000000..7b09007e
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_index_dump.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,55 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
++
++#include <vector>
 +
 +#include "common/types.h"
 +
@@ -24819,6 +24873,16 @@ index 00000000..b83deafc
 +    bool is_index16;
 +    u32 count; ///< Without arguments in memory: how many indices from 'indices' on
 +    u32 instances;
++    /// The vertex buffers: address, bytes per vertex, vertices, format (data, number), per instance.
++    struct Vertices {
++        VAddr address;
++        u32 stride;
++        u32 count;
++        u32 data_format;
++        u32 number_format;
++        bool per_instance;
++    };
++    std::vector<Vertices> vertices;
 +};
 +
 +bool Active();
@@ -27115,7 +27179,7 @@ index 946e5222..3f192a1f 100644
          image.usage.vo_surface = 1u;
          return image;
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..f611e40f 100644
+index 1c8a5123..04fa6105 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,29 +1,348 @@
@@ -27716,7 +27780,7 @@ index 1c8a5123..f611e40f 100644
      const auto image_id = texture_cache.FindImage(desc);
      const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
      if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
-@@ -185,54 +676,434 @@ void Rasterizer::EliminateFastClear() {
+@@ -185,54 +676,448 @@ void Rasterizer::EliminateFastClear() {
      ScopeMarkerEnd();
  }
  
@@ -27933,6 +27997,19 @@ index 1c8a5123..f611e40f 100644
 +                             u32 index_offset, u32 count, u32 instances, VAddr arguments) {
 +    const auto& regs = liverpool->DrawRegs();
 +    const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
++    VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
++    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
++    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
++    VertexInputs<AmdGpu::Buffer> buffers;
++    pipeline->GetVertexInputs(attributes, bindings, divisors, buffers,
++                              regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
++    std::vector<IndexDump::Draw::Vertices> vertices;
++    for (size_t i = 0; i < buffers.size(); ++i) {
++        const auto& b = buffers[i];
++        vertices.push_back({b.base_address, b.GetStride(), b.num_records, u32(b.GetDataFmt()),
++                            u32(b.GetNumberFmt()),
++                            bindings[i].inputRate == vk::VertexInputRate::eInstance});
++    }
 +    IndexDump::Note(scheduler, *memory,
 +                    {
 +                        .vertex_shader = pipeline->GetStageHash(Shader::SwStage::Vertex),
@@ -27946,6 +28023,7 @@ index 1c8a5123..f611e40f 100644
 +                        .is_index16 = is_index16,
 +                        .count = count,
 +                        .instances = instances,
++                        .vertices = std::move(vertices),
 +                    },
 +                    arguments);
 +}
@@ -28163,7 +28241,7 @@ index 1c8a5123..f611e40f 100644
      }
      DebugState.IncDrawCall();
  
-@@ -242,21 +1113,109 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -242,21 +1127,109 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                                u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                                u16 instance_sgpr_offset) {
@@ -28279,7 +28357,7 @@ index 1c8a5123..f611e40f 100644
      if (!pipeline) {
          return;
      }
-@@ -266,6 +1225,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -266,6 +1239,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -28288,7 +28366,7 @@ index 1c8a5123..f611e40f 100644
  
      BindVertexBuffers(pipeline);
      if (is_indexed) {
-@@ -286,114 +1247,704 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -286,114 +1261,704 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                                     vk::AccessFlagBits2::eIndirectCommandRead);
      }
  
@@ -28304,11 +28382,11 @@ index 1c8a5123..f611e40f 100644
  
      const auto cmdbuf = scheduler.CommandBuffer();
 -    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
--
--    if (is_indexed) {
--        ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 +    scheduler.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
  
+-    if (is_indexed) {
+-        ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
+-
 -        if (count_address != 0) {
 +    if (IndexDump::Active() && is_indexed) {
 +        NoteIndices(pipeline, state, 0, 0, 0, arg_address + offset);
@@ -28365,14 +28443,9 @@ index 1c8a5123..f611e40f 100644
  
 -void Rasterizer::DispatchDirect() {
 -    RENDERER_TRACE;
--
+ 
 -    FlushPeriodically();
 -    scheduler.PopPendingOperations();
- 
--    const auto& cs_program = liverpool->GetCsRegs();
--    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
--    if (!pipeline) {
--        return;
 +namespace {
 +// Debug aid (SHADPS4_BREADCRUMBS=1): after every compute dispatch the GPU writes its sequence
 +// number into CPU-visible memory. A watcher thread reports when the GPU stops advancing, naming
@@ -28390,10 +28463,8 @@ index 1c8a5123..f611e40f 100644
 +            return env && env[0] == '1';
 +        }();
 +        return enabled;
-     }
- 
--    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
--    if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
++    }
++
 +    void Init(const Vulkan::Instance& instance) {
 +        if (buffer) {
 +            return;
@@ -28531,13 +28602,12 @@ index 1c8a5123..f611e40f 100644
 +    const auto& value = fill->value;
 +    const u32 words = fill->elem_bytes / 4;
 +    if (words == 4 && (value[0] != value[2] || value[1] != value[3])) {
-         return;
-     }
++        return;
++    }
 +    const u64 high = words == 1 ? value[0] : value[1];
 +    cache.NoteFill(fill->base, fill->count * fill->stride, (high << 32) | value[0]);
 +}
- 
--    if (!BindResources(pipeline)) {
++
 +// Pass and argument address of every indirect dispatch of the recorded frame.
 +static std::vector<std::pair<u32, VAddr>> g_dump_indirect;
 +
@@ -28545,8 +28615,9 @@ index 1c8a5123..f611e40f 100644
 +    if (FrameStats::Enabled()) {
 +        FrameStats::Count(FrameStats::Counter::Dispatch);
 +    }
-+
-+    const auto& cs_program = liverpool->GetCsRegs();
+ 
+     const auto& cs_program = liverpool->GetCsRegs();
+-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
 +    if (cs_program.dim_x == 0 || cs_program.dim_y == 0 || cs_program.dim_z == 0) {
 +        // Nothing to do, but its bindings would count as written: every frame TLOU Part II "fills"
 +        // no element of its whole 1222 MiB data pool, which the CPU then had to read back.
@@ -28554,16 +28625,14 @@ index 1c8a5123..f611e40f 100644
 +    }
 +    if (!liverpool->Pipe()) {
 +        RecordDispatch(nullptr);
-         return;
-     }
++        return;
++    }
 +    liverpool->SendEpoch();
 +    const bool is_prepared =
 +        pipeline_cache.PrepareCompute({cs_program.dim_x, cs_program.dim_y, cs_program.dim_z});
 +    HandOver(DispatchPacket{this, cs_program, 0, 0, 0, is_prepared}, is_prepared);
 +}
- 
--    if (needs_barrier) {
--        runtime.FlushBarriers();
++
 +/// SHADPS4_GUEST_BARRIERS=0: a barrier wherever bound ranges overlap.
 +static bool OnlyAskedBarriers() {
 +    static const bool only_asked = [] {
@@ -28583,18 +28652,20 @@ index 1c8a5123..f611e40f 100644
 +
 +    const ComputePipeline* pipeline =
 +        FindComputePipeline(prepared, {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z});
-+    if (!pipeline) {
-+        return;
-+    }
-+
-+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+     if (!pipeline) {
+         return;
+     }
+ 
+     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+-    if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
 +    std::ranges::rotate(last_dispatches, last_dispatches.end() - 1);
 +    last_dispatches[0] = cs.pgm_hash;
 +    NoteCountReader(cs);
 +    if (ExecuteShaderHLE(cs, liverpool->DrawRegs(), cs_program, *this)) {
-+        return;
-+    }
-+
+         return;
+     }
+ 
+-    if (!BindResources(pipeline)) {
 +    std::optional<CpuShaderCheck> cpu_check;
 +    if (const auto func = VideoCore::CpuShaders::Find(cs.pgm_hash)) {
 +        if (RunOnCpu(func, cs, cs_program, cpu_check)) {
@@ -28609,15 +28680,17 @@ index 1c8a5123..f611e40f 100644
 +    const bool bound = BindResources(pipeline);
 +    texture_cache.binds_fill = false;
 +    if (!bound) {
-+        return;
-+    }
+         return;
+     }
 +    if (cpu_filled && !wrote_before) {
 +        // The CPU already holds the result; walks need not wait for this dispatch.
 +        VideoCore::g_gpu_wrote_buffers.store(false, std::memory_order_relaxed);
 +    }
 +    NoteBufferWriter(wrote_before, cs.pgm_hash);
 +    NoteFill(fill, texture_cache);
-+
+ 
+-    if (needs_barrier) {
+-        runtime.FlushBarriers();
 +    // Diagnostics for GPU hangs: SHADPS4_DUMP_CS=<hash> logs the flattened user data of that
 +    // compute shader's first dispatches; SHADPS4_SKIP_CS=<hash> leaves its dispatches out.
 +    {
@@ -29034,7 +29107,7 @@ index 1c8a5123..f611e40f 100644
      if (submit_draw_interval == 0) {
          return;
      }
-@@ -417,6 +1968,582 @@ void Rasterizer::Finish() {
+@@ -417,6 +1982,582 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -29617,7 +29690,7 @@ index 1c8a5123..f611e40f 100644
  void Rasterizer::OnSubmit() {
      buffer_cache.TickFrame();
      texture_cache.ProcessDownloadImages();
-@@ -424,15 +2551,332 @@ void Rasterizer::OnSubmit() {
+@@ -424,15 +2565,332 @@ void Rasterizer::OnSubmit() {
      runtime.TickFrame();
  }
  
@@ -29953,7 +30026,7 @@ index 1c8a5123..f611e40f 100644
  
      set_write_index = 0;
      set_writes.clear();
-@@ -443,9 +2887,27 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -443,9 +2901,27 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      bool uses_dma = false;
      u32 num_images = 0;
  
@@ -29982,7 +30055,7 @@ index 1c8a5123..f611e40f 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -459,15 +2921,45 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -459,15 +2935,45 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      BindTextures(num_images);
  
      if (uses_dma) {
@@ -30029,7 +30102,7 @@ index 1c8a5123..f611e40f 100644
      VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
      VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
      VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-@@ -569,7 +3061,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+@@ -569,7 +3075,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
  }
  
  void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
@@ -30038,7 +30111,7 @@ index 1c8a5123..f611e40f 100644
  
      // Figure out index type and size.
      const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
-@@ -587,6 +3079,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -587,6 +3093,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
      vk::Buffer index_buffer{};
      u64 buffer_offset{};
      if (index_buffer_size != 0) {
@@ -30048,7 +30121,7 @@ index 1c8a5123..f611e40f 100644
          const auto [buffer, offset] = buffer_cache.ObtainBuffer(index_address, index_buffer_size);
          needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
          bound_buffers.emplace_back(buffer, offset, index_buffer_size,
-@@ -611,6 +3106,27 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -611,6 +3120,27 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
  }
  
  void Rasterizer::ResetBindings(bool is_compute) {
@@ -30076,7 +30149,7 @@ index 1c8a5123..f611e40f 100644
      for (auto& image_id : bound_images) {
          auto& image = texture_cache.GetImage(image_id);
          if (image.binding.is_target || image.binding.is_storage) {
-@@ -621,11 +3137,100 @@ void Rasterizer::ResetBindings(bool is_compute) {
+@@ -621,11 +3151,100 @@ void Rasterizer::ResetBindings(bool is_compute) {
      for (const auto [buffer, offset, size, src_access] : bound_buffers) {
          const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                            : vk::PipelineStageFlagBits2::eAllGraphics;
@@ -30178,7 +30251,7 @@ index 1c8a5123..f611e40f 100644
  }
  
  bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
-@@ -639,13 +3244,59 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+@@ -639,13 +3258,59 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
      // will need its full emulation anyways.
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
  
@@ -30238,7 +30311,7 @@ index 1c8a5123..f611e40f 100644
  
      // Metadata surfaces are tiled and thus need address calculation to be written properly.
      // If a shader wants to encode HTILE, for example, from a depth image it will have to compute
-@@ -655,23 +3306,150 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+@@ -655,23 +3320,150 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
          // Assume if a shader writes metadata without address calculation, it is a clear shader.
          for (const auto& desc : info.buffers) {
              const VAddr address = desc.GetSharp(info).base_address;
@@ -30391,7 +30464,7 @@ index 1c8a5123..f611e40f 100644
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
      if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
          !info.images.empty()) {
-@@ -728,7 +3506,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+@@ -728,7 +3520,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
      }
  
      // Ensure shader only has 2 bound buffers
@@ -30400,7 +30473,7 @@ index 1c8a5123..f611e40f 100644
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
      if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
          !info.images.empty()) {
-@@ -785,11 +3563,43 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+@@ -785,11 +3577,43 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
      return true;
  }
  
@@ -30444,7 +30517,7 @@ index 1c8a5123..f611e40f 100644
          const auto src_access =
              vk::AccessFlagBits2::eShaderRead |
              (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
-@@ -804,18 +3614,21 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -804,18 +3628,21 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  auto& vk_buffer = buffer_cache.GetStreamBuffer();
                  const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
                  const u64 offset =
@@ -30469,7 +30542,7 @@ index 1c8a5123..f611e40f 100644
                          planes[i * 4 + 0] = std::bit_cast<float>(plane.data_x);
                          planes[i * 4 + 1] = std::bit_cast<float>(plane.data_y);
                          planes[i * 4 + 2] = std::bit_cast<float>(plane.data_z);
-@@ -828,12 +3641,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -828,12 +3655,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                  const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
                  buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
@@ -30490,7 +30563,7 @@ index 1c8a5123..f611e40f 100644
                  const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
                  const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
                  std::memset(data, 0, lds_size);
-@@ -853,36 +3673,128 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -853,36 +3687,128 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              const auto vsharp = desc.GetSharp(stage);
              const u64 size =
                  vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
@@ -30626,7 +30699,7 @@ index 1c8a5123..f611e40f 100644
              }
          }
  
-@@ -891,12 +3803,127 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -891,12 +3817,127 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
          set_write.dstBinding = binding.unified++;
          set_write.dstArrayElement = 0;
          set_write.descriptorCount = 1;
@@ -30755,7 +30828,7 @@ index 1c8a5123..f611e40f 100644
  void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                                   u32& num_images) {
      auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
-@@ -920,6 +3947,58 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -920,6 +3961,58 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
  
      for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
          const auto& image_desc = stage.images[image_idx];
@@ -30814,7 +30887,7 @@ index 1c8a5123..f611e40f 100644
          const auto tsharp = image_desc.GetSharp(stage);
          const auto data_fmt = tsharp.GetDataFmt();
          const auto num_fmt = tsharp.GetNumberFmt();
-@@ -929,13 +4008,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -929,13 +4022,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              continue;
          }
  
@@ -30869,7 +30942,7 @@ index 1c8a5123..f611e40f 100644
              image_bindings[num_images++].image_id = {};
              write_image_descriptor(image_idx, 1, image_desc.is_written);
              continue;
-@@ -947,6 +4064,10 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -947,6 +4078,10 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
          for (auto i = 0; i < num_bindings; i++) {
              auto& [image_id, desc] = image_bindings[num_images++];
              std::construct_at(&desc, tsharp, image_desc);
@@ -30880,7 +30953,7 @@ index 1c8a5123..f611e40f 100644
  
              if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
                  ASSERT(num_bindings == 1);
-@@ -962,8 +4083,13 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -962,8 +4097,13 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                  // If this image has an associated depth image, it's a stencil attachment.
                  // Redirect the access to the actual depth-stencil buffer.
@@ -30894,7 +30967,7 @@ index 1c8a5123..f611e40f 100644
              }
              if (desc.IsSubrectTexture(image->info)) {
                  continue;
-@@ -982,7 +4108,7 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -982,7 +4122,7 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
      for (const auto& sampler : stage.samplers) {
          auto ssharp = sampler.GetSharp(stage);
          if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
@@ -30903,7 +30976,7 @@ index 1c8a5123..f611e40f 100644
              LOG_WARNING(Render_Vulkan,
                          "Rejecting invalid S# max_aniso={}, filter_mode={}, mip_filter={}, "
                          "border_color_type={}, border_color_base={:#x}",
-@@ -990,11 +4116,11 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -990,11 +4130,11 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
                          static_cast<u32>(ssharp.filter_mode.Value()),
                          static_cast<u32>(ssharp.mip_filter.Value()),
                          static_cast<u32>(ssharp.border_color_type.Value()),
@@ -30917,7 +30990,7 @@ index 1c8a5123..f611e40f 100644
          image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
          auto& set_write = set_writes[set_write_index++];
          set_write.dstSet = VK_NULL_HANDLE;
-@@ -1027,6 +4153,8 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1027,6 +4167,8 @@ void Rasterizer::BindTextures(u32 num_images) {
              continue;
          }
          auto& image = texture_cache.GetImage(image_id);
@@ -30926,7 +30999,7 @@ index 1c8a5123..f611e40f 100644
          if (desc.IsSubrectTexture(image.info)) {
              texture_cache.UpdateImage(image_id);
              runtime.RefreshSubrect(image, desc.info);
-@@ -1075,7 +4203,12 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1075,7 +4217,12 @@ void Rasterizer::BindTextures(u32 num_images) {
                          desc.view_info.range);
                  }
              } else {
@@ -30940,7 +31013,7 @@ index 1c8a5123..f611e40f 100644
                      needs_barrier |= runtime.Transit(
                          &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
                          vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-@@ -1107,9 +4240,18 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1107,9 +4254,18 @@ void Rasterizer::BindTextures(u32 num_images) {
      }
  }
  
@@ -30960,7 +31033,7 @@ index 1c8a5123..f611e40f 100644
      const auto& key = pipeline->GetGraphicsKey();
      RenderState state;
      state.width = instance.GetMaxFramebufferWidth();
-@@ -1129,15 +4271,41 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1129,15 +4285,41 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
              image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
              image = &texture_cache.GetImage(image_id);
          }
@@ -31003,7 +31076,7 @@ index 1c8a5123..f611e40f 100644
  
          if (image->binding.is_bound) {
              ASSERT_MSG(!image->binding.force_general,
-@@ -1182,7 +4350,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1182,7 +4364,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          has_attachment = true;
          auto& desc = db_desc.desc;
          const auto htile_address = regs.depth_htile_data_base.GetAddress();
@@ -31014,7 +31087,7 @@ index 1c8a5123..f611e40f 100644
          auto& image = texture_cache.GetImage(image_id);
  
          const auto slice = image_view.info.range.base.layer;
-@@ -1191,6 +4361,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1191,6 +4375,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
               regs.depth_control.depth_write_enable) ||
              texture_cache.IsMetaCleared(htile_address, slice);
          const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
@@ -31027,7 +31100,7 @@ index 1c8a5123..f611e40f 100644
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
  
-@@ -1249,34 +4425,83 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1249,34 +4439,83 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
      }
  
@@ -31120,7 +31193,7 @@ index 1c8a5123..f611e40f 100644
  
      auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
      const auto write_id = texture_cache.FindImage(write_desc);
-@@ -1285,8 +4510,8 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1285,8 +4524,8 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
      texture_cache.AssociateStencil(write_id, write_desc.info);
  
      VideoCore::SubresourceRange sub_range;
@@ -31131,7 +31204,7 @@ index 1c8a5123..f611e40f 100644
  
      ScopeMarkerBegin(fmt::format(
          "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
-@@ -1298,14 +4523,80 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1298,14 +4537,80 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
      ScopeMarkerEnd();
  }
  
@@ -31213,7 +31286,7 @@ index 1c8a5123..f611e40f 100644
              return;
          }
      }
-@@ -1317,14 +4608,73 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1317,14 +4622,73 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                                           VideoCore::ObtainBufferFlags::IsWritten);
      }();
      runtime.FillBuffer(buffer, offset, num_bytes, value);
@@ -31288,7 +31361,7 @@ index 1c8a5123..f611e40f 100644
              return;
          }
      }
-@@ -1351,6 +4701,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
+@@ -1351,6 +4715,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
          .size = num_bytes,
      };
      runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
@@ -31298,7 +31371,7 @@ index 1c8a5123..f611e40f 100644
  }
  
  u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
-@@ -1395,18 +4748,42 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
+@@ -1395,18 +4762,42 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
  }
  
  u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
@@ -31345,7 +31418,7 @@ index 1c8a5123..f611e40f 100644
      }
  }
  
-@@ -1416,10 +4793,14 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -1416,10 +4807,14 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
@@ -31361,7 +31434,7 @@ index 1c8a5123..f611e40f 100644
      }
  }
  
-@@ -1435,7 +4816,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
+@@ -1435,7 +4830,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
  }
  
  void Rasterizer::UpdateViewportScissorState() const {
@@ -31370,7 +31443,7 @@ index 1c8a5123..f611e40f 100644
  
      const AmdGpu::Scissor scsr = regs.GetCombinedScissor();
  
-@@ -1536,13 +4917,19 @@ void Rasterizer::UpdateViewportScissorState() const {
+@@ -1536,13 +4931,19 @@ void Rasterizer::UpdateViewportScissorState() const {
          scissors.push_back(empty_scissor);
      }
  
@@ -31391,7 +31464,7 @@ index 1c8a5123..f611e40f 100644
      auto& dynamic_state = scheduler.GetDynamicState();
  
      const auto depth_test_enabled =
-@@ -1574,19 +4961,18 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1574,19 +4975,18 @@ void Rasterizer::UpdateDepthStencilState() const {
          regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
      dynamic_state.SetStencilTestEnabled(stencil_test_enabled);
      if (stencil_test_enabled) {
@@ -31413,7 +31486,7 @@ index 1c8a5123..f611e40f 100644
  
          const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
          const auto front = regs.stencil_ref_front;
-@@ -1607,18 +4993,74 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1607,18 +5007,74 @@ void Rasterizer::UpdateDepthStencilState() const {
              regs.depth_control.backface_enable
                  ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                  : front_op;
@@ -31499,7 +31572,7 @@ index 1c8a5123..f611e40f 100644
          dynamic_state.SetStencilWriteMasks(!stencil_clear ? front.stencil_write_mask : 0U,
                                             !stencil_clear ? back.stencil_write_mask : 0U);
          dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
-@@ -1626,7 +5068,7 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1626,7 +5082,7 @@ void Rasterizer::UpdateDepthStencilState() const {
  }
  
  void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
@@ -31508,7 +31581,7 @@ index 1c8a5123..f611e40f 100644
      auto& dynamic_state = scheduler.GetDynamicState();
  
      const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
-@@ -1663,13 +5105,13 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+@@ -1663,13 +5119,13 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
  }
  
  void Rasterizer::UpdateRasterizationState() const {

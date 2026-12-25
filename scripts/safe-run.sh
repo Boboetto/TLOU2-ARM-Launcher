@@ -12,7 +12,7 @@
 #    kernel (msm "hangcheck detected gpu lockup"), and at the time limit; SIGTERM first
 #    (shadPS4 then saves its caches), SIGKILL if it has not exited 20 s later;
 #  - on exit it waits until every FEX process is gone and RAM has come back.
-# Tunables (env): GAME_MEM_MAX, GAME_MEM_HIGH, GAME_SWAP_MAX, MIN_AVAIL_MB, STOP_ON_GPU_HANG.
+# Tunables (env): GAME_MEM_MAX, GAME_MEM_HIGH, GAME_SWAP_MAX, MIN_FREE_MB, STOP_ON_GPU_HANG.
 source "$(dirname "$0")/common.sh"
 
 GAME_DIR="${1:?usage: safe-run.sh <game-dir> [seconds] [-- extra args]}"; shift
@@ -21,7 +21,9 @@ LIMIT="${1:-600}"; [ $# -gt 0 ] && shift
 GAME_MEM_HIGH="${GAME_MEM_HIGH:-8G}"
 GAME_MEM_MAX="${GAME_MEM_MAX:-8704M}"
 GAME_SWAP_MAX="${GAME_SWAP_MAX:-3G}"
-MIN_AVAIL_MB="${MIN_AVAIL_MB:-500}"
+# MemFree, not MemAvailable: that one leaves out a reserve of about 1.1 GB, so it told the game to stop before the kernel
+# had begun to use the compressed swap (it does below about 700 MB free).
+MIN_FREE_MB="${MIN_FREE_MB:-500}"
 STOP_ON_GPU_HANG="${STOP_ON_GPU_HANG:-1}"
 SHADPS4_BIN="${SHADPS4_BIN:-$SHADPS4_DIR/build-x86_64/shadps4}"
 FEX_BIN="${FEX_BIN:-$FEX_PREFIX/bin/FEX}"
@@ -64,6 +66,10 @@ if [ "${ALLOW_AFTER_GPU_RESET:-0}" != 1 ]; then
   fi
 fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+free_mb() { awk '/MemFree/{print int($2/1024); exit}' /proc/meminfo; }
+SLICES="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+# squeeze <cgroup> <MB>: moves memory that lies idle there into compressed swap; it comes back by itself when used.
+squeeze() { [ -w "$1/memory.reclaim" ] && { echo "$2M swappiness=max" | timeout 10 tee "$1/memory.reclaim"; } >/dev/null 2>&1; }
 # Give the kernel and GPU driver time to release the previous run's memory before a new one.
 COOLDOWN_S="${COOLDOWN_S:-45}"
 if [ -f "$LOG_DIR/.last-game-end" ]; then
@@ -92,6 +98,8 @@ if [ "${SHADPS4_DMAHEAP:-0}" = 1 ] && [ ! -w /dev/dma_heap/system ]; then
 fi
 
 log "Starting $UNIT (limit ${LIMIT}s, RAM cap $GAME_MEM_MAX + swap $GAME_SWAP_MAX); logs in $LOG_DIR"
+squeezed=(); for part in app session background; do squeeze "$SLICES/$part.slice" 300 & squeezed+=($!); done
+wait "${squeezed[@]}" || true
 START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 cd "$HOME/.local/share/shadPS4"
 systemd-run --user --scope --quiet --unit="$UNIT" \
@@ -148,19 +156,24 @@ while kill -0 $LAUNCH 2>/dev/null; do
   for _ in 1 2 3 4 5 6; do
     sleep 0.5
     A=$(avail)
-    if [ "$A" -lt $((MIN_AVAIL_MB * 3 / 2)) ]; then crit=1; break; fi
+    F=$(free_mb); if [ "$F" -lt "$MIN_FREE_MB" ]; then crit=1; break; fi
   done
-  if [ $crit = 1 ]; then reason="low memory (${A} MiB available)"; break; fi
-  A=$(avail); SW=$(free -m | awk '/Swap/{print $3}')
+  if [ $crit = 1 ]; then reason="low memory (${F} MiB free)"; break; fi
+  A=$(avail); F=$(free_mb); SW=$(free -m | awk '/Swap/{print $3}')
   SC=$(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null); [[ "$SC" =~ ^[0-9]+$ ]] || SC=0
-  echo "$(date +%T) avail=$A swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
-  if [ "$A" -lt "$MIN_AVAIL_MB" ]; then low=$((low+1)); else low=0; fi
-  if [ $low -ge 2 ]; then reason="low memory (${A} MiB available)"; break; fi
+  echo "$(date +%T) avail=$A free=$F swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
+  # Getting tight: idle memory of the game itself goes to compressed swap in small steps, before the kernel has to hurry.
+  if [ "$A" -lt "${SQUEEZE_BELOW_MB:-900}" ] && ! kill -0 "${squeezing:-}" 2>/dev/null; then
+    scope="$(systemctl --user show -p ControlGroup --value "$UNIT.scope" 2>/dev/null)"
+    [ -n "$scope" ] && { squeeze "/sys/fs/cgroup$scope" "${SQUEEZE_MB:-64}" & squeezing=$!; } || true
+  fi
+  if [ "$F" -lt $((MIN_FREE_MB + 100)) ]; then low=$((low+1)); else low=0; fi
+  if [ $low -ge 2 ]; then reason="low memory (${F} MiB free)"; break; fi
   if [ "$STOP_ON_GPU_HANG" = 1 ] && journalctl -k --since "$START_TS" --no-pager -q 2>/dev/null | grep -q "hangcheck detected gpu lockup"; then
     reason="GPU hang reported by the kernel"; break
   fi
   if [ ! -e "$USER_PLAYS" ] && grep -aqm1 '\[user\] plays now' "$OUTLOG"; then
-    touch "$USER_PLAYS"; LIMIT=86400; [ "$MIN_AVAIL_MB" -gt 160 ] && MIN_AVAIL_MB=160
+    touch "$USER_PLAYS"; LIMIT=86400
     echo "$(date +%T) the user plays: no time limit" >>"$MEMLOG"
   fi
   if [ $((SECONDS - t0)) -ge "$LIMIT" ]; then

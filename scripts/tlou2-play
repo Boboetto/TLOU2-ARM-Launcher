@@ -65,9 +65,11 @@ envs=(
   SHADPS4_HLE_LIBC_HOT=1 SHADPS4_TLOU2_POOLS=1=830,4=858,a8=768
   SHADPS4_DMAHEAP=2 SHADPS4_DMAHEAP_MAX_MB=5000 SHADPS4_ZC_WRITE=1 SHADPS4_ZERO_COPY_MIN_KB=64
   SHADPS4_SPARSE_WRITTEN=1 SHADPS4_SRT_SYNC=2 SHADPS4_EOP_WAIT=6 SHADPS4_CLAMP_ARRAY_LAYERS=1
-  SHADPS4_GAME_HEIGHT="$height" MIN_AVAIL_MB=160
+  SHADPS4_GAME_HEIGHT="$height"
   # films and movements follow real time also after a hitch; background models a little lighter
   SHADPS4_MIN_FPS=3 SHADPS4_LOD_SCALE=1.5
+  # one line every few seconds with speed and load, for session-report.py
+  SHADPS4_FRAME_STATS=1
   # a paired keyboard in a bag once pressed keys in the menu; SHADPS4_IGNORE_KEYBOARD=0 lets keyboards play
   SHADPS4_IGNORE_KEYBOARD=1
 )
@@ -108,6 +110,7 @@ rm -f "$started"
 wait "$child"
 status=$?
 child=""
+[ -n "$log" ] && nice -n 10 python3 -I "$here/session-report.py" "$log" >&2
 
 if [ $status -eq 2 ]; then
   fail "Memoria occupata o gioco già aperto: chiudi le altre app e riprova"
