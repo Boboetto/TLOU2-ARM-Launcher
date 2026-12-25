@@ -114,6 +114,11 @@ A ⭐ or a bug report with logs helps too. Thank you! 💜
 
 🇮🇹 Ti è stato utile? Puoi supportarmi su [paypal.me/jebbasta](https://paypal.me/jebbasta).
 
+## Credits
+
+Built on [shadPS4](https://github.com/shadps4-emu/shadPS4), [FEX](https://github.com/FEX-Emu/FEX) and
+[RecompileX](https://github.com/icbto09/RecompileX). Developed with the help of [Claude Code](https://claude.com/claude-code).
+
 ## Legal
 
 Licensed under GPL-2.0-or-later (patches derive from shadPS4). This project does not provide,
