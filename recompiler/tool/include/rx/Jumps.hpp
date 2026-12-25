@@ -20,7 +20,7 @@ inline constexpr std::uint64_t JumpR12Offset = 32;
 inline constexpr std::uint64_t JumpX87ControlOffset = 64;
 inline constexpr std::uint64_t JumpMxcsrOffset = 68;
 inline constexpr std::uint64_t JumpMaskSavedOffset = 88;
-inline constexpr unsigned JumpAnchorCount = 32;
+inline constexpr unsigned JumpAnchorCount = 256;
 
 struct JumpAnchor {
     std::uint64_t buffer;
@@ -28,12 +28,20 @@ struct JumpAnchor {
     alignas(16) unsigned char host[512];
 };
 
+// One table for all threads: a fiber of the game may go on in another thread between setjmp and longjmp.
 struct JumpAnchors {
     JumpAnchor slots[JumpAnchorCount];
     unsigned next;
+    unsigned char busy;
+
+    void Lock() {
+        while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) {
+        }
+    }
+    void Unlock() { __atomic_clear(&busy, __ATOMIC_RELEASE); }
 };
 
-inline thread_local JumpAnchors jumpAnchors{};
+inline JumpAnchors jumpAnchors{};
 
 [[gnu::always_inline]] inline void GuestSetJump(GuestContext* context, std::uint64_t buffer, std::uint64_t returnAddress) {
     Store<std::uint64_t>(buffer + JumpReturnOffset, returnAddress);
@@ -48,6 +56,7 @@ inline thread_local JumpAnchors jumpAnchors{};
 
 inline void* JumpAnchorFor(GuestContext* context, std::uint64_t buffer) {
     JumpAnchors& anchors = jumpAnchors;
+    anchors.Lock();
     JumpAnchor* chosen = nullptr;
     for (auto& slot : anchors.slots) {
         if (slot.buffer == buffer) {
@@ -69,18 +78,21 @@ inline void* JumpAnchorFor(GuestContext* context, std::uint64_t buffer) {
     }
     chosen->buffer = buffer;
     chosen->rsp = context->gpr[Rsp];
+    anchors.Unlock();
     return chosen->host;
 }
 
 [[noreturn]] inline void GuestLongJump(GuestContext* context, std::uint64_t buffer, std::int32_t value) {
     const std::uint64_t rsp = Load<std::uint64_t>(buffer + JumpRspOffset);
     JumpAnchor* anchor = nullptr;
+    jumpAnchors.Lock();
     for (auto& slot : jumpAnchors.slots) {
         if (slot.buffer == buffer && slot.rsp == rsp) {
             anchor = &slot;
             break;
         }
     }
+    jumpAnchors.Unlock();
     if (anchor == nullptr) Unimplemented(context, Load<std::uint64_t>(buffer + JumpReturnOffset), "longjmp to a jump buffer that no recompiled setjmp on this thread filled");
     context->gpr[Rbx] = Load<std::uint64_t>(buffer + JumpRbxOffset);
     context->gpr[Rsp] = rsp;

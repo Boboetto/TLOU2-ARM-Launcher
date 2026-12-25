@@ -719,7 +719,9 @@ private:
         Line("{");
         Line(std::format("{}const std::uint64_t rx_jump_buffer = ctx->gpr[rx::Rdi];", SyncOut()));
         Line(std::format("rx::GuestSetJump(ctx, rx_jump_buffer, {});", returnAddress));
-        Line(std::format("if (rx_host_setjmp(rx::JumpAnchorFor(ctx, rx_jump_buffer)) != 0) {{ {}}} else {{ ctx->gpr[rx::Rax] = 0; {}}}", ReloadAll(), SyncIn()));
+        Line("if (rx_host_setjmp(rx::JumpAnchorFor(ctx, rx_jump_buffer)) == 0) ctx->gpr[rx::Rax] = 0;");
+        // No return address was pushed, so unlike after a call the stack pointer is right as it is.
+        Line(ReloadAll());
         Line("}");
     }
 

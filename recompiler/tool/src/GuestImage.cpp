@@ -368,6 +368,36 @@ JumpImports ReadJumpImports(const std::filesystem::path& input) {
     if (!dynamic) return {};
     if (low == UINT64_MAX) throw std::runtime_error(input.string() + " has no load segments");
     auto tags = DynamicTags(file, dynamic->first, dynamic->second);
+    // PS4: the tables have tags of their own and lie at offsets of a segment that is not loaded.
+    constexpr std::int64_t OrbisJumpRelocations = 0x61000029, OrbisPltRelocationSize = 0x6100002D, OrbisRela = 0x6100002F, OrbisRelaSize = 0x61000031,
+                           OrbisStringTable = 0x61000035, OrbisStringSize = 0x61000037, OrbisSymbolTable = 0x61000039;
+    if (tags.contains(OrbisSymbolTable) && tags.contains(OrbisStringTable)) {
+        std::optional<std::uint64_t> tables;
+        for (const auto& program : file.Programs())
+            if (program.type == 0x61000000) tables = program.offset;
+        if (!tables) throw std::runtime_error("the PS4 tables have no segment");
+        JumpImports jumps;
+        const auto readOrbis = [&](std::int64_t startTag, std::int64_t sizeTag) {
+            if (!tags.contains(startTag) || !tags.contains(sizeTag)) return;
+            for (std::uint64_t index = 0; index < tags[sizeTag] / sizeof(Rela); ++index) {
+                const auto rela = file.Read<Rela>(*tables + tags[startTag] + index * sizeof(Rela));
+                const auto type = static_cast<std::uint32_t>(rela.info);
+                if (type != RelocationJumpSlot && type != RelocationGlobalData && type != Relocation64) continue;
+                const auto symbol = file.Read<Symbol>(*tables + tags[OrbisSymbolTable] + (rela.info >> 32) * sizeof(Symbol));
+                if (symbol.section != 0) continue;
+                std::string name;
+                for (std::uint64_t at = *tables + tags[OrbisStringTable] + symbol.name; name.size() < 64; ++at) {
+                    const auto letter = file.Read<char>(at);
+                    if (letter == 0) break;
+                    name += letter;
+                }
+                if (const auto kind = JumpImportNamed(name)) jumps[rela.offset] = *kind;
+            }
+        };
+        readOrbis(OrbisRela, OrbisRelaSize);
+        readOrbis(OrbisJumpRelocations, OrbisPltRelocationSize);
+        return jumps;
+    }
     if (tags.contains(TagRelaEntry) && tags[TagRelaEntry] != sizeof(Rela)) throw std::runtime_error("unexpected RELA entry size");
     if (tags.contains(TagSymbolEntry) && tags[TagSymbolEntry] != sizeof(Symbol)) throw std::runtime_error("unexpected symbol entry size");
     if (tags.contains(TagPltRelocationType) && tags[TagPltRelocationType] != TagRela) throw std::runtime_error("PLT relocations are not RELA");

@@ -262,6 +262,15 @@ def translate(a, size, op, rest):
         vreg(f'v{d + n - 1}')
         return (f"{'Load' if m[1] == 'load' else 'Store'}<{n}, {str('idxen' in flags).lower()}, {str('offen' in flags).lower()}>"
                 f"(w, {d}, {ad}, Sharp{{w, {sreg(r)}}}, {s32(so)}, {int(off[1], 0) if off else 0});")
+    if op in ('image_store', 'image_load'):
+        o = split(rest)
+        r, *flags = o[3].split()
+        mask = [int(f[6:], 0) for f in flags if f.startswith('dmask:')]
+        if len(mask) != 1 or any(not f.startswith('dmask:') and f not in ('glc', 'slc', 'unrm') for f in flags):
+            raise KeyError(op + ' ' + rest)
+        for k in range(bin(mask[0]).count('1')):
+            vreg(f'v{vreg(o[0]) + k}')
+        return f"Image{op[6:].capitalize()}(w, {vreg(o[0])}, {vreg(o[1])}, {sreg(o[2])}, {mask[0]});"
     m = re.fullmatch(r's_(buffer_)?load_dword(?:x(\d+))?', op)
     if m:
         ops = split(rest)

@@ -1,6 +1,7 @@
 // simp <dump folder> [frame]: how many triangles of a frame are left when every mesh is simplified on its own (SHADPS4_INDEX_DUMP).
 // Only the index lists change, the vertices stay. Errors are relative to the size of the mesh. Nothing is written.
 #include "meshoptimizer.h"
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 using namespace std;
 struct V { string addr; unsigned stride, count, fmt, num; bool inst; };
 struct Mesh { string idx; int bits; long count, first, base; vector<V> v; map<string, pair<int, long>> passes; };
+static float half(uint16_t h) { const int e = h >> 10 & 31, m = h & 1023; const float v = e == 31 ? NAN : e ? ldexpf(1024 + m, e - 25) : ldexpf(m, -24); return h >> 15 ? -v : v; }
 static vector<char> file(const string& p) { ifstream f(p, ios::binary); return {istreambuf_iterator<char>(f), {}}; }
 int main(int n, char** a) {
     const string dir = a[1]; const string want = n > 2 ? a[2] : "1"; const float errors[] = {0.001f, 0.003f, 0.01f, 0.02f};
@@ -26,18 +28,19 @@ int main(int n, char** a) {
         istringstream s(l); vector<string> w; for (string x; s >> x;) w.push_back(x);
         if (w.empty()) continue;
         if (w[0] == "V") { if (cur && fresh && w.size() >= 9) cur->v.push_back({w[1], (unsigned)stoul(w[3]), (unsigned)stoul(w[5]), (unsigned)stoul(w[7]), (unsigned)stoul(w[8]), w.back() == "instance"}); continue; }
-        cur = nullptr; if (w[0] != want || w.size() < 16 || w[5] != "4") continue;
+        cur = nullptr; if (w.size() < 16 || w[5] != "4") continue;
         const long c = stol(w[9]), i = stol(w[11]); if (c <= 0 || c > 4000000 || i <= 0 || i > 100000) continue;
-        auto [it, neu] = meshes.try_emplace({w[6], stol(w[13]), c, stol(w[15])}); cur = &it->second; fresh = neu;
+        auto [it, neu] = meshes.try_emplace({w[6], stol(w[13]), c, stol(w[15])}); cur = &it->second; fresh = true;
         if (neu) { cur->idx = w[6]; cur->bits = stoi(w[7]); cur->count = c; cur->first = stol(w[13]); cur->base = stol(w[15]); }
+        if (w[0] != want) continue;
         auto& p = cur->passes[w[3]]; ++p.first; p.second += i;
     }
-    vector<Mesh*> list; for (auto& [k, m] : meshes) list.push_back(&m);
+    vector<Mesh*> list; for (auto& [k, m] : meshes) if (!m.passes.empty()) list.push_back(&m);
     mutex mx; atomic<size_t> next{0}; map<string, array<double, 6>> sum; map<string, int> why; map<string, int> formats;
     const auto work = [&] {
         for (size_t k; (k = next++) < list.size();) {
             const Mesh& m = *list[k]; string bad; double left[4]; const V* pos = nullptr;
-            for (const auto& v : m.v) if (!v.inst && (v.fmt == 12 || v.fmt == 13 || v.fmt == 14)) { pos = &v; break; }
+            for (const auto& v : m.v) if (!v.inst && (v.fmt == 12 || v.fmt == 13 || v.fmt == 14)) { pos = &v; if (ifstream(dir + "/" + v.addr + "_" + to_string(v.stride) + "_" + to_string(v.count) + ".vb")) break; }
             vector<unsigned> ix; vector<float> p; size_t nv = 0;
             if (!pos) bad = "no position";
             else {
@@ -53,7 +56,7 @@ int main(int n, char** a) {
                         p.resize(nv * 3);
                         for (size_t i = 0; i < nv; ++i) for (int c = 0; c < 3; ++c) {
                             const char* at = vb.data() + i * pos->stride;
-                            float x; if (pos->fmt == 12) { uint16_t q; memcpy(&q, at + 2 * c, 2); x = pos->num == 0 ? q / 65535.f : int16_t(q) / 32767.f; } else memcpy(&x, at + 4 * c, 4);
+                            float x; if (pos->fmt == 12) { uint16_t q; memcpy(&q, at + 2 * c, 2); x = pos->num == 7 ? half(q) : pos->num == 0 ? q / 65535.f : int16_t(q) / 32767.f; } else memcpy(&x, at + 4 * c, 4);
                             p[i * 3 + c] = isfinite(x) ? x : 0;
                         }
                     }
