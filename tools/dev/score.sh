@@ -4,7 +4,7 @@
 S=${TLOU2_SCRATCH:-$HOME/Progetti/TLOU2-ARM/work/s}; cd ~/Progetti/TLOU2-ARM; n=$1; shift
 pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null && { echo busy; exit 1; }
 # saved games of its own, the same at every start: "Continua" always leads to the garage of the prologue
-tpl=work/${TPL:-testhome.tpl}; [ -d $tpl ] && { rsync -a --delete $tpl/ work/testhome/; rm -rf work/testhome.download; mkdir work/testhome.download; set -- SHADPS4_HOME_DIR=$PWD/work/testhome SHADPS4_IGNORE_PADS=1 "$@"; }
+tpl=work/${TPL:-testhome.tpl}; [ -d $tpl ] && { rsync -a --delete $tpl/ work/testhome/; rm -rf work/testhome.download; mkdir work/testhome.download; [ -d $tpl.download ] && cp -a $tpl.download/. work/testhome.download/; set -- SHADPS4_HOME_DIR=$PWD/work/testhome SHADPS4_IGNORE_PADS=1 "$@"; }
 export HOT=${HOT:-76000} COOL=${COOL:-70000}
 (DUR=${DUR:-420} FROM=30 COUNT=60 setsid bash $S/pro.sh $n ${PRESS:-up:9999} SHADPS4_PRESS_FILE=$S/press SHADPS4_AUTO_SCREENSHOT=30 SHADPS4_GPU_TRAIL=${TRAIL:-0} ${FRAME:+SHADPS4_DUMP_FRAME_DIR=$FRAME} "$@" > $S/$n.sum 2>&1 &)
 for i in $(seq 1 45); do pgrep -f "^[^ ]*/shadps4 -g " >/dev/null && break; sleep 2; done; sleep 12
