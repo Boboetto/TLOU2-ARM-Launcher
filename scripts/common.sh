@@ -26,3 +26,9 @@ emu_pids() {
   done
   return 0
 }
+
+# on_battery_below <percent>: true when no charger delivers and the battery is at that level or lower. On 2026-12-26 the
+# charger had stopped delivering unnoticed, and tests ran on until the console went out.
+battery_percent() { cat "${POWER_SUPPLY_DIR:-/sys/class/power_supply}"/battery/capacity 2>/dev/null || echo 100; }
+on_battery() { [ "$(cat "${POWER_SUPPLY_DIR:-/sys/class/power_supply}"/battery/status 2>/dev/null)" = Discharging ]; }
+on_battery_below() { on_battery && [ "$(battery_percent)" -le "$1" ]; }

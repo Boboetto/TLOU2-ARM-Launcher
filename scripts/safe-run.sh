@@ -12,7 +12,8 @@
 #    kernel (msm "hangcheck detected gpu lockup"), and at the time limit; SIGTERM first
 #    (shadPS4 then saves its caches), SIGKILL if it has not exited 20 s later;
 #  - on exit it waits until every FEX process is gone and RAM has come back.
-# Tunables (env): GAME_MEM_MAX, GAME_MEM_HIGH, GAME_SWAP_MAX, MIN_FREE_MB, STOP_ON_GPU_HANG.
+#  - without a charger it does not start, and stops, at BATTERY_MIN percent (25; 0 switches it off);
+# Tunables (env): BATTERY_MIN, GAME_MEM_MAX, GAME_MEM_HIGH, GAME_SWAP_MAX, MIN_FREE_MB, STOP_ON_GPU_HANG.
 source "$(dirname "$0")/common.sh"
 
 GAME_DIR="${1:?usage: safe-run.sh <game-dir> [seconds] [-- extra args]}"; shift
@@ -25,6 +26,7 @@ GAME_SWAP_MAX="${GAME_SWAP_MAX:-3G}"
 # had begun to use the compressed swap (it does below about 700 MB free).
 MIN_FREE_MB="${MIN_FREE_MB:-500}"
 STOP_ON_GPU_HANG="${STOP_ON_GPU_HANG:-1}"
+BATTERY_MIN="${BATTERY_MIN:-25}"
 SHADPS4_BIN="${SHADPS4_BIN:-$SHADPS4_DIR/build-x86_64/shadps4}"
 FEX_BIN="${FEX_BIN:-$FEX_PREFIX/bin/FEX}"
 LOG_DIR="${LOG_DIR:-$PROJECT_DIR/logs}"
@@ -64,6 +66,12 @@ if [ "${ALLOW_AFTER_GPU_RESET:-0}" != 1 ]; then
       echo "$last" > "$checked"; echo "safe-run: the GPU passes a small test after its reset" >&2
     fi
   fi
+fi
+if on_battery; then
+  if on_battery_below "$BATTERY_MIN"; then
+    echo "safe-run: refusing to start: no charger, battery at $(battery_percent) %" >&2; exit 2
+  fi
+  echo "safe-run: running on battery, $(battery_percent) %" >&2
 fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 free_mb() { awk '/MemFree/{print int($2/1024); exit}' /proc/meminfo; }
@@ -175,6 +183,9 @@ while kill -0 $LAUNCH 2>/dev/null; do
   if [ ! -e "$USER_PLAYS" ] && grep -aqm1 '\[user\] plays now' "$OUTLOG"; then
     touch "$USER_PLAYS"; LIMIT=86400
     echo "$(date +%T) the user plays: no time limit" >>"$MEMLOG"
+  fi
+  if [ ! -e "$USER_PLAYS" ] && on_battery_below "$BATTERY_MIN"; then
+    reason="no charger, battery at $(battery_percent) %"; break
   fi
   if [ $((SECONDS - t0)) -ge "$LIMIT" ]; then
     reason="time limit ${LIMIT}s"

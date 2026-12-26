@@ -59,6 +59,7 @@ sed -i "s/\"readbacks_mode\": [0-9]*/\"readbacks_mode\": 2/; s/\"console_languag
   s/\"full_screen\": false/\"full_screen\": true/; s/\"full_screen_mode\": \"[^\"]*\"/\"full_screen_mode\": \"Fullscreen (Borderless)\"/" "$CFG"
 
 envs=(
+  BATTERY_MIN=0 # who plays decides themself when to charge
   LD_BIND_NOW=1 MESA_VK_ENABLE_SUBMIT_THREAD=1 FEX_BIN=none
   SHADPS4_BIN="$OPT/shadps4-arm64/shadps4"
   SHADPS4_NATIVE_MODULE="$OPT/rx/librx_game.so" SHADPS4_NATIVE_LIBS="$OPT/rx/libs"
