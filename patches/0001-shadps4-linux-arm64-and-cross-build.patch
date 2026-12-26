@@ -716,6 +716,69 @@ index 9181ff2b..97a6273b 100644
              }
              if (i != ASX_LOOPS) {
                  continue;
+diff --git a/src/common/thread.cpp b/src/common/thread.cpp
+index 4f9381bb..ed598005 100644
+--- a/src/common/thread.cpp
++++ b/src/common/thread.cpp
+@@ -32,6 +32,9 @@
+ #include <sched.h>
+ #endif
+ #ifndef _WIN32
++#ifdef __linux__
++#include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ #endif
+ 
+@@ -280,6 +283,33 @@ void SetThreadName(void* thread, const char* name) {
+ 
+ #endif
+ 
++void SetCurrentThreadSlice([[maybe_unused]] std::chrono::nanoseconds slice) {
++#ifdef __linux__
++    struct {
++        u32 size;
++        u32 policy;
++        u64 flags;
++        s32 nice;
++        u32 priority;
++        u64 runtime;
++        u64 deadline;
++        u64 period;
++        u32 util_min;
++        u32 util_max;
++    } attr{};
++    const auto id = static_cast<pid_t>(syscall(SYS_gettid));
++    if (syscall(SYS_sched_getattr, id, &attr, sizeof(attr), 0) != 0 || attr.policy != SCHED_OTHER) {
++        return;
++    }
++    attr.size = sizeof(attr);
++    attr.flags = 0;
++    attr.runtime = static_cast<u64>(slice.count());
++    if (syscall(SYS_sched_setattr, id, &attr, 0) != 0) {
++        LOG_WARNING(Common, "No longer time slices: {}", GetLastErrorMsg());
++    }
++#endif
++}
++
+ AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval)
+     : target_interval(target_interval) {}
+ 
+diff --git a/src/common/thread.h b/src/common/thread.h
+index a300d10c..73cb6d6a 100644
+--- a/src/common/thread.h
++++ b/src/common/thread.h
+@@ -24,6 +24,10 @@ void SetCurrentThreadPriority(ThreadPriority new_priority);
+ 
+ void SetCurrentThreadName(const char* name);
+ 
++/// Lets this thread work longer at a time, so that threads which only wake up for a moment get their
++/// turn at once instead of after it. Needs no rights; does nothing where there is no such thing.
++void SetCurrentThreadSlice(std::chrono::nanoseconds slice);
++
+ void SetThreadName(void* thread, const char* name);
+ 
+ bool AccurateSleep(std::chrono::nanoseconds duration, std::chrono::nanoseconds* remaining,
 diff --git a/src/common/thread_sampler.h b/src/common/thread_sampler.h
 new file mode 100644
 index 00000000..4069a580
@@ -1615,10 +1678,10 @@ index e0c9b530..c6d500b2 100644
      u8* backing_base{};
 diff --git a/src/core/kernel/dmaheap_backing.cpp b/src/core/kernel/dmaheap_backing.cpp
 new file mode 100644
-index 00000000..aea52b5c
+index 00000000..1ac1902b
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.cpp
-@@ -0,0 +1,1302 @@
+@@ -0,0 +1,1366 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1632,10 +1695,13 @@ index 00000000..aea52b5c
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <fstream>
++#include <iterator>
 +#include <map>
 +#include <memory>
 +#include <mutex>
 +#include <optional>
++#include <string>
 +#include <thread>
 +#include <utility>
 +#include <vector>
@@ -1678,6 +1744,24 @@ index 00000000..aea52b5c
 +std::mutex lock;
 +std::map<u64, View> views; // guest virtual start -> view of physical memory
 +
++/// The kernel locks every buffer that other contexts could share one by one for each submission to
++/// the GPU, which took 0.4 ms with the 800 chunks of the game. Private ones cost nothing. They have
++/// no fd: they are mapped through the file of the context, which the driver has to use too.
++bool private_mode = false;
++std::array<std::atomic<u64>, 1 << 16> private_offsets; ///< by handle: where the file maps them
++
++struct Source {
++    int fd;
++    off_t offset;
++};
++Source SourceOf(int fd) {
++    if (fd < FirstPrivateChunk) {
++        return {fd, 0};
++    }
++    return {drm_fd, static_cast<off_t>(
++                        private_offsets[fd - FirstPrivateChunk].load(std::memory_order_acquire))};
++}
++
 +void* MapFixed(u64 addr, u64 size, int prot, int fd, u64 offset) {
 +    void* ret = mmap(reinterpret_cast<void*>(addr), size, prot, MAP_SHARED | MAP_FIXED, fd,
 +                     static_cast<off_t>(offset));
@@ -1699,7 +1783,9 @@ index 00000000..aea52b5c
 +class CoherentPieces {
 +public:
 +    CoherentPieces(int fd, u64 offset, u64 size) : begin{offset}, end{offset + size} {
-+        void* ret = mmap(nullptr, ChunkSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        const auto source = SourceOf(fd);
++        void* ret = mmap(nullptr, ChunkSize, PROT_READ | PROT_WRITE, MAP_SHARED, source.fd,
++                         source.offset);
 +        ASSERT_MSG(ret != MAP_FAILED, "coherent chunk mmap failed: {}", strerror(errno));
 +        base = static_cast<u8*>(ret);
 +        for (u64 page = begin; page < end; page += 4_KB) {
@@ -1777,14 +1863,28 @@ index 00000000..aea52b5c
 +int AllocCoherent() {
 +    drm_msm_gem_new req{};
 +    req.size = ChunkSize;
-+    req.flags = MSM_BO_CACHED_COHERENT;
++    constexpr u32 NoShare = 0x4; // MSM_BO_NO_SHARE
++    req.flags = MSM_BO_CACHED_COHERENT | (private_mode ? NoShare : 0);
 +    if (ioctl(drm_fd, DRM_IOCTL_MSM_GEM_NEW, &req) != 0) {
 +        return -1;
 +    }
 +    drm_prime_handle prime{};
 +    prime.handle = req.handle;
-+    prime.flags = DRM_CLOEXEC | DRM_RDWR;
-+    const int ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
++    int ret = 0;
++    if (private_mode) {
++        drm_msm_gem_info info{};
++        info.info = MSM_INFO_GET_OFFSET;
++        info.handle = req.handle;
++        if (req.handle >= private_offsets.size() ||
++            ioctl(drm_fd, DRM_IOCTL_MSM_GEM_INFO, &info) != 0) {
++            return -1;
++        }
++        private_offsets[req.handle].store(info.value, std::memory_order_release);
++        prime.fd = FirstPrivateChunk + static_cast<int>(req.handle);
++    } else {
++        prime.flags = DRM_CLOEXEC | DRM_RDWR;
++        ret = ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
++    }
 +    // The handle stays open, for EvictedBytes and EvictionGuard.
 +    if (const u32 n = num_handles.load(std::memory_order_relaxed); n < handles.size()) {
 +        handles[n].store(req.handle, std::memory_order_relaxed);
@@ -1834,8 +1934,9 @@ index 00000000..aea52b5c
 +    }
 +    const u64 chunk_start = c * ChunkSize;
 +    const u64 chunk_end = chunk_start + ChunkSize;
-+    MapFixed(reinterpret_cast<u64>(window) + chunk_start, ChunkSize, PROT_READ | PROT_WRITE, fd,
-+             0);
++    const auto source = SourceOf(fd);
++    MapFixed(reinterpret_cast<u64>(window) + chunk_start, ChunkSize, PROT_READ | PROT_WRITE,
++             source.fd, static_cast<u64>(source.offset));
 +    for (const auto& [va, view] : views) {
 +        const u64 start = std::max(view.phys, chunk_start);
 +        const u64 end = std::min(view.phys + view.size, chunk_end);
@@ -2125,7 +2226,9 @@ index 00000000..aea52b5c
 +
 +u64 EvictedBytes() {
 +    std::unique_lock lk{lock, std::try_to_lock}; // not while a chunk is being allocated
-+    return coherent_mode && lk.owns_lock() ? NonResidentBytes(drm_fd) : 0;
++    const u64 gone = coherent_mode && lk.owns_lock() ? NonResidentBytes(drm_fd) : 0;
++    // A private context also holds the buffers of the driver; new ones have no memory for a moment.
++    return private_mode && gone < 32_MB ? 0 : gone;
 +}
 +
 +namespace {
@@ -2295,6 +2398,18 @@ index 00000000..aea52b5c
 +std::unique_ptr<EvictionGuard> guard;
 +} // namespace
 +
++/// Only our own Turnip knows TU_DRM_FD and takes handles; the file that names it says so.
++static bool DriverTakesHandles() {
++    const char* const wanted = std::getenv("SHADPS4_PRIVATE_MEMORY"); // 0: shared, as before
++    const char* const path = std::getenv("VK_DRIVER_FILES");
++    if ((wanted && wanted[0] == '0') || !path) {
++        return false;
++    }
++    std::ifstream file{path};
++    const std::string text{std::istreambuf_iterator<char>{file}, {}};
++    return text.find("takes_msm_handles") != std::string::npos;
++}
++
 +bool Init(u64 backing_size) {
 +    const char* env = std::getenv("SHADPS4_DMAHEAP");
 +    if (!env || (env[0] != '1' && env[0] != '2')) {
@@ -2312,6 +2427,18 @@ index 00000000..aea52b5c
 +                close(drm_fd); // and with it the buffer, which would count as evicted
 +                drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 +            }
++        }
++        if (coherent_mode && DriverTakesHandles()) {
++            drm_msm_param param{};
++            param.pipe = MSM_PIPE_3D0;
++            param.param = 0x16; // MSM_PARAM_EN_VM_BIND, before anything else happens on the file
++            param.value = 1;
++            private_mode = ioctl(drm_fd, DRM_IOCTL_MSM_SET_PARAM, &param) == 0;
++            if (private_mode) {
++                setenv("TU_DRM_FD", std::to_string(drm_fd).c_str(), 1);
++            }
++            LOG_WARNING(Kernel_Vmm, "[private] guest memory belongs to our GPU context alone: {}",
++                        private_mode ? "yes" : strerror(errno));
 +        }
 +        LOG_INFO(Kernel_Vmm, "Coherent GPU guest memory (msm cached-coherent buffers): {}",
 +                 coherent_mode ? "on" : "unavailable, using dma-heap");
@@ -2923,10 +3050,10 @@ index 00000000..aea52b5c
 +#endif
 diff --git a/src/core/kernel/dmaheap_backing.h b/src/core/kernel/dmaheap_backing.h
 new file mode 100644
-index 00000000..bfa19133
+index 00000000..a05d04d2
 --- /dev/null
 +++ b/src/core/kernel/dmaheap_backing.h
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,112 @@
 +// SPDX-FileCopyrightText: Copyright 2026 TLOU2-ARM contributors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3004,6 +3131,9 @@ index 00000000..bfa19133
 +u64 MisplacedPages(u64 addr, u64 size, u64* first);
 +/// fd of the chunk holding phys right now, without allocating (-1 for a hole).
 +int CurrentChunkFd(u64 phys);
++/// Chunks that are private to our GPU context have a number from here on in place of an fd: this
++/// plus their handle.
++constexpr int FirstPrivateChunk = 1 << 24;
 +
 +/// Allocated bytes per 256 MiB guest region, as (region start, bytes), largest first.
 +std::vector<std::pair<u64, u64>> UsageByRegion();
@@ -4879,7 +5009,7 @@ index 4b706727..e2444909 100644
      int sa_flags;
      Sigset sa_mask;
 diff --git a/src/core/libraries/kernel/threads/pthread.cpp b/src/core/libraries/kernel/threads/pthread.cpp
-index 6424f015..8522443d 100644
+index 6424f015..faf2b202 100644
 --- a/src/core/libraries/kernel/threads/pthread.cpp
 +++ b/src/core/libraries/kernel/threads/pthread.cpp
 @@ -1,6 +1,7 @@
@@ -4920,7 +5050,23 @@ index 6424f015..8522443d 100644
      cup.routine_arg = pthread;
      cup.onheap = 0;
      cup.prev = curthread->cleanup;
-@@ -293,8 +299,15 @@ static void* RunThread(void* arg) {
+@@ -277,6 +283,15 @@ static void* RunThread(void* arg) {
+     g_curthread = curthread;
+     g_curhostthread = curthread->GetHostContext();
+     Common::SetCurrentThreadName(curthread->GetName().c_str());
++    // The workers of the game keep all cores busy; without this the kernel's own thread that hands
++    // work to the GPU waits for up to 6 ms until one of them has had its turn.
++    static const u32 worker_slice_ms = [] {
++        const char* const env = std::getenv("SHADPS4_WORKER_SLICE_MS");
++        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 20u;
++    }();
++    if (worker_slice_ms != 0 && curthread->GetName().starts_with("NdJobWorker")) {
++        Common::SetCurrentThreadSlice(std::chrono::milliseconds{worker_slice_ms});
++    }
+     DebugState.AddCurrentThreadToGuestList();
+     if (curthread->tcb) {
+         Core::InitializeTLS();
+@@ -293,8 +308,15 @@ static void* RunThread(void* arg) {
          (void*)(((size_t)curthread->attr.stackaddr_attr + curthread->attr.stacksize_attr) & (~15));
      auto* const stack_base =
          static_cast<char*>(curthread->attr.stackaddr_attr) + curthread->attr.stacksize_attr;
@@ -4937,7 +5083,7 @@ index 6424f015..8522443d 100644
  
      /* Remove thread from tracking */
      DebugState.RemoveCurrentThreadFromGuestList();
-@@ -476,7 +489,7 @@ int PS4_SYSV_ABI posix_getpid() {
+@@ -476,7 +498,7 @@ int PS4_SYSV_ABI posix_getpid() {
  }
  
  int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
@@ -4946,7 +5092,7 @@ index 6424f015..8522443d 100644
      for (;;) {
          auto state = once_control->state.load();
          if (state == PthreadOnceState::Done) {
-@@ -512,7 +525,8 @@ int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
+@@ -512,7 +534,8 @@ int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
      };
  
      PthreadCleanup cup{};
@@ -4956,7 +5102,7 @@ index 6424f015..8522443d 100644
      cup.routine_arg = once_control;
      cup.onheap = 0;
      cup.prev = g_curthread->cleanup;
-@@ -1097,12 +1111,12 @@ bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
+@@ -1097,12 +1120,12 @@ bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
  
      auto handler = action.__sigaction_handler.handler;
  
@@ -4971,7 +5117,7 @@ index 6424f015..8522443d 100644
          return SigDflHandler(sig);
      }
  
-@@ -1380,7 +1394,7 @@ int PS4_SYSV_ABI posix_pthread_get_user_context_np(PthreadT thread, Ucontext* ct
+@@ -1380,7 +1403,7 @@ int PS4_SYSV_ABI posix_pthread_get_user_context_np(PthreadT thread, Ucontext* ct
      const uintptr_t stack_base = reinterpret_cast<uintptr_t>(thread->attr.stackaddr_attr);
      const size_t stack_size = thread->attr.stacksize_attr;
      const uintptr_t stack_top = stack_base + stack_size;
@@ -18634,7 +18780,7 @@ index f601c277..d4926652 100644
          buffer_ci.flags |=
              vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 1f7ffc05..c91e8c7e 100644
+index 1f7ffc05..57ea5973 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -1,12 +1,26 @@
@@ -19895,14 +20041,14 @@ index 1f7ffc05..c91e8c7e 100644
 +            begin = range_begin;
 +        }
 +        end = range_end;
-+    }
+     }
 +    synchronize();
 +}
 +
 +void BufferCache::SetArenaAddress(u64 page, vk::DeviceAddress address) {
 +    if (!null_arena) {
 +        return;
-     }
++    }
 +    const u64 entry = (blocks_per_arena_page - 1) * NUM_ARENA_PAGES + page;
 +    runtime.UpdateBuffer(bda_pagetable_buffer.get(), entry * sizeof(address), &address,
 +                         sizeof(address));
@@ -19925,7 +20071,7 @@ index 1f7ffc05..c91e8c7e 100644
          }
          return address_space[first_page];
      }
-@@ -378,10 +1442,417 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+@@ -378,10 +1442,422 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
      for (u32 page = 0; page < (last_size >> ARENA_PAGE_BITS); ++page) {
          address_space[base_page + page] = new_arena;
      }
@@ -20036,14 +20182,19 @@ index 1f7ffc05..c91e8c7e 100644
 +    if (inserted) {
 +        const int fd = ChunkFd(chunk * ChunkSize);
 +        it->second.fd = fd;
-+        const int import_fd = fd >= 0 ? dup(fd) : -1;
-+        if (import_fd >= 0) {
++        // Our own driver takes the handle of a private chunk as a negative number
++        const bool is_private = fd >= FirstPrivateChunk;
++        const int import_fd = is_private ? -(fd - FirstPrivateChunk) - 2
++                              : fd >= 0  ? dup(fd)
++                                         : -1;
++        if (is_private || import_fd >= 0) {
 +            const auto device = instance.GetDevice();
-+            const auto props = device.getMemoryFdPropertiesKHR(
-+                vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, import_fd);
-+            const u32 bits = props.result == vk::Result::eSuccess
-+                                 ? props.value.memoryTypeBits & arena_memory_type_bits
-+                                 : 0;
++            u32 bits = arena_memory_type_bits;
++            if (!is_private) {
++                const auto props = device.getMemoryFdPropertiesKHR(
++                    vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, import_fd);
++                bits &= props.result == vk::Result::eSuccess ? props.value.memoryTypeBits : 0;
++            }
 +            // Coherent chunks: the host-cached coherent type matches the buffer's own caching.
 +            auto type = IsCoherent(phys)
 +                            ? FindMemoryType(instance.GetMemoryProperties(),
@@ -20344,7 +20495,7 @@ index 1f7ffc05..c91e8c7e 100644
      u32 resident_blocks{};
      IntervalList bind_ranges;
      resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
-@@ -392,53 +1863,151 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
+@@ -392,53 +1868,151 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
      if (bind_ranges.Empty()) {
          return;
      }
@@ -20530,7 +20681,7 @@ index 1f7ffc05..c91e8c7e 100644
      }
  
      if (has_bda) {
-@@ -451,11 +2020,98 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -451,11 +2025,98 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
                                      bool is_written, bool is_texel_buffer) {
      boost::container::small_vector<vk::BufferCopy, 4> copies;
      size_t total_size_bytes{};
@@ -20634,7 +20785,7 @@ index 1f7ffc05..c91e8c7e 100644
          const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
          for (auto& copy : copies) {
              memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
-@@ -464,6 +2120,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -464,6 +2125,48 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
          }
          staging.Flush();
          runtime.CopyBuffer(staging.buffer, arena, copies);
@@ -20683,7 +20834,7 @@ index 1f7ffc05..c91e8c7e 100644
      }
      if (is_texel_buffer && !is_written) {
          return SynchronizeMemoryFromImage(arena, device_addr, size);
-@@ -471,11 +2169,52 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+@@ -471,11 +2174,52 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
      return false;
  }
  
@@ -20738,7 +20889,7 @@ index 1f7ffc05..c91e8c7e 100644
              return true;
          } else if (meta->type == TextureCache::MetaType::CMask) {
              if (meta->clear_mask == -1) {
-@@ -503,9 +2242,23 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
+@@ -503,9 +2247,23 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
          return false;
      }
      Image& image = texture_cache.GetImage(image_id);
@@ -20765,7 +20916,7 @@ index 1f7ffc05..c91e8c7e 100644
      const u64 arena_offset = arena->Offset(device_addr);
      boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
      for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
-@@ -571,7 +2324,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+@@ -571,7 +2329,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
      };
  
      info.AddWait(signal_sema, signal_tick);
@@ -27135,7 +27286,7 @@ index 00000000..ca6cbfa6
 +} // namespace IndexDump
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a7740988..e334d6bf 100644
+index a7740988..8bf5f154 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
 @@ -11,6 +11,7 @@
@@ -27154,7 +27305,7 @@ index a7740988..e334d6bf 100644
      depth_range_unrestricted = add_extension(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
      dynamic_state_3 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
      if (dynamic_state_3) {
-@@ -360,7 +362,10 @@ bool Instance::CreateDevice() {
+@@ -360,7 +362,16 @@ bool Instance::CreateDevice() {
      }
      image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
      supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -27162,10 +27313,29 @@ index a7740988..e334d6bf 100644
 +                              add_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
      shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
 +    buffer_marker = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
++    // Without it other programs that draw all the time (the hidden desktop, for one) may go first:
++    // on Linux with msm OpenGL programs start two steps above a Vulkan program that asks for
++    // nothing. The compositor stays above the game.
++    const char* const priority_env = std::getenv("SHADPS4_GPU_PRIORITY");
++    const bool asks_priority = (!priority_env || priority_env[0] != '0') &&
++                               add_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
      if (shader_clock) {
          shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
          LOG_INFO(Render_Vulkan, "- shaderSubgroupClock: {}",
-@@ -433,6 +438,14 @@ bool Instance::CreateDevice() {
+@@ -390,7 +401,11 @@ bool Instance::CreateDevice() {
+     }
+ 
+     static constexpr std::array queue_priorities = {1.0f};
+-    const vk::DeviceQueueCreateInfo queue_info = {
++    const vk::DeviceQueueGlobalPriorityCreateInfoKHR global_priority = {
++        .globalPriority = vk::QueueGlobalPriorityKHR::eHigh,
++    };
++    vk::DeviceQueueCreateInfo queue_info = {
++        .pNext = asks_priority ? &global_priority : nullptr,
+         .queueFamilyIndex = queue_family_index,
+         .queueCount = static_cast<u32>(queue_priorities.size()),
+         .pQueuePriorities = queue_priorities.data(),
+@@ -433,6 +448,14 @@ bool Instance::CreateDevice() {
                  .shaderImageGatherExtended = features.shaderImageGatherExtended,
                  .shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats,
                  .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
@@ -27180,7 +27350,7 @@ index a7740988..e334d6bf 100644
                  .shaderClipDistance = features.shaderClipDistance,
                  .shaderFloat64 = features.shaderFloat64,
                  .shaderInt64 = features.shaderInt64,
-@@ -453,6 +466,10 @@ bool Instance::CreateDevice() {
+@@ -453,6 +476,10 @@ bool Instance::CreateDevice() {
              .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
              .shaderFloat16 = vk12_features.shaderFloat16,
              .shaderInt8 = vk12_features.shaderInt8,
@@ -27191,7 +27361,7 @@ index a7740988..e334d6bf 100644
              .scalarBlockLayout = vk12_features.scalarBlockLayout,
              .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
              .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,
-@@ -470,6 +487,9 @@ bool Instance::CreateDevice() {
+@@ -470,6 +497,9 @@ bool Instance::CreateDevice() {
              .maintenance4 = vk13_features.maintenance4,
          },
          // Extensions
@@ -27201,7 +27371,7 @@ index a7740988..e334d6bf 100644
          vk::PhysicalDeviceCustomBorderColorFeaturesEXT{
              .customBorderColors = true,
              .customBorderColorWithoutFormat = true,
-@@ -583,6 +603,9 @@ bool Instance::CreateDevice() {
+@@ -583,6 +613,9 @@ bool Instance::CreateDevice() {
      if (!maintenance_8) {
          device_chain.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
      }
@@ -27211,7 +27381,24 @@ index a7740988..e334d6bf 100644
      if (!attachment_feedback_loop) {
          device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
          device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
-@@ -611,6 +634,7 @@ bool Instance::CreateDevice() {
+@@ -604,6 +637,16 @@ bool Instance::CreateDevice() {
+     }
+ 
+     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
++    if (device_result != vk::Result::eSuccess && asks_priority) {
++        LOG_WARNING(Render_Vulkan, "[priority] high GPU priority refused: {}",
++                    vk::to_string(device_result));
++        queue_info.pNext = nullptr;
++        auto plain = physical_device.createDeviceUnique(device_chain.get());
++        device_result = plain.result;
++        dev = std::move(plain.value);
++    } else if (asks_priority) {
++        LOG_WARNING(Render_Vulkan, "[priority] the GPU serves the game before other programs");
++    }
+     if (device_result != vk::Result::eSuccess) {
+         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
+         return false;
+@@ -611,6 +654,7 @@ bool Instance::CreateDevice() {
      device = std::move(dev);
  
      VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
@@ -27219,7 +27406,7 @@ index a7740988..e334d6bf 100644
  
      graphics_queue = device->getQueue(queue_family_index, 0);
      present_queue = device->getQueue(queue_family_index, 0);
-@@ -661,6 +685,9 @@ void Instance::CreateAllocator() {
+@@ -661,6 +705,9 @@ void Instance::CreateAllocator() {
                                                    : VmaAllocatorCreateFlags{},
          .physicalDevice = physical_device,
          .device = *device,
@@ -27229,7 +27416,7 @@ index a7740988..e334d6bf 100644
          .pVulkanFunctions = &functions,
          .instance = *instance,
          .vulkanApiVersion = TargetVulkanApiVersion,
-@@ -682,6 +709,8 @@ void Instance::CollectDeviceParameters() {
+@@ -682,6 +729,8 @@ void Instance::CollectDeviceParameters() {
  
      driver_id = driver.driverID;
      vendor_name = driver.driverName.data();
@@ -27238,7 +27425,7 @@ index a7740988..e334d6bf 100644
  
      const std::string model_name{GetModelName()};
      const std::string driver_version = GetDriverVersionName();
-@@ -798,6 +827,15 @@ void Instance::CollectToolingInfo() const {
+@@ -798,6 +847,15 @@ void Instance::CollectToolingInfo() const {
      }
  }
  

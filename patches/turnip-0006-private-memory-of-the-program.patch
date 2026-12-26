@@ -1,0 +1,205 @@
+diff -ru a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc	2026-12-26 16:57:46.876876682 +0100
++++ b/src/freedreno/vulkan/tu_device.cc	2026-12-26 16:57:46.852877625 +0100
+@@ -3716,7 +3716,8 @@
+                            alloc_flags, fd_info->fd);
+       if (result == VK_SUCCESS) {
+          /* take ownership and close the fd */
+-         close(fd_info->fd);
++         if (fd_info->fd >= 0)
++            close(fd_info->fd);
+       }
+    } else if (mem->vk.ahardware_buffer) {
+ #if DETECT_OS_ANDROID
+diff -ru a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc	2026-12-26 16:57:46.848877782 +0100
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc	2026-12-26 16:57:46.852877625 +0100
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "util/os_time.h"
+ #include "drm-uapi/msm_drm.h"
+ 
+ #include <errno.h>
+@@ -250,7 +251,16 @@
+ static VkResult
+ msm_device_init(struct tu_device *dev)
+ {
+-   int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);
++   /* TU_DRM_FD: the program has opened the GPU itself, with VM_BIND switched on, and
++    * wants its own buffers in the same context (see msm_bo_init_handle). The first
++    * device gets it.
++    */
++   static int shared_fd_used;
++   const char *shared_fd = getenv("TU_DRM_FD");
++   const bool is_shared = shared_fd && dev->physical_device->has_vm_bind &&
++                          p_atomic_cmpxchg(&shared_fd_used, 0, 1) == 0;
++   int fd = is_shared ? fcntl(atoi(shared_fd), F_DUPFD_CLOEXEC, 3)
++                      : open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+       return vk_startup_errorf(
+             dev->physical_device->instance, VK_ERROR_INITIALIZATION_FAILED,
+@@ -259,7 +269,7 @@
+ 
+    int ret;
+    if (dev->physical_device->has_vm_bind) {
+-      ret = tu_try_enable_vm_bind(fd);
++      ret = is_shared ? 0 : tu_try_enable_vm_bind(fd);
+       if (ret != 0) {
+          return vk_startup_errorf(dev->physical_device->instance,
+                                   VK_ERROR_INITIALIZATION_FAILED,
+@@ -625,6 +635,8 @@
+    return VK_SUCCESS;
+ }
+ 
++static int tu_num_maps, tu_num_unmaps;
++
+ /* Performs a VM_BIND mapping operation on the driver-internal VM_BIND queue
+  * from the BO memory to an iova range.  No in fences are provided, so the CPU
+  * may proceed with the operation immediately (and thus, unmap operations need
+@@ -641,8 +653,15 @@
+                uint64_t iova, uint32_t gem_handle, uint64_t bo_offset,
+                uint64_t range)
+ {
++   /* No submission has to wait until something is gone. A later map of the same
++    * range comes after it, because it goes through the same queue.
++    */
++   static const bool wait_for_unmaps = getenv("TU_WAIT_UNMAPS") != NULL;
++   const bool wants_fence = map_op != MSM_VM_BIND_OP_UNMAP || wait_for_unmaps;
++   p_atomic_inc(map_op == MSM_VM_BIND_OP_UNMAP ? &tu_num_unmaps : &tu_num_maps);
++
+    struct drm_msm_vm_bind req = {
+-      .flags = MSM_VM_BIND_FENCE_FD_OUT,
++      .flags = wants_fence ? MSM_VM_BIND_FENCE_FD_OUT : 0u,
+       .nr_ops = 1,
+       .queue_id = dev->vm_bind_queue_id,
+       .op_stride = sizeof(drm_msm_vm_bind_op),
+@@ -664,6 +683,9 @@
+    if (ret)
+       return vk_device_set_lost(&dev->vk, "BO map failed: %m");
+ 
++   if (!wants_fence)
++      return VK_SUCCESS;
++
+    int old_fence;
+    u_rwlock_wrlock(&dev->vm_bind_fence_lock);
+    old_fence = dev->vm_bind_fence_fd;
+@@ -961,6 +983,40 @@
+    return result;
+ }
+ 
++/* A buffer that the program made on the file of TU_DRM_FD, by its handle. Unlike one
++ * that comes as a dma-buf it may be private to the VM (MSM_BO_NO_SHARE): the kernel
++ * locks every shared buffer of a VM one by one for each submission.
++ * The handle must stay open for as long as the memory object lives, which closes it.
++ */
++static VkResult
++msm_bo_init_handle(struct tu_device *dev,
++                   struct tu_bo **out_bo,
++                   uint64_t size,
++                   enum tu_bo_alloc_flags flags,
++                   uint32_t gem_handle)
++{
++   struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
++   if (bo->refcnt != 0) {
++      p_atomic_inc(&bo->refcnt);
++      *out_bo = bo;
++      return VK_SUCCESS;
++   }
++
++   uint64_t iova;
++   VkResult result = tu_allocate_iova(dev, gem_handle, size, 0, flags, &iova);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = tu_bo_init(dev, NULL, bo, gem_handle, size, iova, flags, "handle");
++   if (result != VK_SUCCESS) {
++      tu_free_iova(dev, iova, size);
++      memset(bo, 0, sizeof(*bo));
++   } else {
++      *out_bo = bo;
++   }
++   return result;
++}
++
+ static VkResult
+ msm_bo_init_dmabuf(struct tu_device *dev,
+                    struct tu_bo **out_bo,
+@@ -968,6 +1024,9 @@
+                    enum tu_bo_alloc_flags flags,
+                    int prime_fd)
+ {
++   if (prime_fd < -2)
++      return msm_bo_init_handle(dev, out_bo, size, flags, -prime_fd - 2);
++
+    flags = (enum tu_bo_alloc_flags)(flags | TU_BO_ALLOC_DMABUF);
+ 
+    /* lseek() to get the real size */
+@@ -1225,6 +1284,39 @@
+       return 0;
+ }
+ 
++/* TU_SUBMIT_LOG=1: how long submissions take on their way into the kernel */
++static const bool tu_submit_log = getenv("TU_SUBMIT_LOG") != NULL;
++
++static void
++tu_log_submit(int64_t t0, int64_t t1, int64_t t2, unsigned bos, unsigned waits, unsigned implicit)
++{
++   static const int64_t limits[] = { 100000, 300000, 1000000, 3000000, INT64_MAX };
++   static int64_t lock_ns, call_ns, last;
++   static unsigned n, num_waits, lock_h[5], call_h[5];
++   lock_ns += t1 - t0;
++   call_ns += t2 - t1;
++   num_waits += waits != 0;
++   for (int i = 0; i < 5; i++) {
++      if (t1 - t0 < limits[i]) { lock_h[i]++; break; }
++   }
++   for (int i = 0; i < 5; i++) {
++      if (t2 - t1 < limits[i]) { call_h[i]++; break; }
++   }
++   if (++n == 1000) {
++      fprintf(stderr, "[submit] 1000 in %.0f ms: %d maps, %d unmaps, %u bos, %u with waits, %u implicit; lock %.3f ms"
++              " (<.1 %u <.3 %u <1 %u <3 %u more %u); call %.3f ms (<.1 %u <.3 %u <1 %u <3 %u more %u)\n",
++              (t2 - last) / 1e6, p_atomic_xchg(&tu_num_maps, 0),
++              p_atomic_xchg(&tu_num_unmaps, 0), bos, num_waits, implicit, lock_ns / 1e9, lock_h[0], lock_h[1],
++              lock_h[2], lock_h[3], lock_h[4], call_ns / 1e9, call_h[0], call_h[1], call_h[2],
++              call_h[3], call_h[4]);
++      n = num_waits = 0;
++      lock_ns = call_ns = 0;
++      last = t2;
++      memset(lock_h, 0, sizeof(lock_h));
++      memset(call_h, 0, sizeof(call_h));
++   }
++}
++
+ static VkResult
+ msm_queue_submit(struct tu_queue *queue, void *_submit,
+                  struct vk_sync_wait *waits, uint32_t wait_count,
+@@ -1435,6 +1527,8 @@
+       }
+    } else {
+       uint32_t flags = MSM_PIPE_3D0;
++      const int64_t log_t0 = tu_submit_log ? os_time_get_nano() : 0;
++      int64_t log_t1 = 0;
+ 
+       if (wait_count || extra_wait_count)
+          flags |= MSM_SUBMIT_SYNCOBJ_IN;
+@@ -1516,12 +1610,17 @@
+          .syncobj_stride = sizeof(struct drm_msm_syncobj),
+       };
+ 
++      if (tu_submit_log)
++         log_t1 = os_time_get_nano();
+       {
+          MESA_TRACE_SCOPE("DRM_MSM_GEM_SUBMIT");
+          ret = drmCommandWriteRead(queue->device->fd,
+                                  DRM_MSM_GEM_SUBMIT,
+                                  &req, sizeof(req));
+       }
++      if (tu_submit_log)
++         tu_log_submit(log_t0, log_t1, os_time_get_nano(), req.nr_bos, wait_count,
++                       queue->device->implicit_sync_bo_count);
+ 
+       if (has_vm_bind)
+          u_rwlock_rdunlock(&queue->device->vm_bind_fence_lock);

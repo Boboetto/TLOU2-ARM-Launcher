@@ -35,6 +35,6 @@ fi
 in_box nice -n 10 ninja -C "$BUILD" -j"$JOBS" src/freedreno/vulkan/libvulkan_freedreno.so
 cp "$BUILD/src/freedreno/vulkan/libvulkan_freedreno.so" "$OUT/lib.new"
 mv "$OUT/lib.new" "$OUT/libvulkan_freedreno.so"
-printf '{"ICD": {"api_version": "1.4.335", "library_path": "%s"}, "file_format_version": "1.0.1"}\n' \
+printf '{"ICD": {"api_version": "1.4.335", "library_path": "%s"}, "file_format_version": "1.0.1", "takes_msm_handles": true}\n' \
   "$OUT/libvulkan_freedreno.so" >"$OUT/icd.json"
 log "Built $OUT/libvulkan_freedreno.so"

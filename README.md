@@ -91,6 +91,19 @@ wait for an idle GPU (nobody here calls `vkCmdDispatchBase`).
 `patches/turnip-0004-*`: with a marker value of its own, `vkCmdWriteBufferMarker2AMD` writes the number
 of samples drawn so far, as the console's pixel counters do. The game leaves hidden meshes out with it.
 `patches/turnip-0005-*`: tells where the machine code of a shader is; only the measuring tools use it.
+`patches/turnip-0006-*`: guest memory as private buffers of the game's own GPU context (`TU_DRM_FD`, a GEM
+handle as negative fd on import). The kernel locks every buffer that could be shared one by one for each
+submission: 0.42 ms with 800 of them, 0.07 without. Submissions also stop waiting for memory that is only
+being unmapped.
+
+### Keeping the GPU at work
+
+A GPU that waits is lost time; these three took Ellie's room from 19.7 to 22 fps with the same picture.
+- `SHADPS4_GPU_PRIORITY=0` switches off: the game asks for high GPU priority. Without it the hidden desktop goes first.
+- `SHADPS4_PRIVATE_MEMORY=0` switches off: private guest memory, see `turnip-0006`. Only with a driver whose
+  `icd.json` says `takes_msm_handles`.
+- `SHADPS4_WORKER_SLICE_MS=0` switches off: the workers of the game get time slices of 20 ms, so that the kernel
+  thread which feeds the GPU gets a core at once.
 
 ### Shaders changed when they are loaded
 
