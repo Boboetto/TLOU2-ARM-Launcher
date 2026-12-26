@@ -105,7 +105,7 @@ cd "$HOME/.local/share/shadPS4"
 systemd-run --user --scope --quiet --unit="$UNIT" \
   -p MemoryHigh="$GAME_MEM_HIGH" -p MemoryMax="$GAME_MEM_MAX" -p MemorySwapMax="$GAME_SWAP_MAX" \
   env FEX_ROOTFS="${FEX_ROOTFS:-/usr/share/guestos/fex-mesa}" FEX_X87REDUCEDPRECISION=1 FEX_MULTIBLOCK=0 \
-  ${RUNNER[@]+"${RUNNER[@]}"} "$SHADPS4_BIN" -g "$GAME_DIR" "$@" >"$OUTLOG" 2>&1 9>&- &
+  ${RUNNER[@]+"${RUNNER[@]}"} "$SHADPS4_BIN" -g "$GAME_DIR" ${SHADPS4_FULLSCREEN:+--fullscreen "$SHADPS4_FULLSCREEN"} "$@" >"$OUTLOG" 2>&1 9>&- &
 LAUNCH=$!
 
 stop_game() {

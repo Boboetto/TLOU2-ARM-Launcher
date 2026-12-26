@@ -100,6 +100,13 @@ The shader cache keeps the plain translation; these changes are made when a shad
 - `SHADPS4_SIMPLE_CLAMPS=0` switches off: the median of a value and two constants becomes one clamp.
 - `SHADPS4_PRIVATE_WORDS=0` switches off: barriers of shared memory are left out of shaders in which every access is a row of 64 words indexed by the lane, because then no thread ever sees a word of another one. A light shader with 24 of them became 18 % faster.
 
+- `SHADPS4_REWRITTEN_SHADERS=0` switches off: a few full-screen shaders are replaced by versions of our own for a mobile GPU, with the same result.
+
+### Less work per frame
+
+- `SHADPS4_JOIN_INDIRECT=0` switches off: hundreds of indirect dispatches of a few groups each, in the ray jobs of the game, are gathered and run fourteen at a time.
+- `SHADPS4_STILL_SHADOWS=0` switches off (`=2` logs): every lamp keeps a map of what stands still. Its shadow map starts as a copy of it and only what moves is drawn. A draw counts as still when all words that its shaders really read are those of the last frames and nothing of it was written by the GPU.
+
 ### Shaders of the game on the CPU
 
 A few shaders of the game (cloth, hair) are single groups that keep a mobile GPU almost idle. They can
