@@ -3459,6 +3459,72 @@ index dfddf4dc..10680acc 100644
      const auto unmap_all = [&] {
          SelfUnloadImage(*image_params.memory, std::exchange(image_params.image_base, 0),
                          image_params.mapsize);
+diff --git a/src/core/libraries/audio/audioout.cpp b/src/core/libraries/audio/audioout.cpp
+index 3777d78d..a432b0d1 100644
+--- a/src/core/libraries/audio/audioout.cpp
++++ b/src/core/libraries/audio/audioout.cpp
+@@ -323,14 +323,31 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
+         Common::SetCurrentThreadName(thread_name.c_str());
+     }
+ 
+-    Common::AccurateTimer timer(
+-        std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate));
++    const std::chrono::nanoseconds interval{1000000000ULL * port->buffer_frames /
++                                            port->sample_rate};
++    Common::AccurateTimer timer(interval);
+ 
+     while (true) {
+         timer.Start();
+ 
+         {
+             std::unique_lock lock{port->mutex};
++            // The game may be late with its next buffer. Going on without it would lose the time of
++            // one buffer for good, and the reserve would run dry again and again.
++            // SHADPS4_AUDIO_WAIT=0: goes on without it.
++            static const bool waits = [] {
++                const char* const env = std::getenv("SHADPS4_AUDIO_WAIT");
++                return !env || env[0] != '0';
++            }();
++            if (waits && !port->output_ready && port->impl && !stop.stop_requested()) {
++                constexpr std::chrono::milliseconds Pause{100};
++                if (!port->ready_cv.wait_for(lock, stop, Pause,
++                                             [&] { return port->output_ready; })) {
++                    // The game plays nothing at the moment: nothing to catch up with
++                    timer = Common::AccurateTimer{interval};
++                    timer.Start();
++                }
++            }
+             if (!port->impl || stop.stop_requested()) {
+                 break;
+             }
+@@ -854,6 +871,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
+         if (ptr != nullptr) {
+             std::memcpy(port->output_buffer, ptr, port->BufferSize());
+             port->output_ready = true;
++            port->ready_cv.notify_one();
+             samples_sent = port->buffer_frames;
+         }
+     }
+@@ -962,6 +980,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
+         if (param[i].ptr != nullptr) {
+             std::memcpy(ports[i]->output_buffer, param[i].ptr, ports[i]->BufferSize());
+             ports[i]->output_ready = true;
++            ports[i]->ready_cv.notify_one();
+         }
+     }
+ 
+diff --git a/src/core/libraries/audio/audioout.h b/src/core/libraries/audio/audioout.h
+index 75814537..54e50921 100644
+--- a/src/core/libraries/audio/audioout.h
++++ b/src/core/libraries/audio/audioout.h
+@@ -330,6 +330,7 @@ struct PortOut {
+ 
+     void* output_buffer = nullptr;
+     std::condition_variable_any output_cv;
++    std::condition_variable_any ready_cv; ///< output_ready has become true
+     bool output_ready = false;
+     bool closing = false;
+     u32 output_waiters = 0;
 diff --git a/src/core/libraries/audio/sdl_audio_out.cpp b/src/core/libraries/audio/sdl_audio_out.cpp
 index b1d70edc..f773191e 100644
 --- a/src/core/libraries/audio/sdl_audio_out.cpp

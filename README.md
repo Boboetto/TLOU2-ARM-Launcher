@@ -120,6 +120,11 @@ The shader cache keeps the plain translation; these changes are made when a shad
 - `SHADPS4_JOIN_INDIRECT=0` switches off: hundreds of indirect dispatches of a few groups each, in the ray jobs of the game, are gathered and run fourteen at a time.
 - `SHADPS4_STILL_SHADOWS=0` switches off (`=2` logs): every lamp keeps a map of what stands still. Its shadow map starts as a copy of it and only what moves is drawn. A draw counts as still when all words that its shaders really read are those of the last frames and nothing of it was written by the GPU.
 
+### Sound without gaps
+
+`SHADPS4_AUDIO_WAIT=0` switches off: the output thread waits for a buffer that the game brings late and then catches
+up. Before, it went on without it and lost that time for good (411 gaps in one test run, 20 now).
+
 ### Shaders of the game on the CPU
 
 A few shaders of the game (cloth, hair) are single groups that keep a mobile GPU almost idle. They can
