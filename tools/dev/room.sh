@@ -1,0 +1,3 @@
+#!/bin/bash
+# room.sh <name>...: the [stats] lines of Ellie's room (1280-1310 draws) of finished runs: fps, renderer ms, Mcycles, GPU ms
+cd ~/Progetti/TLOU2-ARM; for f in "$@"; do L=$(cat work/s/$f.log); echo "$f $(sed 's/\x1b\[[0-9;]*m//g' $L | grep -a '\[stats\]' | sed -E 's/.*\[stats\] ([0-9.]+) fps.*: cpu ([0-9]+) idle ([0-9]+).*draws ([0-9]+) dispatches ([0-9]+).*gpu ([0-9.]+) Mcycles, ([0-9.]+) ms.*/\4 \1 \2 \3 \5 \6 \7/' | awk '$1>1280&&$1<1311{n++;for(i=1;i<8;i++)s[i]+=$i}END{if(n)printf "%d samples: %.0f draws, %.2f fps, renderer %.1f ms (idle %.1f), %.0f dispatches, %.1f Mcycles, GPU %.1f ms",n,s[1]/n,s[2]/n,s[3]/n,s[4]/n,s[5]/n,s[6]/n,s[7]/n}')"; done

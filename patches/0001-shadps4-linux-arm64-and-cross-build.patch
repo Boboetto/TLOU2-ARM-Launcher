@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..68254ae4 100644
+index bb5e1418..9c917516 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
@@ -64,7 +64,7 @@ index bb5e1418..68254ae4 100644
  set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/recompiler.cpp
                        src/shader_recompiler/recompiler.h
-@@ -1125,6 +1152,12 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1125,6 +1152,14 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/specialization.h
                        src/shader_recompiler/backend/bindings.h
                        src/shader_recompiler/backend/spirv/emit_spirv.cpp
@@ -72,12 +72,14 @@ index bb5e1418..68254ae4 100644
 +                      src/shader_recompiler/backend/spirv/join_dispatches.h
 +                      src/shader_recompiler/backend/spirv/light_reach.cpp
 +                      src/shader_recompiler/backend/spirv/light_reach.h
++                      src/shader_recompiler/backend/spirv/private_words.cpp
++                      src/shader_recompiler/backend/spirv/private_words.h
 +                      src/shader_recompiler/backend/spirv/simple_clamps.cpp
 +                      src/shader_recompiler/backend/spirv/simple_clamps.h
                        src/shader_recompiler/backend/spirv/emit_spirv.h
                        src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
-@@ -1142,6 +1175,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1142,6 +1177,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/backend/spirv/emit_spirv_ordered_count.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
@@ -86,7 +88,7 @@ index bb5e1418..68254ae4 100644
                        src/shader_recompiler/backend/spirv/emit_spirv_select.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_shared_memory.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
-@@ -1188,6 +1223,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1188,6 +1225,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/ir/passes/lower_wave64_pass.cpp
                        src/shader_recompiler/ir/passes/phi_simplification_pass.cpp
                        src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
@@ -94,7 +96,7 @@ index bb5e1418..68254ae4 100644
                        src/shader_recompiler/ir/passes/resource_discover_pass.cpp
                        src/shader_recompiler/ir/passes/resource_pass.h
                        src/shader_recompiler/ir/passes/resource_patching_pass.cpp
-@@ -1236,6 +1272,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1236,6 +1274,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
  )
  
  set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
@@ -106,7 +108,7 @@ index bb5e1418..68254ae4 100644
                 src/video_core/amdgpu/liverpool.cpp
                 src/video_core/amdgpu/liverpool.h
                 src/video_core/amdgpu/pixel_format.cpp
-@@ -1269,6 +1310,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1269,6 +1312,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
@@ -117,7 +119,7 @@ index bb5e1418..68254ae4 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-@@ -1276,6 +1321,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1276,6 +1323,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_instance.h
                 src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_cache.h
@@ -126,7 +128,7 @@ index bb5e1418..68254ae4 100644
                 src/video_core/renderer_vulkan/vk_pipeline_common.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_common.h
                 src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -1286,11 +1333,23 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1286,11 +1335,23 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_presenter.h
                 src/video_core/renderer_vulkan/vk_rasterizer.cpp
                 src/video_core/renderer_vulkan/vk_rasterizer.h
@@ -150,7 +152,7 @@ index bb5e1418..68254ae4 100644
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_semaphore.cpp
                 src/video_core/renderer_vulkan/vk_semaphore.h
-@@ -1413,6 +1472,13 @@ endif()
+@@ -1413,6 +1474,13 @@ endif()
  
  if(NOT ENABLE_TESTS)
  
@@ -164,7 +166,7 @@ index bb5e1418..68254ae4 100644
  add_executable(shadps4
      ${AUDIO_CORE}
      ${IMGUI}
-@@ -1438,6 +1504,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
+@@ -1438,6 +1506,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
  target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
  target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
  target_link_libraries(shadps4 PRIVATE libprotobuf)
@@ -179,7 +181,7 @@ index bb5e1418..68254ae4 100644
  target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
  target_link_libraries(shadps4 PRIVATE zstd::libzstd)
  target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
-@@ -1557,6 +1631,27 @@ if (NOT MSVC)
+@@ -1557,6 +1633,27 @@ if (NOT MSVC)
      target_compile_options(shadps4 PRIVATE -Wno-invalid-offsetof)
  endif()
  
@@ -207,7 +209,7 @@ index bb5e1418..68254ae4 100644
  add_compile_definitions(BOOST_ASIO_STANDALONE)
  
  target_include_directories(shadps4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-@@ -1610,3 +1705,14 @@ else()
+@@ -1610,3 +1707,14 @@ else()
      enable_testing()
      add_subdirectory(tests)
  endif()
@@ -9246,6 +9248,226 @@ index 00000000..dafb5b12
 +/// loop. 'why' tells what did not fit when a loop was found but left as it is.
 +std::vector<std::uint32_t> TestLightReachFirst(std::span<const std::uint32_t> code,
 +                                               std::string* why = nullptr);
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/private_words.cpp b/src/shader_recompiler/backend/spirv/private_words.cpp
+new file mode 100644
+index 00000000..2dacd921
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/private_words.cpp
+@@ -0,0 +1,188 @@
++// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <unordered_map>
++#include <unordered_set>
++
++#include "shader_recompiler/backend/spirv/private_words.h"
++
++namespace Shader::Backend::SPIRV {
++
++namespace {
++
++enum : u32 {
++    OpExecutionMode = 16,
++    OpConstant = 43,
++    OpVariable = 59,
++    OpLoad = 61,
++    OpAccessChain = 65,
++    OpDecorate = 71,
++    OpIAdd = 128,
++    OpShiftRightLogical = 194,
++    OpShiftLeftLogical = 196,
++    OpBitwiseAnd = 199,
++    OpBitCount = 205,
++    OpMemoryBarrier = 225,
++};
++
++constexpr u32 StorageWorkgroup = 4;
++constexpr u32 DecorationBuiltIn = 11;
++constexpr u32 ModeLocalSize = 17;
++constexpr u32 MaxThreads = 64; ///< of a group in one wave: two waves would share the rows
++constexpr u32 MemoryBits = 0xfc0;
++constexpr u32 WorkgroupMemory = 0x100;
++constexpr u32 SubgroupLtMask = 4420;
++constexpr u32 RowBytes = 64 * sizeof(u32);
++
++class Finder {
++public:
++    explicit Finder(std::span<const u32> code_) : code{code_} {}
++
++    bool AllPrivate() {
++        std::vector<u32> accesses;
++        std::unordered_set<u32> shared;
++        bool barriers = false;
++        bool one_wave = false;
++        for (size_t at = 5; at < code.size();) {
++            const u32 op = code[at] & 0xffff;
++            const u32 count = code[at] >> 16;
++            if (count == 0 || at + count > code.size()) {
++                return false;
++            }
++            switch (op) {
++            case OpExecutionMode:
++                if (code[at + 2] == ModeLocalSize && count == 6) {
++                    one_wave = code[at + 3] * code[at + 4] * code[at + 5] <= MaxThreads;
++                }
++                break;
++            case OpConstant:
++                if (count == 4) {
++                    constants.emplace(code[at + 2], code[at + 3]);
++                }
++                break;
++            case OpDecorate:
++                if (count == 4 && code[at + 2] == DecorationBuiltIn &&
++                    code[at + 3] == SubgroupLtMask) {
++                    lane_masks.insert(code[at + 1]);
++                }
++                break;
++            case OpVariable:
++                if (code[at + 3] == StorageWorkgroup) {
++                    shared.insert(code[at + 2]);
++                }
++                break;
++            case OpAccessChain:
++                if (shared.contains(code[at + 3])) {
++                    if (count != 5) {
++                        return false;
++                    }
++                    accesses.push_back(code[at + 4]);
++                    break;
++                }
++                [[fallthrough]];
++            case OpLoad:
++            case OpIAdd:
++            case OpShiftRightLogical:
++            case OpShiftLeftLogical:
++            case OpBitwiseAnd:
++            case OpBitCount:
++                made_at.emplace(code[at + 2], at);
++                break;
++            case OpMemoryBarrier:
++                // Only barriers of shared memory alone
++                if (const auto it = constants.find(code[at + 2]);
++                    it == constants.end() || (it->second & MemoryBits) != WorkgroupMemory) {
++                    return false;
++                }
++                barriers = true;
++                break;
++            }
++            at += count;
++        }
++        // One variable that is an array of words
++        if (!barriers || !one_wave || shared.size() != 1 || accesses.empty()) {
++            return false;
++        }
++        for (const u32 index : accesses) {
++            if (!IsOwnWord(index)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++private:
++    /// An argument of the instruction that made the value, if that is the given one.
++    u32 Arg(u32 id, u32 op, u32 n) const {
++        const auto it = made_at.find(id);
++        return it != made_at.end() && (code[it->second] & 0xffff) == op ? code[it->second + 3 + n]
++                                                                        : 0;
++    }
++
++    bool Is(u32 id, u32 value) const {
++        const auto it = constants.find(id);
++        return it != constants.end() && it->second == value;
++    }
++
++    /// ((lane << 2) + rows * 256) >> 2
++    bool IsOwnWord(u32 index) const {
++        u32 address = Arg(index, OpShiftRightLogical, 0);
++        if (address == 0 || !Is(Arg(index, OpShiftRightLogical, 1), 2)) {
++            return false;
++        }
++        if (const auto it = constants.find(Arg(address, OpIAdd, 1)); it != constants.end()) {
++            if (it->second % RowBytes != 0) {
++                return false;
++            }
++            address = Arg(address, OpIAdd, 0);
++        }
++        const u32 lane = Arg(address, OpShiftLeftLogical, 0);
++        if (lane == 0 || !Is(Arg(address, OpShiftLeftLogical, 1), 2)) {
++            return false;
++        }
++        // The bits of both halves of the mask of the lanes below this one
++        const u32 a = HalfOfMask(Arg(lane, OpIAdd, 0));
++        const u32 b = HalfOfMask(Arg(lane, OpIAdd, 1));
++        return a + b == 3 && a != 0 && b != 0;
++    }
++
++    /// 1 or 2 for the number of bits in the first or second word of the mask, 0 for anything else
++    u32 HalfOfMask(u32 count) const {
++        const u32 bits = Arg(count, OpBitCount, 0);
++        u32 word = Arg(bits, OpBitwiseAnd, 0);
++        if (Is(word, ~0u)) {
++            word = Arg(bits, OpBitwiseAnd, 1);
++        } else if (!Is(Arg(bits, OpBitwiseAnd, 1), ~0u)) {
++            return 0;
++        }
++        const u32 chain = Arg(word, OpLoad, 0);
++        if (chain == 0 || !lane_masks.contains(Arg(chain, OpAccessChain, 0))) {
++            return 0;
++        }
++        const u32 half = Arg(chain, OpAccessChain, 1);
++        return Is(half, 0) ? 1 : Is(half, 1) ? 2 : 0;
++    }
++
++    std::span<const u32> code;
++    std::unordered_map<u32, u32> constants;
++    std::unordered_map<u32, size_t> made_at;
++    std::unordered_set<u32> lane_masks;
++};
++
++} // Anonymous namespace
++
++std::vector<u32> DropBarriersOfPrivateWords(std::span<const u32> code) {
++    if (!Finder{code}.AllPrivate()) {
++        return {};
++    }
++    std::vector<u32> result{code.begin(), code.begin() + 5};
++    result.reserve(code.size());
++    for (size_t at = 5; at < code.size(); at += code[at] >> 16) {
++        if ((code[at] & 0xffff) != OpMemoryBarrier) {
++            result.insert(result.end(), code.begin() + at, code.begin() + at + (code[at] >> 16));
++        }
++    }
++    return result;
++}
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/private_words.h b/src/shader_recompiler/backend/spirv/private_words.h
+new file mode 100644
+index 00000000..62471794
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/private_words.h
+@@ -0,0 +1,20 @@
++// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <span>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Shader::Backend::SPIRV {
++
++/// The console's shader compiler parks registers in shared memory when it runs out of them: word
++/// number (lane of the wave) of a row of 64. Then no thread ever sees a word of another one, and the
++/// barriers that keep accesses to shared memory in order are not needed. This takes them out of the
++/// shaders in which every single access has that form.
++/// Returns an empty vector when nothing is to be changed.
++std::vector<u32> DropBarriersOfPrivateWords(std::span<const u32> code);
 +
 +} // namespace Shader::Backend::SPIRV
 diff --git a/src/shader_recompiler/backend/spirv/simple_clamps.cpp b/src/shader_recompiler/backend/spirv/simple_clamps.cpp
@@ -26989,10 +27211,10 @@ index 00000000..af031ac5
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index e54270f7..521b82a8 100644
+index e54270f7..abbdcc62 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -1,15 +1,26 @@
+@@ -1,15 +1,27 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
@@ -27015,11 +27237,12 @@ index e54270f7..521b82a8 100644
 +#include "shader_recompiler/ir/passes/srt_array.h"
  #include "shader_recompiler/backend/spirv/emit_spirv.h"
 +#include "shader_recompiler/backend/spirv/light_reach.h"
++#include "shader_recompiler/backend/spirv/private_words.h"
 +#include "shader_recompiler/backend/spirv/simple_clamps.h"
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
  #include "shader_recompiler/runtime_info.h"
-@@ -20,7 +31,9 @@
+@@ -20,7 +32,9 @@
  #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -27029,7 +27252,7 @@ index e54270f7..521b82a8 100644
  #include "video_core/renderer_vulkan/vk_shader_util.h"
  
  namespace Vulkan {
-@@ -90,9 +103,13 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
+@@ -90,9 +104,13 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
      return num_outputs;
  }
  
@@ -27046,7 +27269,7 @@ index e54270f7..521b82a8 100644
      const auto BuildCommon = [&](const auto& program) {
          info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
          info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
-@@ -108,7 +125,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -108,7 +126,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      case HwStage::Local: {
          BuildCommon(regs.ls_program);
          Shader::TessellationDataConstantBuffer tess_constants{};
@@ -27055,7 +27278,7 @@ index e54270f7..521b82a8 100644
          hull_info->ReadTessConstantBuffer(tess_constants);
          info.hw.ls.ls_stride = tess_constants.ls_stride;
          break;
-@@ -174,6 +191,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -174,6 +192,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
          info.hw.fs.num_inputs = regs.num_interp;
          info.hw.fs.front_face_all_bits = regs.barycentric_control.front_face_all_bits;
          info.hw.fs.depth_before_shader = regs.depth_shader_control.depth_before_shader;
@@ -27065,7 +27288,7 @@ index e54270f7..521b82a8 100644
          info.hw.fs.num_samples =
              regs.ps_input_addr.sample_coverage_ena && regs.ps_input_ena.sample_coverage_ena
                  ? regs.aa_config.NumSamples()
-@@ -280,7 +300,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -280,7 +301,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
          break;
      }
      case HwStage::Compute: {
@@ -27074,7 +27297,7 @@ index e54270f7..521b82a8 100644
          info.props.num_user_data = cs_pgm.settings.num_user_regs;
          info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
          info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
-@@ -294,6 +314,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -294,6 +315,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                                    cs_pgm.IsTgidEnabled(2)};
          info.hw.cs.tg_size_en = cs_pgm.settings.tg_size_enable;
          info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
@@ -27082,7 +27305,7 @@ index e54270f7..521b82a8 100644
          break;
      }
      default:
-@@ -303,9 +324,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -303,9 +325,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      case SwStage::Vertex:
          info.sw.vs.step_rate_0 = regs.vgt_instance_step_rate_0;
          info.sw.vs.step_rate_1 = regs.vgt_instance_step_rate_1;
@@ -27095,7 +27318,7 @@ index e54270f7..521b82a8 100644
          info.sw.vs.tess_emulated_primitive =
              regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
              regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
-@@ -329,9 +350,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -329,9 +351,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      return info;
  }
  
@@ -27114,7 +27337,7 @@ index e54270f7..521b82a8 100644
        desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
      const auto& vk12_props = instance.GetVk12Properties();
      profile = Shader::Profile{
-@@ -386,13 +414,48 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -386,13 +415,48 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
          .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                                instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
          .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
@@ -27163,7 +27386,7 @@ index e54270f7..521b82a8 100644
  
      auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
      ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-@@ -402,64 +465,279 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -402,64 +466,279 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
  
  PipelineCache::~PipelineCache() = default;
  
@@ -27483,7 +27706,7 @@ index e54270f7..521b82a8 100644
  
      const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
  
-@@ -507,7 +785,7 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -507,7 +786,7 @@ bool PipelineCache::RefreshGraphicsKey() {
      }
  
      // Compile and bind shader stages
@@ -27492,7 +27715,7 @@ index e54270f7..521b82a8 100644
          return false;
      }
  
-@@ -554,10 +832,10 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -554,10 +833,10 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -27507,7 +27730,7 @@ index e54270f7..521b82a8 100644
  
      Shader::Backend::Bindings binding{};
      const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
-@@ -565,29 +843,37 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -565,29 +844,37 @@ bool PipelineCache::RefreshGraphicsStages() {
          const auto stage_out_idx = static_cast<u32>(stage_out);
          if (!regs.stage_enable.IsStageEnabled(stage_in_idx)) {
              key.stage_hashes[stage_out_idx] = 0;
@@ -27552,7 +27775,7 @@ index e54270f7..521b82a8 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -655,12 +941,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -655,12 +942,16 @@ bool PipelineCache::RefreshGraphicsStages() {
          return false;
      }
  
@@ -27572,7 +27795,7 @@ index e54270f7..521b82a8 100644
              const auto& buffer = attrib.GetSharp(*vs_info);
              ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                         "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
-@@ -673,18 +963,49 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -673,18 +964,52 @@ bool PipelineCache::RefreshGraphicsStages() {
      return true;
  }
  
@@ -27597,25 +27820,28 @@ index e54270f7..521b82a8 100644
 +    // Changes that make a shader faster. The shader cache always holds the shader without them.
 +    // SHADPS4_LIGHT_REACH=0: the lights' distance is tested where the game does it.
 +    // SHADPS4_SIMPLE_CLAMPS=0: limits stay the general median of three values.
-+    static const auto is_on = [](const char* name) {
-+        const char* env = std::getenv(name);
-+        return !(env && env[0] == '0');
++    // SHADPS4_PRIVATE_WORDS=0: barriers stay also where no thread sees words of another one.
++    using namespace Shader::Backend::SPIRV;
++    static constexpr std::array Names{"SHADPS4_PRIVATE_WORDS", "SHADPS4_SIMPLE_CLAMPS",
++                                      "SHADPS4_LIGHT_REACH"};
++    static const auto is_on = [] {
++        std::array<bool, Names.size()> on;
++        std::ranges::transform(Names, on.begin(), [](const char* name) {
++            const char* env = std::getenv(name);
++            return !(env && env[0] == '0');
++        });
++        return on;
++    }();
++    std::vector<u32> code;
++    const auto change = [&](bool on, auto&& make) {
++        if (auto changed = on ? make(spv) : std::vector<u32>{}; !changed.empty()) {
++            code = std::move(changed);
++            spv = code;
++        }
 +    };
-+    static const bool reach_first = is_on("SHADPS4_LIGHT_REACH");
-+    static const bool simple_clamps = is_on("SHADPS4_SIMPLE_CLAMPS");
-+    std::vector<u32> clamped, reached;
-+    if (simple_clamps) {
-+        clamped = Shader::Backend::SPIRV::SimplifyClamps(spv);
-+        if (!clamped.empty()) {
-+            spv = clamped;
-+        }
-+    }
-+    if (reach_first) {
-+        reached = Shader::Backend::SPIRV::TestLightReachFirst(spv);
-+        if (!reached.empty()) {
-+            spv = reached;
-+        }
-+    }
++    change(is_on[0], DropBarriersOfPrivateWords);
++    change(is_on[1], SimplifyClamps);
++    change(is_on[2], [](std::span<const u32> from) { return TestLightReachFirst(from); });
 +    return CompileSPV(spv, instance.GetDevice());
 +}
 +
@@ -27626,7 +27852,7 @@ index e54270f7..521b82a8 100644
      LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
               perm_idx != 0 ? "(permutation)" : "");
      DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-@@ -692,6 +1013,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -692,6 +1017,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
      auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
      DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
@@ -27639,7 +27865,7 @@ index e54270f7..521b82a8 100644
  
      vk::ShaderModule module;
  
-@@ -701,7 +1028,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -701,7 +1032,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
          LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
          module = CompileSPV(*patch, instance.GetDevice());
      } else {
@@ -27648,7 +27874,7 @@ index e54270f7..521b82a8 100644
      }
  
      RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
-@@ -715,58 +1042,289 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -715,58 +1046,289 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      return module;
  }
  
