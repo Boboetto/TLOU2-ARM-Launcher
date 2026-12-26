@@ -1,0 +1,60 @@
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -70,6 +70,10 @@
+    struct tu_cs cs;
+    struct tu_bo *pvtmem_bo;
+ 
++   /* Where the machine code is, for tlou2_shader_code */
++   uint64_t code_iova;
++   uint32_t code_size;
++
+    struct tu_draw_state state;
+    struct tu_draw_state safe_const_state;
+    struct tu_draw_state binning_state;
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2993,6 +2993,8 @@
+    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
+ 
+    uint64_t iova = tu_upload_variant(&shader->cs, v);
++   shader->code_iova = iova;
++   shader->code_size = v->instrlen * 128;
+    uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
+    uint64_t safe_const_iova = tu_upload_variant(&shader->cs, safe_const);
+    uint64_t safe_const_binning_iova = tu_upload_variant(&shader->cs, safe_const_binning);
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -5295,3 +5295,23 @@
+ 
+    return incomplete_text ? VK_INCOMPLETE : vk_outarray_status(&out);
+ }
++
++/* The GPU reads machine code beyond its instruction cache (2032 instructions) line by line while it
++ * runs, from the main memory if it hasn't been used lately. With the address an application can have
++ * it read into the second level cache beforehand. Returns the size in bytes, 0 if there is no such
++ * stage.
++ */
++extern "C" PUBLIC uint32_t
++tlou2_shader_code(VkPipeline _pipeline, uint32_t stage, uint64_t *address);
++
++extern "C" PUBLIC uint32_t
++tlou2_shader_code(VkPipeline _pipeline, uint32_t stage, uint64_t *address)
++{
++   VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
++   const struct tu_shader *shader =
++      stage < MESA_SHADER_STAGES ? pipeline->shaders[stage] : NULL;
++   if (!shader || !shader->code_iova)
++      return 0;
++   *address = shader->code_iova;
++   return shader->code_size;
++}
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -3,6 +3,7 @@
+ 		vk_icdGetInstanceProcAddr;
+ 		vk_icdGetPhysicalDeviceProcAddr;
+ 		vk_icdNegotiateLoaderICDInterfaceVersion;
++		tlou2_shader_code;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.

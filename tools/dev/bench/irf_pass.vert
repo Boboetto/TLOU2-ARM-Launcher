@@ -1,0 +1,3 @@
+#version 450
+layout(location=0) out vec4 o0;layout(location=1) out vec4 o1;layout(location=2) out vec4 o2;layout(location=3) out vec4 o3;layout(location=4) out vec4 o4;layout(location=5) out vec4 o5;layout(location=6) out vec4 o6;layout(location=7) out vec4 o7;
+void main(){float f=float(gl_VertexIndex);vec4 v=vec4(sin(f),sin(f*1.7),cos(f*3.1),sin(f*.3)+.1);o0=fract(v*1.37);o1=fract(v*2.37);o2=fract(v*3.37);o3=fract(v*4.37);o4=fract(v*5.37);o5=fract(v*6.37);o6=fract(v*7.37);o7=fract(v*8.37);gl_Position=v;}

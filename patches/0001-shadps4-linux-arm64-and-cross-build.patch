@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..c241c7a3 100644
+index bb5e1418..68254ae4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
@@ -25,7 +25,15 @@ index bb5e1418..c241c7a3 100644
             src/common/sx_lock.h
             src/common/signal_context.h
             src/common/signal_context.cpp
-@@ -1060,6 +1069,8 @@ set(CORE src/core/aerolib/stubs.cpp
+@@ -905,6 +914,7 @@ set(COMMON src/common/logging/classes.cpp
+            src/common/slot_vector.cpp
+            src/common/slot_vector.h
+            src/common/spin_lock.cpp
++           src/common/rest.h
+            src/common/spin_lock.h
+            src/common/stb.cpp
+            src/common/stb.h
+@@ -1060,6 +1070,8 @@ set(CORE src/core/aerolib/stubs.cpp
           ${COMPANION_LIBS}
           ${DEV_TOOLS}
           src/core/kernel/address_space.cpp
@@ -34,7 +42,7 @@ index bb5e1418..c241c7a3 100644
           src/core/kernel/address_space.h
           src/core/kernel/blockpool.cpp
           src/core/kernel/blockpool.h
-@@ -1115,6 +1126,21 @@ if (ARCHITECTURE STREQUAL "x86_64")
+@@ -1115,6 +1127,21 @@ if (ARCHITECTURE STREQUAL "x86_64")
               ${FIBER_LIB})
  endif()
  
@@ -56,16 +64,20 @@ index bb5e1418..c241c7a3 100644
  set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/recompiler.cpp
                        src/shader_recompiler/recompiler.h
-@@ -1125,6 +1151,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1125,6 +1152,12 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/specialization.h
                        src/shader_recompiler/backend/bindings.h
                        src/shader_recompiler/backend/spirv/emit_spirv.cpp
 +                      src/shader_recompiler/backend/spirv/join_dispatches.cpp
 +                      src/shader_recompiler/backend/spirv/join_dispatches.h
++                      src/shader_recompiler/backend/spirv/light_reach.cpp
++                      src/shader_recompiler/backend/spirv/light_reach.h
++                      src/shader_recompiler/backend/spirv/simple_clamps.cpp
++                      src/shader_recompiler/backend/spirv/simple_clamps.h
                        src/shader_recompiler/backend/spirv/emit_spirv.h
                        src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
-@@ -1142,6 +1170,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1142,6 +1175,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/backend/spirv/emit_spirv_ordered_count.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
@@ -74,7 +86,7 @@ index bb5e1418..c241c7a3 100644
                        src/shader_recompiler/backend/spirv/emit_spirv_select.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_shared_memory.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
-@@ -1188,6 +1218,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1188,6 +1223,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/ir/passes/lower_wave64_pass.cpp
                        src/shader_recompiler/ir/passes/phi_simplification_pass.cpp
                        src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
@@ -82,7 +94,7 @@ index bb5e1418..c241c7a3 100644
                        src/shader_recompiler/ir/passes/resource_discover_pass.cpp
                        src/shader_recompiler/ir/passes/resource_pass.h
                        src/shader_recompiler/ir/passes/resource_patching_pass.cpp
-@@ -1236,6 +1267,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1236,6 +1272,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
  )
  
  set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
@@ -94,7 +106,7 @@ index bb5e1418..c241c7a3 100644
                 src/video_core/amdgpu/liverpool.cpp
                 src/video_core/amdgpu/liverpool.h
                 src/video_core/amdgpu/pixel_format.cpp
-@@ -1269,6 +1305,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1269,6 +1310,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
@@ -105,7 +117,7 @@ index bb5e1418..c241c7a3 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-@@ -1276,6 +1316,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1276,6 +1321,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_instance.h
                 src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_cache.h
@@ -114,7 +126,7 @@ index bb5e1418..c241c7a3 100644
                 src/video_core/renderer_vulkan/vk_pipeline_common.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_common.h
                 src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -1286,11 +1328,23 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1286,11 +1333,23 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_presenter.h
                 src/video_core/renderer_vulkan/vk_rasterizer.cpp
                 src/video_core/renderer_vulkan/vk_rasterizer.h
@@ -138,7 +150,7 @@ index bb5e1418..c241c7a3 100644
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_semaphore.cpp
                 src/video_core/renderer_vulkan/vk_semaphore.h
-@@ -1413,6 +1467,13 @@ endif()
+@@ -1413,6 +1472,13 @@ endif()
  
  if(NOT ENABLE_TESTS)
  
@@ -152,7 +164,7 @@ index bb5e1418..c241c7a3 100644
  add_executable(shadps4
      ${AUDIO_CORE}
      ${IMGUI}
-@@ -1438,6 +1499,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
+@@ -1438,6 +1504,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
  target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
  target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
  target_link_libraries(shadps4 PRIVATE libprotobuf)
@@ -167,7 +179,7 @@ index bb5e1418..c241c7a3 100644
  target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
  target_link_libraries(shadps4 PRIVATE zstd::libzstd)
  target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
-@@ -1557,6 +1626,27 @@ if (NOT MSVC)
+@@ -1557,6 +1631,27 @@ if (NOT MSVC)
      target_compile_options(shadps4 PRIVATE -Wno-invalid-offsetof)
  endif()
  
@@ -195,7 +207,7 @@ index bb5e1418..c241c7a3 100644
  add_compile_definitions(BOOST_ASIO_STANDALONE)
  
  target_include_directories(shadps4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-@@ -1610,3 +1700,14 @@ else()
+@@ -1610,3 +1705,14 @@ else()
      enable_testing()
      add_subdirectory(tests)
  endif()
@@ -489,6 +501,63 @@ index 3a3990f3..0be89efd 100644
      ASSERT(state.type == type && state.count > 0);
      if (--state.count == 0) {
          state.type = RecursiveLockType::None;
+diff --git a/src/common/rest.h b/src/common/rest.h
+new file mode 100644
+index 00000000..be2de078
+--- /dev/null
++++ b/src/common/rest.h
+@@ -0,0 +1,51 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <thread>
++#include "common/types.h"
++
++namespace Common {
++
++/// Stops the core as long as the value stays the same, for 100 us at most (the kernel sends an event
++/// that often). Unlike a loop of pauses this makes no heat, and it ends as soon as the value is
++/// written. May return early.
++template <typename T>
++inline void RestWhile(const std::atomic<T>& value, T same) {
++    static_assert(sizeof(T) == 4 || sizeof(T) == 8);
++#ifdef __aarch64__
++    T now;
++    // The first two take back an event that is left over, which would end the rest at once.
++    if constexpr (sizeof(T) == 8) {
++        asm volatile("sevl\n"
++                     "wfe\n"
++                     "ldaxr %x0, %1\n"
++                     "cmp %x0, %x2\n"
++                     "b.ne 1f\n"
++                     "wfe\n"
++                     "1:\n"
++                     : "=&r"(now)
++                     : "Q"(value), "r"(same)
++                     : "cc", "memory");
++    } else {
++        asm volatile("sevl\n"
++                     "wfe\n"
++                     "ldaxr %w0, %1\n"
++                     "cmp %w0, %w2\n"
++                     "b.ne 1f\n"
++                     "wfe\n"
++                     "1:\n"
++                     : "=&r"(now)
++                     : "Q"(value), "r"(same)
++                     : "cc", "memory");
++    }
++#else
++    if (value.load(std::memory_order_acquire) == same) {
++        std::this_thread::yield();
++    }
++#endif
++}
++
++} // namespace Common
 diff --git a/src/common/signal_context.cpp b/src/common/signal_context.cpp
 index 874b6a49..77907c80 100644
 --- a/src/common/signal_context.cpp
@@ -8629,6 +8698,675 @@ index 00000000..4fe2a868
 +/// Returns nothing, and the reason, if the shader does something that does not allow this.
 +std::vector<std::uint32_t> JoinDispatches(std::span<const std::uint32_t> spv, JoinLayout& layout,
 +                                          std::string& reason);
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/light_reach.cpp b/src/shader_recompiler/backend/spirv/light_reach.cpp
+new file mode 100644
+index 00000000..dc2b2cd2
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/light_reach.cpp
+@@ -0,0 +1,514 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <array>
++#include <bit>
++#include <cstring>
++#include <map>
++#include <optional>
++#include <string_view>
++#include <unordered_map>
++
++#include "shader_recompiler/backend/spirv/light_reach.h"
++
++namespace Shader::Backend::SPIRV {
++namespace {
++
++using u32 = std::uint32_t;
++
++enum Op : u32 {
++    OpExtInstImport = 11,
++    OpExtInst = 12,
++    OpTypeBool = 20,
++    OpTypeInt = 21,
++    OpTypeFloat = 22,
++    OpConstant = 43,
++    OpFunction = 54,
++    OpLoad = 61,
++    OpAccessChain = 65,
++    OpBitcast = 124,
++    OpFNegate = 127,
++    OpIAdd = 128,
++    OpFAdd = 129,
++    OpFSub = 131,
++    OpIMul = 132,
++    OpFMul = 133,
++    OpFDiv = 136,
++    OpLogicalAnd = 167,
++    OpSelect = 169,
++    OpIEqual = 170,
++    OpINotEqual = 171,
++    OpULessThan = 176,
++    OpFUnordGreaterThan = 187,
++    OpShiftRightLogical = 194,
++    OpShiftLeftLogical = 196,
++    OpBitwiseOr = 197,
++    OpBitwiseAnd = 199,
++    OpPhi = 245,
++    OpLoopMerge = 246,
++    OpLabel = 248,
++    OpBranch = 249,
++    OpBranchConditional = 250,
++    OpUnreachable = 255,
++};
++constexpr u32 GlslSqrt = 31;
++constexpr u32 GlslFindILsb = 73;
++
++// Fields of a light, in words
++constexpr u32 LightWords = 101;
++constexpr u32 AtOnce = 8; ///< lights tested together: their reads do not wait for each other
++constexpr u32 Flags = 8;    // bits 0-3: kind, bit 6: with kind 1, light from a plane
++constexpr u32 Falloff = 12; // start, linear, square, scale, offset
++constexpr u32 Position = 17;
++constexpr u32 Direction = 20;
++constexpr u32 Cubic = 23;
++
++struct Instruction {
++    u32 op;
++    u32 at;
++    u32 count;
++};
++
++struct Field {
++    u32 record; ///< id of the light's number
++    u32 buffer;
++    u32 word;
++};
++
++class Pass {
++public:
++    explicit Pass(std::span<const u32> code_) : code{code_} {}
++
++    std::vector<u32> Run(std::string* why) {
++        if (!Read()) {
++            return {};
++        }
++        // The three differences between a light's position and the point
++        std::map<u32, std::array<u32, 3>> points; // block to the ids of the point
++        std::map<u32, Field> lights;
++        u32 block = 0;
++        for (u32 i = first_function; i < list.size(); ++i) {
++            const auto& in = list[i];
++            if (in.op == OpLabel) {
++                block = i;
++            } else if (in.op == OpFSub) {
++                const auto field = FieldOf(Arg(in, 3));
++                if (field && field->word >= Position && field->word < Position + 3) {
++                    auto& point = points[block];
++                    if (point[field->word - Position] == 0) {
++                        point[field->word - Position] = Arg(in, 4);
++                    }
++                    lights.emplace(block, *field);
++                }
++            }
++        }
++        for (const auto& [at, point] : points) {
++            if (point[0] == 0 || point[1] == 0 || point[2] == 0) {
++                Tell(why, "part of a position");
++                continue;
++            }
++            // The number of a light that comes from a list of the lights near the point: there the
++            // test costs more than it saves (2 to 5 % slower in Ellie's room).
++            if (!Def(lights.at(at).record, OpPhi)) {
++                continue;
++            }
++            Place(at, point, lights.at(at), why);
++        }
++        return inserts.empty() ? std::vector<u32>{} : Write();
++    }
++
++private:
++    static void Tell(std::string* why, const char* text) {
++        if (why) {
++            *why += *why == "" ? text : std::string{", "} + text;
++        }
++    }
++
++    u32 Arg(const Instruction& in, u32 n) const {
++        return n < in.count ? code[in.at + n] : 0;
++    }
++
++    bool Read() {
++        if (code.size() < 5) {
++            return false;
++        }
++        bound = code[3];
++        bool has_size = false;
++        for (u32 i = 5; i < code.size();) {
++            const Instruction in{code[i] & 0xffff, i, code[i] >> 16};
++            if (in.count == 0 || i + in.count > code.size()) {
++                return false;
++            }
++            switch (in.op) {
++            case OpExtInstImport:
++                if (std::string_view{reinterpret_cast<const char*>(&code[i + 2])} ==
++                    "GLSL.std.450") {
++                    glsl = code[i + 1];
++                }
++                break;
++            case OpTypeBool:
++                bool_type = code[i + 1];
++                break;
++            case OpTypeInt:
++                if (code[i + 2] == 32 && code[i + 3] == 0) {
++                    u32_type = code[i + 1];
++                }
++                break;
++            case OpTypeFloat:
++                if (code[i + 2] == 32) {
++                    f32_type = code[i + 1];
++                }
++                break;
++            case OpConstant:
++                if (in.count == 4) {
++                    constants[code[i + 2]] = code[i + 3];
++                    known.emplace(u64{code[i + 1]} << 32 | code[i + 3], code[i + 2]);
++                    has_size |= code[i + 3] == LightWords * 4;
++                }
++                break;
++            case OpFunction:
++                if (first_function == 0) {
++                    if (!has_size) { // most shaders
++                        return false;
++                    }
++                    first_function = static_cast<u32>(list.size());
++                }
++                break;
++            default:
++                break;
++            }
++            if (first_function != 0 && in.count >= 3 && HasResult(in.op)) {
++                defined[code[i + 2]] = static_cast<u32>(list.size());
++            }
++            list.push_back(in);
++            i += in.count;
++        }
++        return has_size && glsl && bool_type && u32_type && f32_type && first_function;
++    }
++
++    /// Of the instructions this pass has to look through or to place (never one without a result).
++    static bool HasResult(u32 op) {
++        return op == OpExtInst || op == OpLoad || op == OpAccessChain || op == OpPhi ||
++               (op >= 79 && op <= 215 && op != 99);
++    }
++
++    const Instruction* Def(u32 id, u32 op) const {
++        const auto it = defined.find(id);
++        return it != defined.end() && list[it->second].op == op ? &list[it->second] : nullptr;
++    }
++
++    std::optional<u32> Constant(u32 id) const {
++        const auto it = constants.find(id);
++        return it != constants.end() ? std::optional{it->second} : std::nullopt;
++    }
++
++    /// The word of a light that a value was read from.
++    std::optional<Field> FieldOf(u32 value) const {
++        while (const auto* cast = Def(value, OpBitcast)) {
++            value = Arg(*cast, 3);
++        }
++        const auto* load = Def(value, OpLoad);
++        const auto* chain = load ? Def(Arg(*load, 3), OpAccessChain) : nullptr;
++        if (!chain || chain->count != 6) {
++            return std::nullopt;
++        }
++        u32 index = Arg(*chain, 5);
++        u32 words = 0;
++        while (const auto* add = Def(index, OpIAdd)) {
++            const auto more = Constant(Arg(*add, 4));
++            if (!more) {
++                return std::nullopt;
++            }
++            words += *more;
++            index = Arg(*add, 3);
++        }
++        const auto* shift = Def(index, OpShiftRightLogical);
++        if (!shift || Constant(Arg(*shift, 4)) != 2u) {
++            return std::nullopt;
++        }
++        u32 address = Arg(*shift, 3);
++        u32 bytes = 0;
++        while (const auto* add = Def(address, OpIAdd)) {
++            const auto more = Constant(Arg(*add, 4));
++            if (!more) {
++                return std::nullopt;
++            }
++            bytes += *more;
++            address = Arg(*add, 3);
++        }
++        const auto* mul = Def(address, OpIMul);
++        if (!mul || Constant(Arg(*mul, 4)) != LightWords * 4 || bytes % 4 != 0) {
++            return std::nullopt;
++        }
++        return Field{Arg(*mul, 3), Arg(*chain, 3), words + bytes / 4};
++    }
++
++    /// Puts a loop in front of the one over all lights that notes which of the first 64 reach the
++    /// point, and lets the game's loop go from one of those to the next.
++    void Place(u32 block, const std::array<u32, 3>& point, const Field& light, std::string* why) {
++        const u32 number_at = defined.at(light.record);
++        const auto& number = list[number_at]; // OpPhi type id value block value block
++        u32 header = number_at;
++        while (list[header].op == OpPhi) {
++            --header;
++        }
++        if (number.count != 7 || list[header].op != OpLabel || header >= block) {
++            return Tell(why, "a number that is not counted up");
++        }
++        // The ways into the loop: from before it and from its end
++        const auto label_at = [&](u32 id) {
++            for (u32 i = first_function; i < list.size(); ++i) {
++                if (list[i].op == OpLabel && Arg(list[i], 1) == id) {
++                    return i;
++                }
++            }
++            return 0u;
++        };
++        const bool first_before = label_at(Arg(number, 4)) < header;
++        const u32 before_id = Arg(number, first_before ? 4 : 6);
++        const u32 end_id = Arg(number, first_before ? 6 : 4);
++        const u32 start = Arg(number, first_before ? 3 : 5);
++        const u32 next_at = number.at + (first_before ? 5 : 3);
++        const u32 before = LastOf(label_at(before_id));
++        const u32 end = LastOf(label_at(end_id));
++        if (before >= header || end <= header || list[before].op != OpBranch ||
++            list[before - 1].op == OpLoopMerge) {
++            return Tell(why, "a loop of another shape");
++        }
++        u32 lights = 0;
++        for (u32 i = header; i < block && lights == 0; ++i) {
++            if (list[i].op == OpULessThan && Arg(list[i], 3) == light.record) {
++                lights = Arg(list[i], 4);
++            }
++        }
++        // Everything needed has to exist before the loop
++        for (const u32 id : {point[0], point[1], point[2], lights}) {
++            const auto it = defined.find(id);
++            if (id == 0 || (it != defined.end() && it->second >= before)) {
++                return Tell(why, "a value that is made too late");
++            }
++        }
++        // A pointer type like that of the shader's own reads
++        pointer = 0;
++        for (u32 i = first_function; i < list.size() && pointer == 0; ++i) {
++            if (list[i].op == OpAccessChain && list[i].count == 6 &&
++                Arg(list[i], 3) == light.buffer) {
++                pointer = Arg(list[i], 1);
++                zero = Arg(list[i], 4);
++            }
++        }
++
++        const u32 head = bound++, body = bound++, tail = bound++, leave = bound++;
++        const u32 first = bound++, next_first = bound++;
++        std::array<u32, 2> masks{bound++, bound++};
++        std::array<u32, 2> next_masks{bound++, bound++};
++        out = &inserts[list[before].at];
++        Plain(OpBranch, {head});
++        Plain(OpLabel, {head});
++        Phi(first, U32(0), before_id, next_first, tail);
++        Phi(masks[0], U32(0), before_id, next_masks[0], tail);
++        Phi(masks[1], U32(0), before_id, next_masks[1], tail);
++        const u32 more = Emit(OpLogicalAnd, bool_type,
++                              {Emit(OpULessThan, bool_type, {first, lights}),
++                               Emit(OpULessThan, bool_type, {first, U32(64)})});
++        Plain(OpLoopMerge, {leave, tail, 0});
++        Plain(OpBranchConditional, {more, body, leave});
++        Plain(OpLabel, {body});
++        const u32 base = Emit(OpIMul, u32_type, {first, U32(LightWords)});
++        u32 bits = U32(0);
++        for (u32 n = 0; n < AtOnce; ++n) {
++            const u32 reached = Reaches(point, light.buffer, base, n * LightWords);
++            bits = Emit(OpBitwiseOr, u32_type,
++                        {bits, Emit(OpSelect, u32_type, {reached, U32(1u << n), U32(0)})});
++        }
++        const u32 shifted = Emit(
++            OpShiftLeftLogical, u32_type,
++            {bits, Emit(OpBitwiseAnd, u32_type, {first, U32(31)})});
++        const u32 low = Emit(OpULessThan, bool_type, {first, U32(32)});
++        const std::array added{Emit(OpSelect, u32_type, {low, shifted, U32(0)}),
++                               Emit(OpSelect, u32_type, {low, U32(0), shifted})};
++        Plain(OpBranch, {tail});
++        Plain(OpLabel, {tail});
++        for (u32 n = 0; n < 2; ++n) {
++            EmitAs(next_masks[n], OpBitwiseOr, u32_type, {masks[n], added[n]});
++        }
++        EmitAs(next_first, OpIAdd, u32_type, {first, U32(AtOnce)});
++        Plain(OpBranch, {head});
++        Plain(OpLabel, {leave});
++        const u32 new_start = NextLight(masks, start);
++        // The game's loop is entered from the new block now
++        for (u32 i = header + 1; list[i].op == OpPhi; ++i) {
++            for (u32 n = 4; n < list[i].count; n += 2) {
++                if (Arg(list[i], n) == before_id) {
++                    replaced[list[i].at + n] = leave;
++                }
++            }
++        }
++        replaced[number.at + (first_before ? 3 : 5)] = new_start;
++        out = &inserts[list[end].op == OpBranchConditional && list[end - 1].op == OpLoopMerge
++                           ? list[end - 1].at
++                           : list[end].at];
++        replaced[next_at] = NextLight(masks, code[next_at]);
++    }
++
++    /// The last instruction of a block.
++    u32 LastOf(u32 label) const {
++        u32 i = label + 1;
++        while (i < list.size() && (list[i].op < OpBranch || list[i].op > OpUnreachable)) {
++            ++i;
++        }
++        return i;
++    }
++
++    /// Whether the light at a place in the buffer has any light left at the point.
++    u32 Reaches(const std::array<u32, 3>& point, u32 buffer, u32 base, u32 offset) {
++        const auto word = [&](u32 n) {
++            const u32 index = Emit(OpIAdd, u32_type, {base, U32(offset + n)});
++            return Emit(OpLoad, u32_type, {Emit(OpAccessChain, pointer, {buffer, zero, index})});
++        };
++        const auto add = [&](u32 a, u32 b) { return Emit(OpFAdd, f32_type, {a, b}); };
++        const auto mul = [&](u32 a, u32 b) { return Emit(OpFMul, f32_type, {a, b}); };
++        const u32 flags = word(Flags);
++        std::array<u32, 12> f;
++        for (u32 n = 0; n < f.size(); ++n) {
++            f[n] = Emit(OpBitcast, f32_type, {word(Falloff + n)});
++        }
++        const auto at = [&](u32 n) { return f[n - Falloff]; };
++        std::array<u32, 3> away;
++        for (u32 n = 0; n < 3; ++n) {
++            away[n] = Emit(OpFSub, f32_type, {at(Position + n), point[n]});
++        }
++        const u32 round = add(add(mul(away[0], away[0]), mul(away[1], away[1])),
++                              mul(away[2], away[2]));
++        const u32 along = add(add(mul(at(Direction), away[0]), mul(at(Direction + 1), away[1])),
++                              mul(at(Direction + 2), away[2]));
++        const u32 is_plane = Emit(
++            OpLogicalAnd, bool_type,
++            {Emit(OpIEqual, bool_type, {Emit(OpBitwiseAnd, u32_type, {flags, U32(15)}), U32(1)}),
++             Emit(OpINotEqual, bool_type, {Emit(OpBitwiseAnd, u32_type, {flags, U32(64)}), U32(0)})});
++        const u32 square = Emit(OpSelect, f32_type, {is_plane, mul(along, along), round});
++        const u32 distance =
++            Emit(OpSelect, f32_type,
++                 {is_plane, Emit(OpFNegate, f32_type, {along}),
++                  Emit(OpExtInst, f32_type, {glsl, GlslSqrt, round})});
++        const u32 loss =
++            add(F32(1.0f), add(mul(add(mul(at(Cubic), distance), at(Falloff + 2)), square),
++                               mul(at(Falloff + 1), distance)));
++        const u32 light_left =
++            add(mul(at(Falloff + 3), Emit(OpFDiv, f32_type, {F32(1.0f), loss})), at(Falloff + 4));
++        return Emit(OpFUnordGreaterThan, bool_type, {light_left, F32(0.0f)});
++    }
++
++    /// The first light from 'number' on that reaches the point; those from 64 on are not tested.
++    u32 NextLight(const std::array<u32, 2>& masks, u32 number) {
++        const auto lowest = [&](u32 bits, u32 from) {
++            return Emit(OpIAdd, u32_type,
++                        {Emit(OpExtInst, u32_type, {glsl, GlslFindILsb, bits}), U32(from)});
++        };
++        const u32 left = Emit(OpShiftLeftLogical, u32_type,
++                              {U32(~0u), Emit(OpBitwiseAnd, u32_type, {number, U32(31)})});
++        const u32 low = Emit(OpULessThan, bool_type, {number, U32(32)});
++        const u32 bits0 =
++            Emit(OpSelect, u32_type, {low, Emit(OpBitwiseAnd, u32_type, {masks[0], left}), U32(0)});
++        const u32 bits1 = Emit(
++            OpSelect, u32_type, {low, masks[1], Emit(OpBitwiseAnd, u32_type, {masks[1], left})});
++        const u32 high = Emit(OpSelect, u32_type,
++                              {Emit(OpINotEqual, bool_type, {bits1, U32(0)}), lowest(bits1, 32),
++                               U32(64)});
++        const u32 found = Emit(
++            OpSelect, u32_type,
++            {Emit(OpINotEqual, bool_type, {bits0, U32(0)}), lowest(bits0, 0), high});
++        return Emit(OpSelect, u32_type,
++                    {Emit(OpULessThan, bool_type, {number, U32(64)}), found, number});
++    }
++
++    void Plain(u32 op, std::initializer_list<u32> args) {
++        out->push_back(static_cast<u32>(args.size() + 1) << 16 | op);
++        out->insert(out->end(), args);
++    }
++
++    void Phi(u32 id, u32 a, u32 from_a, u32 b, u32 from_b) {
++        out->insert(out->end(), {7u << 16 | OpPhi, u32_type, id, a, from_a, b, from_b});
++    }
++
++    void EmitAs(u32 id, u32 op, u32 type, std::initializer_list<u32> args) {
++        out->push_back(static_cast<u32>(args.size() + 3) << 16 | op);
++        out->push_back(type);
++        out->push_back(id);
++        out->insert(out->end(), args);
++    }
++
++    u32 Emit(u32 op, u32 type, std::initializer_list<u32> args) {
++        const u32 id = bound++;
++        out->push_back(static_cast<u32>(args.size() + 3) << 16 | op);
++        out->push_back(type);
++        out->push_back(id);
++        out->insert(out->end(), args);
++        return id;
++    }
++
++    u32 Value(u32 type, u32 bits) {
++        const auto [it, is_new] = known.try_emplace(u64{type} << 32 | bits, bound);
++        if (is_new) {
++            ++bound;
++            new_constants.insert(new_constants.end(), {4u << 16 | OpConstant, type, it->second, bits});
++        }
++        return it->second;
++    }
++    u32 U32(u32 value) {
++        return Value(u32_type, value);
++    }
++    u32 F32(float value) {
++        return Value(f32_type, std::bit_cast<u32>(value));
++    }
++
++    std::vector<u32> Write() const {
++        std::vector<u32> result{code.begin(), code.begin() + 5};
++        result.reserve(code.size() + 512);
++        for (u32 i = 0; i < list.size(); ++i) {
++            const auto& in = list[i];
++            if (i == first_function) {
++                result.insert(result.end(), new_constants.begin(), new_constants.end());
++            }
++            if (const auto it = inserts.find(in.at); it != inserts.end()) {
++                result.insert(result.end(), it->second.begin(), it->second.end());
++            }
++            const size_t start = result.size();
++            result.insert(result.end(), code.begin() + in.at, code.begin() + in.at + in.count);
++            for (auto it = replaced.lower_bound(in.at);
++                 it != replaced.end() && it->first < in.at + in.count; ++it) {
++                result[start + it->first - in.at] = it->second;
++            }
++        }
++        result[3] = bound;
++        return result;
++    }
++
++    using u64 = std::uint64_t;
++    std::span<const u32> code;
++    std::vector<Instruction> list;
++    std::unordered_map<u32, u32> constants;
++    std::unordered_map<u64, u32> known; ///< type and bits to a constant
++    std::unordered_map<u32, u32> defined;
++    std::map<u32, std::vector<u32>> inserts; ///< position to the instructions put in front of it
++    std::map<u32, u32> replaced;
++    std::vector<u32> new_constants;
++    std::vector<u32>* out{};
++    u32 bound{};
++    u32 glsl{};
++    u32 bool_type{};
++    u32 u32_type{};
++    u32 f32_type{};
++    u32 zero{};
++    u32 pointer{};
++    u32 first_function{};
++};
++
++} // namespace
++
++std::vector<std::uint32_t> TestLightReachFirst(std::span<const std::uint32_t> code,
++                                               std::string* why) {
++    return Pass{code}.Run(why);
++}
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/light_reach.h b/src/shader_recompiler/backend/spirv/light_reach.h
+new file mode 100644
+index 00000000..dafb5b12
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/light_reach.h
+@@ -0,0 +1,22 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <vector>
++
++namespace Shader::Backend::SPIRV {
++
++/// The pixel shaders that The Last of Us Part II lights by themselves (hair, eyes, glass, ...) walk
++/// through all lights of the view (records of 404 bytes, 52 in one room). For each one they read its
++/// matrices and its shadow map first and only then find out that the point is out of its reach,
++/// which holds for most lights. This makes the same test of the distance for all lights in front of
++/// the loop, several at once, and lets the loop visit only those that are left. Returns the changed SPIR-V, or nothing if the shader has no such
++/// loop. 'why' tells what did not fit when a loop was found but left as it is.
++std::vector<std::uint32_t> TestLightReachFirst(std::span<const std::uint32_t> code,
++                                               std::string* why = nullptr);
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/simple_clamps.cpp b/src/shader_recompiler/backend/spirv/simple_clamps.cpp
+new file mode 100644
+index 00000000..3c8afcad
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/simple_clamps.cpp
+@@ -0,0 +1,90 @@
++// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstring>
++#include <unordered_map>
++
++#include "shader_recompiler/backend/spirv/simple_clamps.h"
++
++namespace Shader::Backend::SPIRV {
++
++namespace {
++
++enum : u32 {
++    OpExtInstImport = 11,
++    OpExtInst = 12,
++    OpTypeFloat = 22,
++    OpConstant = 43,
++    OpSelect = 169,
++};
++
++enum : u32 {
++    GlslFMax = 40,
++    GlslNMin = 79,
++    GlslNClamp = 81,
++};
++
++} // Anonymous namespace
++
++std::vector<u32> SimplifyClamps(std::span<const u32> code) {
++    constexpr size_t HeaderWords = 5;
++    u32 glsl = 0;
++    u32 f32_type = 0;
++    std::unordered_map<u32, float> constants;
++    std::unordered_map<u32, size_t> extended; // where the results of two-operand OpExtInst are made
++    std::vector<u32> result;
++    size_t copied = 0;
++
++    // The arguments of an extended instruction, if it is the given one with two operands
++    const auto operands = [&](u32 id, u32 instruction) -> const u32* {
++        const auto it = extended.find(id);
++        return it != extended.end() && code[it->second + 4] == instruction ? &code[it->second + 5]
++                                                                           : nullptr;
++    };
++    for (size_t at = HeaderWords; at < code.size();) {
++        const u32 op = code[at] & 0xffff;
++        const u32 count = code[at] >> 16;
++        if (count == 0 || at + count > code.size()) {
++            return {};
++        }
++        if (op == OpExtInstImport && count >= 6 &&
++            std::memcmp(&code[at + 2], "GLSL.std.450", 13) == 0) {
++            glsl = code[at + 1];
++        } else if (op == OpTypeFloat && code[at + 2] == 32) {
++            f32_type = code[at + 1];
++        } else if (op == OpConstant && count == 4 && code[at + 1] == f32_type) {
++            constants.emplace(code[at + 2], std::bit_cast<float>(code[at + 3]));
++        } else if (op == OpExtInst && count == 7 && code[at + 3] == glsl) {
++            extended.emplace(code[at + 2], at);
++        } else if (op == OpSelect && count == 6 && code[at + 1] == f32_type) {
++            // Select(any is NaN, NMin(a, NMin(b, c)), FMax(FMin(a, b), FMin(FMax(a, b), c)))
++            const u32* outer = operands(code[at + 4], GlslNMin);
++            const u32* inner = outer ? operands(outer[1], GlslNMin) : nullptr;
++            if (inner && operands(code[at + 5], GlslFMax)) {
++                std::array<u32, 3> values{outer[0], inner[0], inner[1]};
++                const auto limits = std::ranges::partition(
++                    values, [&](u32 id) { return !constants.contains(id); });
++                if (limits.size() == 2) {
++                    u32 low = values[1], high = values[2];
++                    if (constants.at(low) > constants.at(high)) {
++                        std::swap(low, high);
++                    }
++                    result.insert(result.end(), code.begin() + copied, code.begin() + at);
++                    result.insert(result.end(), {8u << 16 | OpExtInst, f32_type, code[at + 2],
++                                                 glsl, GlslNClamp, values[0], low, high});
++                    copied = at + count;
++                }
++            }
++        }
++        at += count;
++    }
++    if (copied != 0) {
++        result.insert(result.end(), code.begin() + copied, code.end());
++    }
++    return result;
++}
++
++} // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/simple_clamps.h b/src/shader_recompiler/backend/spirv/simple_clamps.h
+new file mode 100644
+index 00000000..d079b8eb
+--- /dev/null
++++ b/src/shader_recompiler/backend/spirv/simple_clamps.h
+@@ -0,0 +1,19 @@
++// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <span>
++#include <vector>
++
++#include "common/types.h"
++
++namespace Shader::Backend::SPIRV {
++
++/// V_MED3_F32 with two constants is how a game keeps a value between two limits. The general form
++/// of the instruction takes ten operations, that case is one: NClamp(value, low, high) gives the
++/// same result, also the lower limit for a value that is not a number.
++/// Returns an empty vector when there is no such place in the shader.
++std::vector<u32> SimplifyClamps(std::span<const u32> code);
 +
 +} // namespace Shader::Backend::SPIRV
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
@@ -23212,10 +23950,10 @@ index 6f9260f3..fcc21e57 100644
      vk::Format result = surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
 diff --git a/src/video_core/renderer_vulkan/vk_command_thread.cpp b/src/video_core/renderer_vulkan/vk_command_thread.cpp
 new file mode 100644
-index 00000000..c2b43479
+index 00000000..ac7aad08
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_command_thread.cpp
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1043 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -23240,6 +23978,7 @@ index 00000000..c2b43479
 +#include "common/alignment.h"
 +#include "common/assert.h"
 +#include "common/logging/log.h"
++#include "common/rest.h"
 +#include "common/thread.h"
 +#include "common/types.h"
 +#include "video_core/amdgpu/liverpool.h"
@@ -23363,8 +24102,9 @@ index 00000000..c2b43479
 +            if (const u64 end = written.load(std::memory_order_acquire); end != at) {
 +                return end;
 +            }
-+            if (tries < 3000) {
-+                Pause();
++            // Up to about 100 us
++            if (tries < 2) {
++                Common::RestWhile(written, at);
 +                continue;
 +            }
 +            sleeping.store(1, std::memory_order_seq_cst);
@@ -26249,10 +26989,10 @@ index 00000000..af031ac5
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index e54270f7..33668320 100644
+index e54270f7..521b82a8 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -1,14 +1,23 @@
+@@ -1,15 +1,26 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
@@ -26274,9 +27014,12 @@ index e54270f7..33668320 100644
 +#include "core/kernel/dmaheap_backing.h"
 +#include "shader_recompiler/ir/passes/srt_array.h"
  #include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "shader_recompiler/backend/spirv/light_reach.h"
++#include "shader_recompiler/backend/spirv/simple_clamps.h"
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
-@@ -20,7 +29,9 @@
+ #include "shader_recompiler/runtime_info.h"
+@@ -20,7 +31,9 @@
  #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -26286,7 +27029,7 @@ index e54270f7..33668320 100644
  #include "video_core/renderer_vulkan/vk_shader_util.h"
  
  namespace Vulkan {
-@@ -90,9 +101,13 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
+@@ -90,9 +103,13 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
      return num_outputs;
  }
  
@@ -26303,7 +27046,7 @@ index e54270f7..33668320 100644
      const auto BuildCommon = [&](const auto& program) {
          info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
          info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
-@@ -108,7 +123,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -108,7 +125,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      case HwStage::Local: {
          BuildCommon(regs.ls_program);
          Shader::TessellationDataConstantBuffer tess_constants{};
@@ -26312,7 +27055,7 @@ index e54270f7..33668320 100644
          hull_info->ReadTessConstantBuffer(tess_constants);
          info.hw.ls.ls_stride = tess_constants.ls_stride;
          break;
-@@ -174,6 +189,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -174,6 +191,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
          info.hw.fs.num_inputs = regs.num_interp;
          info.hw.fs.front_face_all_bits = regs.barycentric_control.front_face_all_bits;
          info.hw.fs.depth_before_shader = regs.depth_shader_control.depth_before_shader;
@@ -26322,7 +27065,7 @@ index e54270f7..33668320 100644
          info.hw.fs.num_samples =
              regs.ps_input_addr.sample_coverage_ena && regs.ps_input_ena.sample_coverage_ena
                  ? regs.aa_config.NumSamples()
-@@ -280,7 +298,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -280,7 +300,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
          break;
      }
      case HwStage::Compute: {
@@ -26331,7 +27074,7 @@ index e54270f7..33668320 100644
          info.props.num_user_data = cs_pgm.settings.num_user_regs;
          info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
          info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
-@@ -294,6 +312,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -294,6 +314,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                                    cs_pgm.IsTgidEnabled(2)};
          info.hw.cs.tg_size_en = cs_pgm.settings.tg_size_enable;
          info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
@@ -26339,7 +27082,7 @@ index e54270f7..33668320 100644
          break;
      }
      default:
-@@ -303,9 +322,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -303,9 +324,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      case SwStage::Vertex:
          info.sw.vs.step_rate_0 = regs.vgt_instance_step_rate_0;
          info.sw.vs.step_rate_1 = regs.vgt_instance_step_rate_1;
@@ -26352,7 +27095,7 @@ index e54270f7..33668320 100644
          info.sw.vs.tess_emulated_primitive =
              regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
              regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
-@@ -329,9 +348,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
+@@ -329,9 +350,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
      return info;
  }
  
@@ -26371,7 +27114,7 @@ index e54270f7..33668320 100644
        desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
      const auto& vk12_props = instance.GetVk12Properties();
      profile = Shader::Profile{
-@@ -386,13 +412,48 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -386,13 +414,48 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
          .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                                instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
          .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
@@ -26420,7 +27163,7 @@ index e54270f7..33668320 100644
  
      auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
      ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-@@ -402,64 +463,279 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -402,64 +465,279 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
  
  PipelineCache::~PipelineCache() = default;
  
@@ -26740,7 +27483,7 @@ index e54270f7..33668320 100644
  
      const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
  
-@@ -507,7 +783,7 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -507,7 +785,7 @@ bool PipelineCache::RefreshGraphicsKey() {
      }
  
      // Compile and bind shader stages
@@ -26749,7 +27492,7 @@ index e54270f7..33668320 100644
          return false;
      }
  
-@@ -554,10 +830,10 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -554,10 +832,10 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -26764,7 +27507,7 @@ index e54270f7..33668320 100644
  
      Shader::Backend::Bindings binding{};
      const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
-@@ -565,29 +841,37 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -565,29 +843,37 @@ bool PipelineCache::RefreshGraphicsStages() {
          const auto stage_out_idx = static_cast<u32>(stage_out);
          if (!regs.stage_enable.IsStageEnabled(stage_in_idx)) {
              key.stage_hashes[stage_out_idx] = 0;
@@ -26809,7 +27552,7 @@ index e54270f7..33668320 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -655,12 +939,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -655,12 +941,16 @@ bool PipelineCache::RefreshGraphicsStages() {
          return false;
      }
  
@@ -26829,7 +27572,7 @@ index e54270f7..33668320 100644
              const auto& buffer = attrib.GetSharp(*vs_info);
              ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                         "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
-@@ -673,18 +961,23 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -673,18 +963,49 @@ bool PipelineCache::RefreshGraphicsStages() {
      return true;
  }
  
@@ -26850,6 +27593,32 @@ index e54270f7..33668320 100644
      return true;
  }
  
++vk::ShaderModule PipelineCache::MakeModule(std::span<const u32> spv) {
++    // Changes that make a shader faster. The shader cache always holds the shader without them.
++    // SHADPS4_LIGHT_REACH=0: the lights' distance is tested where the game does it.
++    // SHADPS4_SIMPLE_CLAMPS=0: limits stay the general median of three values.
++    static const auto is_on = [](const char* name) {
++        const char* env = std::getenv(name);
++        return !(env && env[0] == '0');
++    };
++    static const bool reach_first = is_on("SHADPS4_LIGHT_REACH");
++    static const bool simple_clamps = is_on("SHADPS4_SIMPLE_CLAMPS");
++    std::vector<u32> clamped, reached;
++    if (simple_clamps) {
++        clamped = Shader::Backend::SPIRV::SimplifyClamps(spv);
++        if (!clamped.empty()) {
++            spv = clamped;
++        }
++    }
++    if (reach_first) {
++        reached = Shader::Backend::SPIRV::TestLightReachFirst(spv);
++        if (!reached.empty()) {
++            spv = reached;
++        }
++    }
++    return CompileSPV(spv, instance.GetDevice());
++}
++
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -26857,7 +27626,7 @@ index e54270f7..33668320 100644
      LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
               perm_idx != 0 ? "(permutation)" : "");
      DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-@@ -692,6 +985,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -692,6 +1013,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
      auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
      DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
@@ -26870,7 +27639,16 @@ index e54270f7..33668320 100644
  
      vk::ShaderModule module;
  
-@@ -715,58 +1014,289 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -701,7 +1028,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+         module = CompileSPV(*patch, instance.GetDevice());
+     } else {
+-        module = CompileSPV(spv, instance.GetDevice());
++        module = MakeModule(spv);
+     }
+ 
+     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+@@ -715,58 +1042,289 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      return module;
  }
  
@@ -27175,7 +27953,7 @@ index e54270f7..33668320 100644
                                                               std::span<const u32> spv_code) {
      std::optional<vk::ShaderModule> new_module{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
-index d863594d..680f78be 100644
+index d863594d..44edefa0 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 @@ -3,11 +3,16 @@
@@ -27304,7 +28082,7 @@ index d863594d..680f78be 100644
      static std::string GetShaderName(Shader::HwStage stage, u64 hash,
                                       std::optional<size_t> perm = {});
  
-@@ -101,10 +169,17 @@ public:
+@@ -101,19 +169,30 @@ public:
          return profile;
      }
  
@@ -27325,7 +28103,11 @@ index d863594d..680f78be 100644
  
      void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                      std::string_view ext);
-@@ -113,7 +188,8 @@ private:
+     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
+                                                    std::string_view ext);
++    /// Creates the module of a translated shader, changed where that makes it faster.
++    vk::ShaderModule MakeModule(std::span<const u32> spv);
++
      vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                     const std::span<const u32>& code, size_t perm_idx,
                                     Shader::Backend::Bindings& binding);
@@ -27335,7 +28117,7 @@ index d863594d..680f78be 100644
  
      [[nodiscard]] bool IsPipelineCacheDirty() const {
          return num_new_pipelines > 0;
-@@ -123,21 +199,28 @@ private:
+@@ -123,21 +202,28 @@ private:
      const Instance& instance;
      Scheduler& scheduler;
      AmdGpu::Liverpool* liverpool;
@@ -27491,7 +28273,7 @@ index 00ca80c0..34e84529 100644
      bool is_compute;
  };
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index 3ca3e2de..c09927f7 100644
+index 3ca3e2de..4eadfa71 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 @@ -12,8 +12,8 @@
@@ -27594,8 +28376,21 @@ index 3ca3e2de..c09927f7 100644
  
      return true;
  }
-@@ -290,17 +292,44 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
-             module = CompileSPV(spv, instance.GetDevice());
+@@ -269,7 +271,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+ 
+     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
+     if (new_program) {
+-        module = CompileSPV(spv, instance.GetDevice());
++        module = MakeModule(spv);
+         it_pgm.value() = std::move(program);
+     } else {
+         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
+@@ -287,20 +289,47 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+             }
+             module = it->module;
+         } else {
+-            module = CompileSPV(spv, instance.GetDevice());
++            module = MakeModule(spv);
          }
      }
 +    u64 address_buffers = 0;
@@ -35789,10 +36584,10 @@ index f3cf8ace..161cd945 100644
      }
 diff --git a/src/video_core/renderer_vulkan/vk_table_walks.cpp b/src/video_core/renderer_vulkan/vk_table_walks.cpp
 new file mode 100644
-index 00000000..c41b648a
+index 00000000..5918865f
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_table_walks.cpp
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,372 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -35804,6 +36599,7 @@ index 00000000..c41b648a
 +#include <xxhash.h>
 +#include "common/kernel_times.h"
 +#include "common/logging/log.h"
++#include "common/rest.h"
 +#include "common/thread.h"
 +#include "video_core/buffer_cache/buffer_cache.h"
 +#include "shader_recompiler/ir/passes/srt_array.h"
@@ -36129,8 +36925,8 @@ index 00000000..c41b648a
 +        u32 last = claimed.load(std::memory_order_acquire);
 +        const u32 end = published.load(std::memory_order_acquire);
 +        if (static_cast<s32>(end - last) <= 0) {
-+            if (++idle < 2000) {
-+                Pause();
++            if (++idle < 3) {
++                Common::RestWhile(published, end);
 +                continue;
 +            }
 +            idle = 0;

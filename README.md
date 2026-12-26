@@ -90,6 +90,14 @@ safe when the GPU draws in order (`TU_DEBUG=sysmem`).
 wait for an idle GPU (nobody here calls `vkCmdDispatchBase`).
 `patches/turnip-0004-*`: with a marker value of its own, `vkCmdWriteBufferMarker2AMD` writes the number
 of samples drawn so far, as the console's pixel counters do. The game leaves hidden meshes out with it.
+`patches/turnip-0005-*`: tells where the machine code of a shader is; only the measuring tools use it.
+
+### Shaders changed when they are loaded
+
+The shader cache keeps the plain translation; these changes are made when a shader goes to the driver:
+- `SHADPS4_LIGHT_REACH=0` switches off: pixel shaders that walk through all lights of the view test the
+  reach of eight lights at a time first and visit only those that are left.
+- `SHADPS4_SIMPLE_CLAMPS=0` switches off: the median of a value and two constants becomes one clamp.
 
 ### Shaders of the game on the CPU
 
