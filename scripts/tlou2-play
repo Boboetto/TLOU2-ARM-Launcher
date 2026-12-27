@@ -39,12 +39,31 @@ case "$language" in
 esac
 
 [ -f "$CFG" ] || fail "Manca $CFG"
+# One player at a time. A test run of the developer gives way: its game is ended and the lock of safe-run.sh awaited.
+mine="${XDG_RUNTIME_DIR:-/tmp}/tlou2-play.lock"
+exec 8>"$mine"
+flock -n 8 || fail "Il gioco è già aperto"
+run_lock="${XDG_RUNTIME_DIR:-/tmp}/tlou2-safe-run.lock"
+if [ -e "$run_lock" ] && ! flock -n "$run_lock" true; then
+  echo "PROGRESS 1 100 Chiudo una prova in corso"
+  for unit in $(systemctl --user list-units 'tlou2-game-*' --no-legend --plain 2>/dev/null | awk '{print $1}'); do
+    systemctl --user kill --signal=TERM "$unit" 2>/dev/null
+  done
+  flock -w 40 "$run_lock" true || fail "Una prova non si chiude: riprova tra un minuto"
+fi
+# So does a build of the developer; it goes on later where it was.
+if pgrep -x ninja >/dev/null; then
+  echo "PROGRESS 1 100 Fermo una compilazione in corso"
+  pkill -INT -x ninja 2>/dev/null
+  for _ in $(seq 60); do pgrep -x 'ninja|ld.lld|clang|clang\+\+' >/dev/null || break; sleep 0.5; done
+fi
 # A backup left over means the last session was cut off (power loss): that one is the original.
 backup="$CFG.before-tlou2-play"
 [ -f "$backup" ] || cp -p "$CFG" "$backup" || fail "Non riesco a salvare la configurazione"
 child=""
 heat=""
 restore() {
+  [ -n "${claim:-}" ] && kill "$claim" 2>/dev/null
   [ -n "$heat" ] && { kill -TERM "$heat" 2>/dev/null; wait "$heat" 2>/dev/null; }
   [ -f "$backup" ] && mv -f "$backup" "$CFG"
 }
@@ -78,13 +97,27 @@ envs=(
 [ "$height" -lt 1080 ] && envs+=(SHADPS4_FSR=1 SHADPS4_FULL_DENSITY=1)
 
 # our own build of the graphics driver, when it is there
-if [ -f "$OPT/turnip/icd.json" ]; then envs+=(VK_DRIVER_FILES="$OPT/turnip/icd.json" TU_DEBUG=sysmem); fi
+if [ -f "$OPT/turnip/icd.json" ]; then envs+=(VK_DRIVER_FILES="$OPT/turnip/icd.json" TU_DEBUG=sysmem
+  TU_MAP_LOG="$PROJECT_DIR/logs/gpu-maps.txt"); fi # the driver's last memory changes, for a hang of the graphics chip
 
 # Keeps the console below about 75 degrees while the game runs (lowers the clock of the part that is hot).
-if command -v armada-power >/dev/null; then python3 -I "$here/heat.py" 86400 >&2 & heat=$!; fi
+if command -v armada-power >/dev/null; then python3 -I "$here/heat.py" 86400 >&2 8>&- & heat=$!; fi
+
+# Started from Steam's Game Mode: its screen, and the window belongs to that entry of Steam.
+eval "$(bash "$here/game-mode.sh" env | sed 's/^/GAMEMODE_/')"
+claim=""
+if [ -n "${GAMEMODE_DISPLAY:-}" ]; then
+  unset WAYLAND_DISPLAY XAUTHORITY
+  export DISPLAY="$GAMEMODE_DISPLAY"
+  envs+=(SDL_VIDEO_DRIVER=x11)
+  mapfile -t pads < <(bash "$here/game-mode.sh" pads)
+  envs+=("${pads[@]}")
+  printf 'game mode: %s\n' "${pads[@]}" >&2
+  bash "$here/game-mode.sh" claim "$GAMEMODE_APPID" >&2 8>&- & claim=$!
+fi
 
 started="$(mktemp)"
-env "${envs[@]}" "$@" bash "$here/safe-run.sh" "$game_dir" "${LIMIT:-86400}" >&2 &
+env "${envs[@]}" "$@" bash "$here/safe-run.sh" "$game_dir" "${LIMIT:-86400}" >&2 8>&- &
 child=$!
 
 # The emulator says how far it is. Nothing here may hold up the game.

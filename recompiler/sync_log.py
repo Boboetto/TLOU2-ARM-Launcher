@@ -3,7 +3,8 @@
 F_1b58a80 steers the speed of a film (0.8 to 1.25) after the sound: xmm0 = time of the sound,
 [rdi + 0x3c8] = time of the film, [rdi + 0x318] = its speed. After a stop of several seconds
 (loading, shaders built for the first time) 1.25 needs half a minute to catch up: more than half a
-second behind, the film may run faster (SHADPS4_FILM_CATCH_UP=0: as the game does it).
+second behind, the film may run faster, at most twice as fast: more looks like a fast forward
+(SHADPS4_FILM_CATCH_UP=0: as the game does it).
 SHADPS4_TIME_LOG=1 prints how far the picture is behind."""
 import sys
 FUNCTION = """#include <cstdio>
@@ -12,8 +13,8 @@ FUNCTION = """#include <cstdio>
 float rx_film_speed(float wanted, float limit, float behind) {
     static const bool faster = [] { const char* e = std::getenv("SHADPS4_FILM_CATCH_UP"); return !(e && e[0] == '0'); }();
     if (faster && limit > 1.f && behind > 0.5f) {
-        const float more = limit + (behind - 0.5f) * 2.f;
-        limit = more < 8.f ? more : 8.f;
+        const float more = limit + (behind - 0.5f) * 0.5f;
+        limit = more < 2.f ? more : 2.f;
     }
     return rx::MinX86(wanted, limit);
 }

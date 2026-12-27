@@ -33,7 +33,7 @@ if [ -n "$PROF" ]; then P=$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1); cp /proc/$
   snap > $S/$n.th0; LD_LIBRARY_PATH=opt/perf/lib taskset -c 0-2 opt/perf/perf record -F 1499 --call-graph fp -t $T -o $S/$n-pf.data -- sleep 10 >/dev/null 2>&1; snap > $S/$n.th1
   LD_LIBRARY_PATH=opt/perf/lib taskset -c 0-2 opt/perf/perf stat -e cycles:u,instructions:u,cache-misses:u,stalled-cycles-backend:u -t $T -- sleep 3 2> $S/$n.pstat; fi
 read g0 t0 < <(bash $S/gbusy.sh)
-for i in $(seq 1 ${SECS:-60}); do sleep 1; user && break; armada-power profile; done | sort | uniq -c | tr '\n' ' '; echo
+for i in $(seq 1 ${SECS:-60}); do sleep 1; user && break; pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null || break; armada-power profile; done | sort | uniq -c | tr '\n' ' '; echo
 read g1 t1 < <(bash $S/gbusy.sh); [ "$t1" -gt "$t0" ] 2>/dev/null && echo "GPU busy $(( (g1-g0)*100/(t1-t0) )) %"
 theirs; gone
 # FRAME=<empty folder>: records one whole frame there at the end

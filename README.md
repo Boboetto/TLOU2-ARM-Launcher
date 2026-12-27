@@ -32,7 +32,7 @@ Work in progress: it starts and can be played, but it is not fast enough yet.
 |---|---|
 | Whole executable, `libc` and `libSceFios2` recompiled for ARM64 | ✅ |
 | Title screen, menus, intro, first playable scenes | ✅ they run and look right, some defects are left |
-| Speed in heavy scenes (Snapdragon 8 Gen 2, 1280x720) | 🚧 about 15-16 fps, the opening film about 19; the goal is a steady 30; it was 3.7 at first |
+| Speed in heavy scenes (Snapdragon 8 Gen 2, 960x540 drawn, 1280x720 shown) | 🚧 about 22-24 fps in Ellie's room, 25-26 in the main street of Jackson; the goal is a steady 30; it was 3.7 at first |
 | Sound in step with the picture | 🚧 needs the full speed |
 | Button icons (shown as "?") | 🚧 |
 | Rest of the story | not tested yet |
@@ -95,6 +95,8 @@ of samples drawn so far, as the console's pixel counters do. The game leaves hid
 handle as negative fd on import). The kernel locks every buffer that could be shared one by one for each
 submission: 0.42 ms with 800 of them, 0.07 without. Submissions also stop waiting for memory that is only
 being unmapped.
+`patches/turnip-0007-*`: shaders compile faster (optimizer passes with nothing left to do are left out, no
+binning variant when nothing is binned) and `TU_MAP_LOG=<file>` keeps the last maps and unmaps for a GPU fault.
 
 ### Keeping the GPU at work
 
@@ -120,6 +122,22 @@ The shader cache keeps the plain translation; these changes are made when a shad
 - `SHADPS4_JOIN_INDIRECT=0` switches off: hundreds of indirect dispatches of a few groups each, in the ray jobs of the game, are gathered and run fourteen at a time.
 - `SHADPS4_STILL_SHADOWS=0` switches off (`=2` logs): every lamp keeps a map of what stands still. Its shadow map starts as a copy of it and only what moves is drawn. A draw counts as still when all words that its shaders really read are those of the last frames and nothing of it was written by the GPU.
 
+- Walks through tables of addresses that need a result of the GPU are put off until it is there, instead of being
+  done twice. `SHADPS4_DEFER_WORDS=0` and `SHADPS4_EXPECT_WORDS=0` switch it off.
+
+### Locks and rests
+
+Spin locks and mutexes of the system libraries sleep in the kernel after a short rest, and small system calls of the
+recompiled game (locks, clock, `memcpy`) go to the host without saving all registers. Before, up to a third of the
+cores' time went into waiting.
+
+### Trying things while the game runs
+
+`SHADPS4_LIVE=<file>` with lines like `cloth_apart=0` changes some settings four times a second, and
+`tools/dev/liveab.py` compares two of them in turns in the same picture: two runs of the game differ more than most
+changes do. `SHADPS4_TIMELINE=<file>` writes a timeline of the last seconds when that file appears, and
+`SHADPS4_TRANSLATE_ALL=<programs>` translates a list of shader programs without the game.
+
 ### Sound without gaps
 
 `SHADPS4_AUDIO_WAIT=0` switches off: the output thread waits for a buffer that the game brings late and then catches
@@ -131,6 +149,13 @@ A few shaders of the game (cloth, hair) are single groups that keep a mobile GPU
 run on the CPU: `tools/dev/gcn/gdis.py` and `gcn2cpp.py` turn the machine code of your own copy
 (`SHADPS4_DUMP_GCN=<folder>`) into C++ for `src/video_core/cpu_shaders/generated/`. That code belongs
 to the game and is not part of this repository; without it everything stays on the GPU.
+
+`gcn2cpp.py` joins operations that follow each other into loops over four lanes whose values stay in NEON
+registers, writes back only what is read later (it follows one lane through all ways of the program), and
+turns loops inside out that every lane leaves at its own time. `snap` runs calls saved with
+`SHADPS4_CPU_SNAPSHOT=<folder>` outside of the game and compares them with the GPU's results: 1.7 to 2.7
+times as fast as one function per operation. The emulator uses the CPU for them only while the GPU has no
+time left; otherwise their calls and the signals behind them are held back and recorded together.
 
 ### Memory
 
@@ -173,5 +198,5 @@ tua copia. Il resto (librerie di sistema, grafica) è shadPS4 compilato per ARM6
 Turnip.
 
 A che punto siamo: menu, introduzione e prime scene giocabili funzionano e si vedono bene, ma le scene
-pesanti girano a 15-16 fps e il filmato iniziale a circa 19. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
+pesanti girano a 22-25 fps. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
 inglese qui sopra.

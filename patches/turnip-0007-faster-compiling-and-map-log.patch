@@ -1,0 +1,406 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 4e15ef4..e851ab1 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -11,6 +11,7 @@
+ #include "util/u_math.h"
+ 
+ #include "ir3_compiler.h"
++#include "util/set.h"
+ #include "ir3_nir.h"
+ #include "ir3_ra.h"
+ #include "ir3_shader.h"
+@@ -294,6 +295,10 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+ 
+    bool progress;
+    bool did_progress = false;
++   /* Most of the time goes into passes that have nothing left to do: a pass is
++    * left out until another one has changed something.
++    */
++   struct set *skip = _mesa_pointer_set_create(NULL);
+    unsigned lower_flrp = (s->options->lower_flrp16 ? 16 : 0) |
+                          (s->options->lower_flrp32 ? 32 : 0) |
+                          (s->options->lower_flrp64 ? 64 : 0);
+@@ -301,36 +306,37 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+    do {
+       progress = false;
+ 
+-      OPT(s, nir_lower_vars_to_ssa);
+-      progress |= OPT(s, nir_lower_alu_to_scalar, NULL, NULL);
+-      progress |= OPT(s, nir_lower_phis_to_scalar, NULL, NULL);
++      UNUSED bool to_ssa = false;
++      NIR_LOOP_PASS(to_ssa, skip, s, nir_lower_vars_to_ssa);
++      NIR_LOOP_PASS(progress, skip, s, nir_lower_alu_to_scalar, NULL, NULL);
++      NIR_LOOP_PASS(progress, skip, s, nir_lower_phis_to_scalar, NULL, NULL);
+ 
+-      progress |= OPT(s, nir_opt_copy_prop);
+-      progress |= OPT(s, nir_opt_deref);
+-      progress |= OPT(s, nir_opt_dce);
+-      progress |= OPT(s, nir_opt_cse);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_copy_prop);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_deref);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_dce);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_cse);
+ 
+-      progress |= OPT(s, nir_opt_find_array_copies);
+-      progress |= OPT(s, nir_opt_copy_prop_vars);
+-      progress |= OPT(s, nir_opt_dead_write_vars);
+-      progress |= OPT(s, nir_split_struct_vars, nir_var_function_temp);
+-      progress |= OPT(s, nir_opt_shrink_stores, true);
+-      progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_find_array_copies);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_copy_prop_vars);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_dead_write_vars);
++      NIR_LOOP_PASS(progress, skip, s, nir_split_struct_vars, nir_var_function_temp);
++      NIR_LOOP_PASS(progress, skip, s, nir_opt_shrink_stores, true);
++      NIR_LOOP_PASS(progress, skip, s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+       static int gcm = -1;
+       if (gcm == -1)
+          gcm = debug_get_num_option("GCM", 0);
+       if (gcm == 1)
+-         progress |= OPT(s, nir_opt_gcm, true, true);
++         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_gcm, true, true);
+       else if (gcm == 2)
+-         progress |= OPT(s, nir_opt_gcm, false, true);
++         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_gcm, false, true);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+          .indirect_load_ok = true,
+          .expensive_alu_ok = true,
+       };
+-      progress |= OPT(s, nir_opt_peephole_select, &peephole_select_options);
+-      progress |= OPT(s, nir_opt_intrinsics);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_peephole_select, &peephole_select_options);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_intrinsics);
+       /* NOTE: GS lowering inserts an output var with varying slot that
+        * is larger than VARYING_SLOT_MAX (ie. GS_VERTEX_FLAGS_IR3),
+        * which triggers asserts in nir_shader_gather_info().  To work
+@@ -342,14 +348,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+        * for other stages.
+        */
+       if (is_compute_or_frag(s->info.stage)) {
+-         progress |= OPT(s, nir_opt_phi_precision);
++         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_phi_precision);
+       }
+-      progress |= OPT(s, nir_opt_algebraic);
+-      progress |= OPT(s, nir_lower_alu);
+-      progress |= OPT(s, nir_lower_pack);
+-      progress |= OPT(s, nir_lower_bit_size, ir3_lower_bit_size, NULL);
+-      progress |= OPT(s, nir_opt_constant_folding);
+-      progress |= OPT(s, nir_opt_uub, &options->opt_uub_options);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_algebraic);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_lower_alu);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_lower_pack);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_lower_bit_size, ir3_lower_bit_size, NULL);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_constant_folding);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_uub, &options->opt_uub_options);
+ 
+       const nir_opt_offsets_options offset_options = {
+          /* How large an offset we can encode in the instr's immediate field.
+@@ -366,10 +372,11 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+          .cb_data = compiler,
+          .allow_offset_wrap_cb = ir3_nir_allow_base_offset_wrap,
+       };
+-      progress |= OPT(s, nir_opt_offsets, &offset_options);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_offsets, &offset_options);
+ 
+       if (lower_flrp != 0) {
+-         OPT(s, nir_lower_flrp, lower_flrp, false /* always_precise */);
++         if (OPT(s, nir_lower_flrp, lower_flrp, false /* always_precise */))
++            _mesa_set_clear(skip, NULL);
+ 
+          /* Nothing should rematerialize any flrps, so we only
+           * need to do this lowering once.
+@@ -377,8 +384,10 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+          lower_flrp = 0;
+       }
+ 
+-      progress |= OPT(s, nir_opt_dead_cf);
+-      if (OPT(s, nir_opt_loop)) {
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_dead_cf);
++      bool loop_progress = false;
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(loop_progress, skip, s, nir_opt_loop);
++      if (loop_progress) {
+          progress |= true;
+          /* If nir_opt_loop makes progress, then we need to clean
+           * things up if we want any hope of nir_opt_if or nir_opt_loop_unroll
+@@ -387,13 +396,15 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+          OPT(s, nir_opt_copy_prop);
+          OPT(s, nir_opt_dce);
+       }
+-      progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+-      progress |= OPT(s, nir_opt_loop_unroll);
+-      progress |= OPT(s, nir_opt_remove_phis);
+-      progress |= OPT(s, nir_opt_undef);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_loop_unroll);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_remove_phis);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_undef);
+       did_progress |= progress;
+    } while (progress);
+ 
++   _mesa_set_destroy(skip, NULL);
++
+    OPT(s, nir_lower_var_copies);
+    return did_progress;
+ }
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index b23bc24..959c080 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -426,6 +426,11 @@ struct ir3_shader_key {
+           * enabled
+           */
+          unsigned force_dual_color_blend : 1;
++
++         /* Nothing is ever binned (TU_DEBUG=sysmem): the vertex shader needs
++          * no second variant.
++          */
++         unsigned no_binning : 1;
+       };
+       uint32_t global;
+    };
+@@ -1011,7 +1016,7 @@ ir3_shader_stage(struct ir3_shader_variant *v)
+ static inline bool
+ ir3_has_binning_vs(const struct ir3_shader_key *key)
+ {
+-   if (key->tessellation || key->has_gs)
++   if (key->tessellation || key->has_gs || key->no_binning)
+       return false;
+    return true;
+ }
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index e4d10b0..1d37c9b 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3299,6 +3299,11 @@ fail_queues:
+    return result;
+ }
+ 
++#ifdef TU_HAS_MSM
++void
++tu_write_map_notes(const char *why);
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ {
+@@ -3369,6 +3374,10 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (device->vm_bind_fence_fd != -1)
+       close(device->vm_bind_fence_fd);
+ 
++#ifdef TU_HAS_MSM
++   tu_write_map_notes("end");
++#endif
++
+    if (device->vis_stream_bo)
+       tu_bo_finish(device, device->vis_stream_bo);
+ 
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index 8df4b5e..125223c 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -9,6 +9,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <inttypes.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <xf86drm.h>
+@@ -29,6 +30,9 @@
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
+ 
++void
++tu_write_map_notes(const char *why);
++
+ static int
+ tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
+ {
+@@ -336,7 +340,10 @@ msm_device_check_status(struct tu_device *device)
+       return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
+ 
+    if (last_fault_count != device->fault_count)
++   {
++      tu_write_map_notes("GPU faulted or hung");
+       return vk_device_set_lost(&device->vk, "GPU faulted or hung");
++   }
+ 
+    return VK_SUCCESS;
+ }
+@@ -637,6 +644,58 @@ msm_get_iova(struct tu_device *dev,
+ 
+ static int tu_num_maps, tu_num_unmaps;
+ 
++/* TU_MAP_LOG=<file>: the last maps and unmaps, written when the device is lost
++ * or destroyed, to tell a fault in memory that is gone from one in memory that
++ * is not there yet.
++ */
++struct tu_map_note {
++   uint64_t time, iova, range;
++   uint32_t op, thread;
++};
++static struct tu_map_note *tu_map_notes;
++static uint32_t tu_map_next;
++#define TU_MAP_NOTES (1u << 16)
++
++static void
++tu_note_map(uint32_t op, uint64_t iova, uint64_t range)
++{
++   static const bool wanted = getenv("TU_MAP_LOG") != NULL;
++   if (!wanted)
++      return;
++   struct tu_map_note *notes = p_atomic_read(&tu_map_notes);
++   if (!notes) {
++      notes = (struct tu_map_note *) calloc(TU_MAP_NOTES, sizeof(*notes));
++      struct tu_map_note *other = (struct tu_map_note *) p_atomic_cmpxchg_ptr(
++         &tu_map_notes, (struct tu_map_note *) NULL, notes);
++      if (other) {
++         free(notes);
++         notes = other;
++      }
++   }
++   if (!notes)
++      return;
++   const uint32_t i = (p_atomic_inc_return(&tu_map_next) - 1) % TU_MAP_NOTES;
++   notes[i] = { (uint64_t) os_time_get_nano(), iova, range, op, (uint32_t) gettid() };
++}
++
++void
++tu_write_map_notes(const char *why)
++{
++   const char *path = getenv("TU_MAP_LOG");
++   struct tu_map_note *notes = p_atomic_read(&tu_map_notes);
++   FILE *f = path && notes ? fopen(path, "w") : NULL;
++   if (!f)
++      return;
++   fprintf(f, "%s; nanoseconds, operation (0 unmap, 1 map, 2 null), address, size, thread\n", why);
++   const uint32_t end = p_atomic_read(&tu_map_next);
++   for (uint32_t i = end > TU_MAP_NOTES ? end - TU_MAP_NOTES : 0; i < end; i++) {
++      const struct tu_map_note *n = &notes[i % TU_MAP_NOTES];
++      fprintf(f, "%" PRIu64 " %u %" PRIx64 " %" PRIx64 " %u\n", n->time, n->op, n->iova,
++              n->range, n->thread);
++   }
++   fclose(f);
++}
++
+ /* Performs a VM_BIND mapping operation on the driver-internal VM_BIND queue
+  * from the BO memory to an iova range.  No in fences are provided, so the CPU
+  * may proceed with the operation immediately (and thus, unmap operations need
+@@ -675,13 +734,26 @@ tu_map_vm_bind(struct tu_device *dev, uint32_t map_op, uint32_t map_op_flags,
+       },
+    };
+ 
++   /* The fence that is kept has to be the one of the last map. With two threads
++    * here at once, the fence of the first map could replace the one of the
++    * second: a submission then ran before its memory was mapped.
++    */
++   static simple_mtx_t order = SIMPLE_MTX_INITIALIZER;
++   if (wants_fence)
++      simple_mtx_lock(&order);
++
+    int ret = drmCommandWriteRead(dev->fd,
+                                  DRM_MSM_VM_BIND,
+                                  &req, sizeof(req));
++   tu_note_map(map_op == MSM_VM_BIND_OP_UNMAP ? 0 : map_op == MSM_VM_BIND_OP_MAP ? 1 : 2, iova,
++               range);
+ 
+    /* When failing to map a BO, the kernel marks the VM as dead */
+-   if (ret)
++   if (ret) {
++      if (wants_fence)
++         simple_mtx_unlock(&order);
+       return vk_device_set_lost(&dev->vk, "BO map failed: %m");
++   }
+ 
+    if (!wants_fence)
+       return VK_SUCCESS;
+@@ -691,6 +763,7 @@ tu_map_vm_bind(struct tu_device *dev, uint32_t map_op, uint32_t map_op_flags,
+    old_fence = dev->vm_bind_fence_fd;
+    dev->vm_bind_fence_fd = req.fence_fd;
+    u_rwlock_wrunlock(&dev->vm_bind_fence_lock);
++   simple_mtx_unlock(&order);
+ 
+    if (old_fence != -1)
+       close(old_fence);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 2022d49..4dcf7c4 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1575,6 +1575,8 @@ tu_hash_shaders(unsigned char *hash,
+       }
+    }
+    _mesa_blake3_update(&ctx, &state, sizeof(state));
++   const bool never_bins = tu_never_bins();
++   _mesa_blake3_update(&ctx, &never_bins, sizeof(never_bins));
+    enum ir3_shader_debug ir3_debug_key = ir3_shader_debug_hash_key();
+    _mesa_blake3_update(&ctx, &ir3_debug_key, sizeof(ir3_debug_key));
+    _mesa_blake3_final(&ctx, hash);
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 7e27689..95301f0 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -11,6 +11,7 @@
+ #include "spirv/nir_spirv.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
++#include "util/u_debug.h"
+ #include "vk_nir.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -2039,7 +2040,11 @@ tu6_emit_xs_constants(
+    if (!xs)
+       return;
+ 
+-   if (cs->device->physical_device->info->chip == A6XX) {
++   /* TU_PRELOAD_SHADERS=1: also on a7xx, where the first draw with a shader
++    * otherwise waits for each line of its code.
++    */
++   static const bool preload_shaders = getenv("TU_PRELOAD_SHADERS") != NULL;
++   if (cs->device->physical_device->info->chip == A6XX || preload_shaders) {
+       uint32_t shader_preload_size =
+          MIN2(xs->instrlen, cs->device->physical_device->info->props.instr_cache_size);
+ 
+@@ -3586,6 +3591,18 @@ tu6_get_tessmode(const struct nir_shader *shader)
+    }
+ }
+ 
++/* With sysmem forced there is no binning pass, and the second variant of every
++ * vertex shader is compiled for nothing. TU_BINNING_VARIANTS=1: compile them
++ * nevertheless.
++ */
++bool
++tu_never_bins(void)
++{
++   static const bool never_bins =
++      TU_DEBUG(SYSMEM) && !debug_get_bool_option("TU_BINNING_VARIANTS", false);
++   return never_bins;
++}
++
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -3601,6 +3618,7 @@ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreationFeedback *stage_feedbacks)
+ {
+    struct ir3_shader_key ir3_key = {};
++   ir3_key.no_binning = tu_never_bins();
+    struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+    VkResult result = VK_SUCCESS;
+    void *mem_ctx = ralloc_context(NULL);
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index 3110a19..08c0f1f 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -240,6 +240,9 @@ void
+ tu_shader_key_robustness(struct tu_shader_key *key,
+                          const struct vk_pipeline_robustness_state *rs);
+ 
++bool
++tu_never_bins(void);
++
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,

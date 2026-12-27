@@ -25,6 +25,14 @@ GAME_SWAP_MAX="${GAME_SWAP_MAX:-3G}"
 # MemFree, not MemAvailable: that one leaves out a reserve of about 1.1 GB, so it told the game to stop before the kernel
 # had begun to use the compressed swap (it does below about 700 MB free).
 MIN_FREE_MB="${MIN_FREE_MB:-500}"
+# While the game loads, most of the memory holds files it just read: the kernel hands that out again at once. As long as
+# PLENTY_MB are available, only LEAST_FREE_MB have to be free. (Two starts of 2026-12-26 were stopped with 3 GB available.)
+PLENTY_MB="${PLENTY_MB:-2000}"
+LEAST_FREE_MB="${LEAST_FREE_MB:-200}"
+# With less available, but at least FILES_MB of files in memory, which the kernel can drop at once, WITH_FILES_FREE_MB
+# have to be free: a run in the town was stopped on 2026-12-27 with 1.5 GB of such files. (The kernel's own floor: 255 MB.)
+FILES_MB="${FILES_MB:-1000}"
+WITH_FILES_FREE_MB="${WITH_FILES_FREE_MB:-330}"
 STOP_ON_GPU_HANG="${STOP_ON_GPU_HANG:-1}"
 BATTERY_MIN="${BATTERY_MIN:-25}"
 SHADPS4_BIN="${SHADPS4_BIN:-$SHADPS4_DIR/build-x86_64/shadps4}"
@@ -75,6 +83,12 @@ if on_battery; then
 fi
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 free_mb() { awk '/MemFree/{print int($2/1024); exit}' /proc/meminfo; }
+files_mb() { awk '/^(Active|Inactive)\(file\)/{n+=$2} /^Dirty/{n-=$2} END{print int(n/1024)}' /proc/meminfo; }
+least_free() { # <MB available>
+  if [ "$1" -ge "$PLENTY_MB" ]; then echo "$LEAST_FREE_MB"
+  elif [ "$(files_mb)" -ge "$FILES_MB" ]; then echo "$WITH_FILES_FREE_MB"
+  else echo "$MIN_FREE_MB"; fi
+}
 SLICES="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
 # squeeze <cgroup> <MB>: moves memory that lies idle there into compressed swap; it comes back by itself when used.
 squeeze() { [ -w "$1/memory.reclaim" ] && { echo "$2M swappiness=max" | timeout 10 tee "$1/memory.reclaim"; } >/dev/null 2>&1; }
@@ -164,19 +178,19 @@ while kill -0 $LAUNCH 2>/dev/null; do
   for _ in 1 2 3 4 5 6; do
     sleep 0.5
     A=$(avail)
-    F=$(free_mb); if [ "$F" -lt "$MIN_FREE_MB" ]; then crit=1; break; fi
+    F=$(free_mb); if [ "$F" -lt "$(least_free "$A")" ]; then crit=1; break; fi
   done
-  if [ $crit = 1 ]; then reason="low memory (${F} MiB free)"; break; fi
+  if [ $crit = 1 ]; then reason="low memory (${F} MiB free, ${A} available, $(files_mb) of files)"; break; fi
   A=$(avail); F=$(free_mb); SW=$(free -m | awk '/Swap/{print $3}')
   SC=$(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null); [[ "$SC" =~ ^[0-9]+$ ]] || SC=0
-  echo "$(date +%T) avail=$A free=$F swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
+  echo "$(date +%T) avail=$A free=$F files=$(files_mb) swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
   # Getting tight: idle memory of the game itself goes to compressed swap in small steps, before the kernel has to hurry.
   if [ "$A" -lt "${SQUEEZE_BELOW_MB:-900}" ] && ! kill -0 "${squeezing:-}" 2>/dev/null; then
     scope="$(systemctl --user show -p ControlGroup --value "$UNIT.scope" 2>/dev/null)"
     [ -n "$scope" ] && { squeeze "/sys/fs/cgroup$scope" "${SQUEEZE_MB:-64}" & squeezing=$!; } || true
   fi
-  if [ "$F" -lt $((MIN_FREE_MB + 100)) ]; then low=$((low+1)); else low=0; fi
-  if [ $low -ge 2 ]; then reason="low memory (${F} MiB free)"; break; fi
+  if [ "$F" -lt $(($(least_free "$A") + 100)) ]; then low=$((low+1)); else low=0; fi
+  if [ $low -ge 2 ]; then reason="low memory (${F} MiB free, ${A} available)"; break; fi
   if [ "$STOP_ON_GPU_HANG" = 1 ] && journalctl -k --since "$START_TS" --no-pager -q 2>/dev/null | grep -q "hangcheck detected gpu lockup"; then
     reason="GPU hang reported by the kernel"; break
   fi

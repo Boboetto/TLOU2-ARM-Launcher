@@ -121,6 +121,9 @@ constexpr size_t SyscallOffset = 3;
 unsigned char* stubs;
 uintptr_t callback_ret;
 void* stub_functions[StubBytes / StubSize];
+bool stub_is_quick[StubBytes / StubSize];
+constexpr int QuickCallsOn = 1;
+const int* quick_calls = &QuickCallsOn;
 std::atomic<size_t> stub_count;
 std::mutex stub_lock;
 std::unordered_map<void*, uintptr_t> stub_of;
@@ -151,8 +154,10 @@ struct GuestThread {
     // FEX 2612 keeps the GDT outside CPUState: each guest thread owns one.
     CPUState::gdt_segment gdt[32];
 };
-thread_local GuestThread* self;
-thread_local GuestFiberCpuState* pending_fiber_switch = nullptr;
+// The emulator is linked with this library, so that their places are known when it starts.
+#define QUICK_TLS [[gnu::tls_model("initial-exec")]]
+QUICK_TLS thread_local GuestThread* self;
+QUICK_TLS thread_local GuestFiberCpuState* pending_fiber_switch = nullptr;
 thread_local void (*pending_fiber_release)(void*) = nullptr;
 thread_local void* pending_fiber_previous = nullptr;
 std::mutex threads_lock;
@@ -568,6 +573,18 @@ uintptr_t guest_cpu_host_function(void* fn) {
     return address;
 }
 
+uintptr_t guest_cpu_quick_host_function(void* fn) {
+    const uintptr_t address = guest_cpu_host_function(fn);
+    if (const uint64_t offset = address - reinterpret_cast<uintptr_t>(stubs); offset < StubBytes) {
+        stub_is_quick[offset / StubSize] = true;
+    }
+    return address;
+}
+
+void guest_cpu_set_quick_calls(const int* number) {
+    quick_calls = number;
+}
+
 // The guest runs with denormals off (MXCSR 0x9fc0). FEX only sets FPCR where guest code executes
 // ldmxcsr, and translated code not at all: set it at every entry. Without it TLOU Part II divides
 // by a denormal in a shape cast and loops forever on infinities.
@@ -878,7 +895,7 @@ struct NativeThread {
     rx::GuestContext* ctx = nullptr;
     unsigned depth = 0;
 };
-thread_local NativeThread native;
+QUICK_TLS thread_local NativeThread native;
 
 // Thread-local state read anew after a call that may switch fibers (and so OS threads).
 __attribute__((noinline)) void NativeDepthAdd(int delta) {
@@ -1054,6 +1071,16 @@ void NativeHostCall(rx::GuestContext* c) {
     if (pending_fiber_switch) {
         NativeFiberSwitch();
     }
+}
+
+// The same for functions with integer arguments in registers only (guest_cpu_quick_host_function).
+void NativeQuickCall(rx::GuestContext* c) {
+    using Quick = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    const auto fn = reinterpret_cast<Quick>(
+        stub_functions[(c->rip - reinterpret_cast<uintptr_t>(stubs)) / StubSize]);
+    c->gpr[rx::Rax] = fn(c->gpr[rx::Rdi], c->gpr[rx::Rsi], c->gpr[rx::Rdx], c->gpr[rx::Rcx],
+                         c->gpr[rx::R8], c->gpr[rx::R9]);
+    c->gpr[rx::Rsp] += 8; // the stub's ret
 }
 
 // guest_cpu_call_ex for a translated function.
@@ -1371,7 +1398,8 @@ RX_EXPORT __attribute__((noinline)) GuestFunction HostLookup(std::uint64_t addre
     const uint64_t offset = address - reinterpret_cast<uintptr_t>(stubs);
     if (offset < StubBytes && offset % StubSize == 0 && offset != 0) {
         NativeContext()->rip = address;
-        return &NativeHostCall;
+        return stub_is_quick[offset / StubSize] && *quick_calls != 0 ? &NativeQuickCall
+                                                                     : &NativeHostCall;
     }
     if (auto function = OtherModuleLookup(address, __builtin_return_address(0))) {
         return function;
@@ -1395,6 +1423,46 @@ RX_EXPORT void Unimplemented(GuestContext* context, std::uint64_t address, const
     std::fprintf(stderr, "STOP: translated code reached an untranslated instruction '%s' at %#llx (rsp %#llx)\n",
                  instruction, (unsigned long long)address, (unsigned long long)context->gpr[Rsp]);
     Fatal("untranslated instruction", address);
+}
+/// One of the game's own checks failed; its text is in the log just before. On a console the game
+/// ends here, but the code behind the check is that for "go on" (recompiler/check_patch.py).
+RX_EXPORT void GuestCheck(GuestContext* context, std::uint64_t address) {
+    constexpr std::uint64_t Base = 0x400000;
+    constexpr std::uint64_t SurfaceProbe = 0x1bf2f60, SurfaceProbeEnd = 0x1bf40a0;
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, std::uint64_t> times;
+    std::scoped_lock lock{mutex};
+    const auto count = ++times[address];
+    if ((count & (count - 1)) != 0) { // the 1st, 2nd, 4th, 8th ... time
+        return;
+    }
+    const auto place = address - Base;
+    std::fprintf(stderr, "[check] the game's own check at %#llx failed (%llu times), it goes on\n",
+                 (unsigned long long)place, (unsigned long long)count);
+    if (place >= SurfaceProbe && place < SurfaceProbeEnd) {
+        // The hit of the ray: place and direction in the world and in the object, and the object
+        const auto* hit = reinterpret_cast<const std::uint8_t*>(context->gpr[12]);
+        const auto real = [&](int offset) {
+            float value;
+            std::memcpy(&value, hit + offset, sizeof(value));
+            return value;
+        };
+        const auto word = [&](int offset) {
+            std::uint32_t value;
+            std::memcpy(&value, hit + offset, sizeof(value));
+            return value;
+        };
+        std::fprintf(stderr, "[check] hit:");
+        for (const int offset : {0xf0, 0xfc, 0x12c, 0x138}) {
+            std::fprintf(stderr, " (%g %g %g)", real(offset), real(offset + 4), real(offset + 8));
+        }
+        std::fprintf(stderr, ", object %#x %#x, %#x %#x; all:", word(0x180), word(0x184), word(0x178),
+                     word(0x17c));
+        for (int offset = 0; offset < 0x190; offset += 4) {
+            std::fprintf(stderr, " %x", word(offset));
+        }
+        std::fprintf(stderr, "\n");
+    }
 }
 RX_EXPORT void Trap(GuestContext* context, std::uint64_t address) {
     (void)context;
@@ -1502,6 +1570,7 @@ static bool RedirectCode(void* from, void* to) {
 }
 
 // An access of translated code that crosses 16 bytes: from now on without an order.
+static uintptr_t hot_code_begin, hot_code_end; // see MoveHotCode
 static bool MakeAccessPlain(uintptr_t pc) {
     const unsigned modules = native_module_count.load(std::memory_order_acquire);
     bool translated = false;
@@ -1522,11 +1591,12 @@ static bool MakeAccessPlain(uintptr_t pc) {
     static std::atomic_flag busy;
     while (busy.test_and_set(std::memory_order_acquire)) {}
     void* const page = reinterpret_cast<void*>(pc & ~uintptr_t(4095));
-    const bool done = mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    const bool writable = pc >= hot_code_begin && pc < hot_code_end;
+    const bool done = writable || mprotect(page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
     if (done) {
         __atomic_store_n(code, plain, __ATOMIC_RELAXED);
         __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + 1));
-        mprotect(page, 4096, PROT_READ | PROT_EXEC);
+        if (!writable) mprotect(page, 4096, PROT_READ | PROT_EXEC);
         static std::atomic<unsigned> count;
         const unsigned n = count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 20 || n % 100 == 0) {
@@ -1582,12 +1652,61 @@ static void LoadHotFunctions(const char* path, rx::GuestFunction (*lookup)(uint6
     std::fprintf(stderr, "Guest CPU: %ld functions from %s\n", init(module_base, lookup, RedirectCode, HotSkipped), file.c_str());
 }
 
+// The functions that cost the most time lie next to each other at the start of the code of a library
+// that was linked with their order (recompiler/hot_order.txt). Large pages for those few megabytes:
+// the workers of the game otherwise wait for page tables all the time. Must run before the code does.
+// SHADPS4_HOT_PAGES_CODE=0: as the file is mapped.
+static void MoveHotCode(void* handle) {
+    const char* env = std::getenv("SHADPS4_HOT_PAGES_CODE");
+    auto* const range = static_cast<const uintptr_t*>(dlsym(handle, "rx_hot_code")); // first and last function
+    if (!range || range[1] <= range[0] || (env && env[0] == '0')) return;
+    constexpr uintptr_t Large = 2 << 20;
+    struct Segment {
+        uintptr_t at, begin, end;
+    } code{range[0], 0, 0};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) {
+        auto& code = *static_cast<Segment*>(data);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& ph = info->dlpi_phdr[i];
+            const uintptr_t begin = info->dlpi_addr + ph.p_vaddr;
+            if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && code.at >= begin && code.at < begin + ph.p_filesz) {
+                code.begin = begin & ~uintptr_t(4095); // whole pages of the file are mapped
+                code.end = begin + ph.p_filesz;
+                return 1;
+            }
+        }
+        return 0;
+    }, &code);
+    const uintptr_t from = std::max((code.at & ~(Large - 1)), (code.begin + Large - 1) & ~(Large - 1));
+    const uintptr_t to = std::min((range[1] + Large - 1) & ~(Large - 1), code.end & ~(Large - 1));
+    if (!code.begin || to <= from) return;
+    const size_t bytes = to - from;
+    auto* room = static_cast<char*>(mmap(nullptr, bytes + Large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (room == MAP_FAILED) return;
+    auto* copy = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(room) + Large - 1) & ~(Large - 1));
+    madvise(copy, bytes, MADV_HUGEPAGE);
+    std::memcpy(copy, reinterpret_cast<const void*>(from), bytes);
+    __builtin___clear_cache(copy, copy + bytes);
+    // Writable as well: instructions are replaced now and then, which must not break up the pages.
+    if (mprotect(copy, bytes, PROT_READ | PROT_WRITE | PROT_EXEC) ||
+        mremap(copy, bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(from)) == MAP_FAILED) {
+        std::fprintf(stderr, "guest_cpu: the hot code stays where it is: %s\n", std::strerror(errno));
+        munmap(room, bytes + Large);
+        return;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(from), reinterpret_cast<char*>(to));
+    hot_code_begin = from;
+    hot_code_end = to;
+    std::fprintf(stderr, "Guest CPU: %zu MB of hot code in large pages at %#lx\n", bytes >> 20, (unsigned long)from);
+}
+
 long guest_cpu_load_native(const char* path, uintptr_t module_base) {
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         std::fprintf(stderr, "guest_cpu: cannot load %s: %s\n", path, dlerror());
         return -1;
     }
+    MoveHotCode(handle);
     // The whole game from the new translator, or a module of the original RecompileX.
     using Lookup = rx::GuestFunction (*)(uint64_t);
     auto* start = reinterpret_cast<Lookup (*)(uint64_t)>(dlsym(handle, "rx_game_init"));

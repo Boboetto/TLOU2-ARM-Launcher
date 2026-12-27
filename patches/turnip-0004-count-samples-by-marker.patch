@@ -1,9 +1,12 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 2df4bc3..6514d9f 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -10335,6 +10335,21 @@
+@@ -10334,6 +10334,22 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
+    uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
  
     struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
- 
++
 +   /* TLOU2-ARM: with this stage and value it writes the 64 bit number of
 +    * samples that have passed the depth test so far, as PIXEL_PIPE_STAT_DUMP
 +    * of the console does. It does not wait for anything. Only announced in
@@ -22,18 +25,22 @@
     struct tu_cache_state *cache =
        cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
  
+diff --git a/src/freedreno/vulkan/tu_common.h b/src/freedreno/vulkan/tu_common.h
+index bf5c503..f397b0f 100644
 --- a/src/freedreno/vulkan/tu_common.h
 +++ b/src/freedreno/vulkan/tu_common.h
-@@ -232,4 +232,6 @@
+@@ -232,4 +232,6 @@ struct tu_u_trace_submission_data;
          layer++) \
        if (!(layer_mask) || ((layer_mask) & BIT(layer)))
  
 +#define TU_SAMPLE_COUNT_MARKER 0x5a504153
 +
  #endif /* TU_COMMON_H */
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index e8ef940..bd27538 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -983,7 +983,10 @@
+@@ -983,7 +983,10 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
              "turnip Mesa driver");
     memset(p->driverInfo, 0, sizeof(p->driverInfo));
     snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <sched.h>
 #include <sys/mman.h>
+#include <time.h>
 
 extern const unsigned rx_hot_count;
 extern const rx::FunctionEntry rx_hot_functions[];
@@ -92,7 +93,14 @@ __attribute__((visibility("default"))) long rx_hot_init(std::uint64_t base, rx::
 
 // A turn of a loop that waits for the word at `address` to change (a spin lock of the game). The first
 // turn only remembers the word: the loop looks at it once more. After that the core rests until somebody
-// writes to its cache line, or for 100 us at most: the kernel sends an event that often.
+// writes to its cache line, or for 100 us at most: the kernel sends an event that often. Then it sleeps: there
+// are more busy threads than cores, and the one that holds the lock may be waiting for this core.
+static const int rx_usual_sleep_us = 50;
+extern "C" __attribute__((visibility("default"))) const int* volatile rx_pause_sleep_us = &rx_usual_sleep_us;
+// How idle workers of the job system are woken and how long they poll (see idle_patch.py).
+static const int rx_usual_idle_mode = 3, rx_usual_idle_poll_us = 40;
+extern "C" __attribute__((visibility("default"))) const int* volatile rx_idle_mode = &rx_usual_idle_mode;
+extern "C" __attribute__((visibility("default"))) const int* volatile rx_idle_poll_us = &rx_usual_idle_poll_us;
 extern "C" RX_LOCAL __attribute__((noinline)) void rx_pause_on(std::uint64_t address, unsigned size) {
     static thread_local struct { std::uint64_t address, value; unsigned rests; } last;
     if ((address & (size - 1)) != 0) {
@@ -117,6 +125,12 @@ extern "C" RX_LOCAL __attribute__((noinline)) void rx_pause_on(std::uint64_t add
         last.value = value;
         last.rests = 0;
     } else if (++last.rests > 2) {
-        sched_yield(); // the thread that holds the lock may wait for this core
+        const int sleep_us = *rx_pause_sleep_us;
+        if (sleep_us > 0) {
+            const timespec time{0, sleep_us * 1000L};
+            nanosleep(&time, nullptr);
+        } else {
+            sched_yield();
+        }
     }
 }

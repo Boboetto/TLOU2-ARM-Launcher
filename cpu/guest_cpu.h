@@ -33,6 +33,12 @@ void guest_cpu_code(uintptr_t base, size_t size);
 /* The guest-callable address of host function `fn` (SysV ABI on the guest side, at most 14
  * integer arguments and 8 vector arguments; no structures by value, no va_list). */
 uintptr_t guest_cpu_host_function(void *fn);
+/* As guest_cpu_host_function, for functions the game calls ten thousands of times a frame: called
+ * with less ado. At most 6 integer arguments, an integer or nothing as the result; they never
+ * switch fibers. */
+__attribute__((weak)) uintptr_t guest_cpu_quick_host_function(void *fn);
+/* For tests: while the number is 0 they are called as all others. */
+__attribute__((weak)) void guest_cpu_set_quick_calls(const int *number);
 /* Calls guest function `fn` with `count` integer arguments; returns RAX. On this thread's current
  * guest stack when the host was called by guest code, else on the stack set by
  * guest_cpu_thread_stack (or one allocated for the thread). */

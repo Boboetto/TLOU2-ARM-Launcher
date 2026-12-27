@@ -52,7 +52,9 @@ int main(int argc, char** argv) {
             for (bool left = true; left;) { left = false; for (u32 n = 0; n < nw; ++n) if (!waves[n].done) { func(waves[n]); left |= !waves[n].done; } }
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
-        printf("%s: %.3f ms\n", argv[f], best);
+        u64 sum = 14695981039346656037ull;
+        for (auto& x : ranges) if (x.kind == 2) for (u64 i = 0; i < x.size / 4; ++i) sum = (sum ^ ((u32*)x.address)[i]) * 1099511628211ull;
+        printf("%s: %.3f ms sum %016llx\n", argv[f], best, (unsigned long long)sum);
         int k = 0;
         for (auto& x : ranges) if (x.kind == 2) {
             const Range* b = nullptr; for (auto& y : ranges) if (y.kind == 1 && y.address == x.address && y.size == x.size) b = &y;
