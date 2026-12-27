@@ -32,18 +32,18 @@ Work in progress: it starts and can be played, but it is not fast enough yet.
 |---|---|
 | Whole executable, `libc` and `libSceFios2` recompiled for ARM64 | ✅ |
 | Title screen, menus, intro, first playable scenes | ✅ they run and look right, some defects are left |
-| Speed in heavy scenes (Snapdragon 8 Gen 2, 960x540 drawn, 1280x720 shown) | 🚧 about 22-24 fps in Ellie's room, 25-26 in the main street of Jackson; the goal is a steady 30; it was 3.7 at first |
+| Speed in heavy scenes (Snapdragon 8 Gen 2, 960x540 drawn, 1280x720 shown) | 🚧 about 29 fps in Ellie's room, 25-26 in the main street of Jackson, 19-24 in the thick green of later chapters; the goal is a steady 30; it was 3.7 at first |
 | Sound in step with the picture | 🚧 needs the full speed |
 | Button icons (shown as "?") | 🚧 |
-| Rest of the story | not tested yet |
-| Launcher: takes your PKG, recompiles it, play button, settings | 🚧 |
+| Rest of the story | 🚧 being checked chapter by chapter: the first places tried in Seattle and Santa Barbara load and look right |
+| Launcher: takes your PKG, recompiles it, play button, settings | 🚧 every step works on its own, the whole way from a PKG in one go is still to be tried |
 
 ## Requirements
 
 - AArch64 Linux, kernel with 48-bit addresses and 4K pages, `msm` GPU driver with cache-coherent buffers
 - Adreno 7xx with Mesa Turnip, 12 GB of RAM
 - `distrobox` + `podman` (all build tools live in a container; the host is not modified)
-- For the recompilation: a Linux PC with 16 GB of RAM
+- For the recompilation: nothing else, the console does it itself in about 25 minutes (once); a PC works too
 
 ## Build
 
@@ -55,7 +55,7 @@ scripts/build-shadps4.sh arm64      # native shadPS4
 scripts/build-guestcpu.sh           # JIT for what is not recompiled
 scripts/build-turnip.sh             # private copy of the Turnip driver (optional)
 scripts/install-game.sh my-dump.pkg /path/to/Games/CUSAxxxxx
-recompiler/laptop-inner.sh          # on the PC, see recompiler/README.md
+recompiler/recompile.sh <game> <out> # your copy -> ARM64 code, on the console or on a PC
 scripts/tlou2-prepare <pkg|folder>   # unpacks and checks your copy (called by the launcher)
 scripts/tlou2-play                  # starts the game (called by the launcher)
 ```
@@ -198,5 +198,5 @@ tua copia. Il resto (librerie di sistema, grafica) è shadPS4 compilato per ARM6
 Turnip.
 
 A che punto siamo: menu, introduzione e prime scene giocabili funzionano e si vedono bene, ma le scene
-pesanti girano a 22-25 fps. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
+pesanti girano a 19-29 fps. I capitoli successivi si caricano: li stiamo controllando uno a uno. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
 inglese qui sopra.

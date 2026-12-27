@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Starts the recompiled game for the launcher and lives as long as the game does.
 #
-# Reads ~/.config/tlou2-arm/settings.json (language, height, game_dir). Writes for the launcher:
+# Reads ~/.config/tlou2-arm/settings.json (language, height, lights, game_dir). Writes for the launcher:
 #   PROGRESS <n> <total> <text>   while the game loads
 #   DONE                          the player closed the game
 #   ERROR <text>                  anything else
@@ -25,6 +25,7 @@ print(sys.argv[3] if v in (None, "") else v)' "$SETTINGS" "$1" "$2"; }
 
 game_dir="$(setting game_dir "")"
 height="$(setting height 720)"
+lights="$(setting lights full)"
 language="$(setting language it)"
 [ -f "$game_dir/eboot.bin" ] || fail "Il gioco non è in ${game_dir:-nessuna cartella}"
 for f in shadps4-arm64/shadps4 rx/librx_game.so rx/libs; do
@@ -95,6 +96,9 @@ envs=(
 )
 # fewer lines than the screen has: enlarged to its real pixels and sharpened
 [ "$height" -lt 1080 ] && envs+=(SHADPS4_FSR=1 SHADPS4_FULL_DENSITY=1)
+
+# "light": the dearest shadows and reflections stay away
+[ "$lights" = light ] && envs+=("SHADPS4_LEAVE_OUT=shadows cs=5232956ba8172b41 cs=5232956bc8256b0b cs=5232956b2db52d22")
 
 # our own build of the graphics driver, when it is there
 if [ -f "$OPT/turnip/icd.json" ]; then envs+=(VK_DRIVER_FILES="$OPT/turnip/icd.json" TU_DEBUG=sysmem

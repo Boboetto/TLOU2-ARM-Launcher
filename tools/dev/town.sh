@@ -13,5 +13,5 @@ scene() { k=0; for i in $(seq ${1:-150}); do sleep 2; pgrep -f '^[^ ]*/shadps4 -
  [ "${P1:-10}" -gt 0 ] && prof a ${P1:-10}; press options 150 2; press x 150 3; press left 150 1; press x 150 6; scene 40
  for w in ${WALK:-lup:3000}; do press ${w%:*} ${w#*:} 3.4; done; [ "${P2:-12}" -gt 0 ] && prof b ${P2:-12}
  [ -n "$GO" ] && { touch $GO; echo "counters $(at)" >> $S/$n.stops; sleep ${GOS:-25}; rm -f $GO; }) &
-SECS=${SECS:-170} bash $S/scene.sh $n testtown.tpl SHADPS4_AUTO_SCREENSHOT=10 "$@" > $S/$n.res 2>&1 </dev/null; wait
+SECS=${SECS:-170} bash $S/scene.sh $n testtown.tpl SHADPS4_AUTO_SCREENSHOT=${SHOT:-10} "$@" > $S/$n.res 2>&1 </dev/null; wait
 grep "mean fps" $S/$n.res; cat $S/$n.stops

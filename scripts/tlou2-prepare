@@ -45,7 +45,7 @@ for f in shadps4-arm64/shadps4 shadps4-arm64/libshadguestcpu.so rx/libs; do
   [ -e "$OPT/$f" ] || fail "Manca $OPT/$f"
 done
 if [ ! -f "$OPT/rx/librx_game.so" ] || [ -e "$OPT/rx/unfinished" ]; then
-  # The game's code becomes ARM64 code, here on the console: about an hour the first time, and it can be stopped and resumed.
+  # The game's code becomes ARM64 code, here on the console: about 25 minutes, once, and it can be stopped and resumed.
   : > "$OPT/rx/unfinished"
   recompile() {
     if command -v clang++ >/dev/null && command -v ld.lld >/dev/null && command -v cmake >/dev/null && command -v ninja >/dev/null; then

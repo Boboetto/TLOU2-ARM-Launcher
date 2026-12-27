@@ -26,9 +26,9 @@ try:
             f1=frames(); d=time.time()-t0; b=snap(); x=re.sub(r'\x1b\[[0-9;]*m','',log.read())
             st=[l for l in x.split('\n') if '[stats]' in l]; g=[float(v) for l in st for v in re.findall(r'gpu [\d.]+ Mcycles, ([\d.]+) ms',l)]; m=[float(v) for l in st for v in re.findall(r'ms/frame: cpu ([\d.]+)',l)]
             fps=(f1-f0)/d; mean=lambda v:sum(v)/max(1,len(v))
-            v=[fps,mean(m),mean(g)]+[(b[k]-a[k])/1e6/max(1,f1-f0) for k in('w','wl','e','el')]+[mean([c[i] for c in clk]) for i in(0,1)]
-            T[n].append(v); print('%-10s %5.2f fps  renderer %4.1f  gpu %4.1f ms  | per frame ms: workers %5.1f + in line %5.1f, emulator %5.1f + %5.1f | clocks %4.0f %4.0f'%(n,*v),flush=True)
+            v=[fps,mean(m),mean(g)]+[(b[k]-a[k])/1e6/max(1,f1-f0) for k in('w','wl','e','el')]+[mean([c[i] for c in clk]) for i in(0,1)]+[mean([float(v) for l in st for v in re.findall(p,l)]) for p in(r'gpu ([\d.]+) Mcycles',r'barriers (\d+)',r'textures ([\d.]+)',r'passes (\d+)')]
+            T[n].append(v); print('%-10s %5.2f fps  renderer %4.1f  gpu %4.1f ms  | per frame ms: workers %5.1f + in line %5.1f, emulator %5.1f + %5.1f | clocks %4.0f %4.0f | %5.2f Mcycles, %4.0f barriers, %4.1f textures, %3.0f passes'%(n,*v),flush=True)
 finally: put('-')
 print('--')
 for n,_ in conf:
-    v=[sum(c)/len(c) for c in zip(*T[n])]; print('%-10s %5.2f fps  renderer %4.1f  gpu %4.1f ms  | per frame ms: workers %5.1f + in line %5.1f, emulator %5.1f + %5.1f | clocks %4.0f %4.0f'%(n,*v))
+    v=[sum(c)/len(c) for c in zip(*T[n])]; print('%-10s %5.2f fps  renderer %4.1f  gpu %4.1f ms  | per frame ms: workers %5.1f + in line %5.1f, emulator %5.1f + %5.1f | clocks %4.0f %4.0f | %5.2f Mcycles, %4.0f barriers, %4.1f textures, %3.0f passes'%(n,*v))
