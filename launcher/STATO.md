@@ -48,7 +48,7 @@ tocco simulato, crash durante il gioco, sessione KDE Wayland virtuale. Binario a
 - Stato e registri: `~/.var/app/io.github.Boboetto.TLOU2ARM/.local/state/tlou2-arm/`.
 
 ## Manca
-- La ricompilazione del codice del gioco sulla console: per ora `tlou2-prepare` estrae il PKG e controlla, la libreria si crea su un PC.
+- La prova del percorso intero in una volta sola, dal PKG al gioco pronto. La ricompilazione da sola è provata sulla RP6: 24 minuti.
 - Il limite fps non è collegato.
 - `heat.py` alterna Eco e Bilanciato per la temperatura: "prestazioni" vale solo fino al suo primo intervento.
 

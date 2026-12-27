@@ -15,6 +15,7 @@ case "$arch" in
       -e "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=--target=aarch64-linux-gnu -Clink-arg=--sysroot=/sysroot -Clink-arg=-fuse-ld=lld -L/opt/arm/usr/lib64 -Clink-arg=-Wl,--allow-shlib-undefined -Ctarget-cpu=cortex-a76") ;;
   *) echo "usage: $0 [x86_64|aarch64]" >&2; exit 1 ;;
 esac
+[ -n "${GENTLE:-}" ] && opts+=(--cpus "$GENTLE" -e CARGO_BUILD_JOBS=1) # an old laptop: GENTLE=0.45
 podman run "${opts[@]}" "$image" cargo build --release --locked --target "$arch-unknown-linux-gnu"
 mkdir -p "dist/$arch"
 cp "target/box/$arch-unknown-linux-gnu/release/tlou2-arm-launcher" "dist/$arch/"

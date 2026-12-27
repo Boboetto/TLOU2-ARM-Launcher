@@ -177,7 +177,7 @@ impl App {
     fn count(&self) -> usize {
         match self.screen {
             Screen::Browse => self.browser.as_ref().map_or(0, |b| b.entries.len()),
-            Screen::Settings => 6,
+            Screen::Settings => 7,
             // With two disks the first row chooses where to install.
             Screen::Check => 2 + (self.places.len() > 1) as usize,
             _ => self.items().len(),
@@ -371,9 +371,10 @@ impl App {
         match row {
             0 => s.language = config::LANGUAGES[step(at(config::LANGUAGES.iter().position(|l| l.0 == s.language)), config::LANGUAGES.len())].0.into(),
             1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), config::HEIGHTS.len())],
-            2 => s.fps = config::FPS[step(at(config::FPS.iter().position(|v| *v == s.fps)), 2)],
-            3 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
-            4 => self.state.sound = !self.state.sound,
+            2 => s.lights = config::LIGHTS[step(at(config::LIGHTS.iter().position(|v| *v == s.lights)), 2)].into(),
+            3 => s.fps = config::FPS[step(at(config::FPS.iter().position(|v| *v == s.fps)), 2)],
+            4 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
+            5 => self.state.sound = !self.state.sound,
             _ => return Some(self.steam(!self.in_steam)),
         }
         self.save();
@@ -893,21 +894,23 @@ impl App {
             "performance" => self.tr("Prestazioni", "Performance"),
             o => o,
         };
+        let lights = if s.lights == "light" { self.tr("Leggere", "Light") } else { self.tr("Piene", "Full") };
         let sound = if self.state.sound { self.tr("Accesi", "On") } else { self.tr("Spenti", "Off") };
         let steam = if self.in_steam { self.tr("Aggiunto", "Added") } else { self.tr("Aggiungi", "Add") };
         let rows = [
             (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game and of these menus.")),
             (self.tr("Altezza della scena", "Scene height"), s.height.to_string(), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
+            (self.tr("Luci e ombre", "Lights and shadows"), lights.to_string(), self.tr("Leggere: meno ombre e riflessi, e il gioco va un po' più veloce.", "Light: fewer shadows and reflections, and the game runs a little faster.")),
             (self.tr("Limite fps", "Fps limit"), s.fps.to_string(), self.tr("Ancora da collegare: per ora il gioco va più veloce che può.", "Not connected yet: for now the game runs as fast as it can.")),
             (self.tr("Profilo energia", "Power profile"), power.to_string(), self.tr("Vale solo durante il gioco. Alla chiusura torna quello di prima.", "Only while playing. The previous one comes back afterwards.")),
             (self.tr("Suoni del launcher", "Launcher sounds"), sound.to_string(), self.tr("Le corde e la pioggia di questi menu.", "The strings and the rain of these menus.")),
             ("Steam", steam.to_string(), self.tr("Per trovarlo anche in modalità gioco.", "To find it in game mode too.")),
         ];
         for (i, (label, value, _)) in rows.iter().enumerate() {
-            self.dial(g, i, 330.0 + i as f32 * 86.0, self.arrive(i + 1), label, value, "", false);
+            self.dial(g, i, 322.0 + i as f32 * 80.0, self.arrive(i + 1), label, value, "", false);
         }
-        let a = self.arrive(7) * ease(self.on_choice / 0.25);
-        g.text(Font::Body, 34.0, 0.0, X, 880.0, 0.0, alpha(ASH, a), rows[self.sel.min(5)].2);
+        let a = self.arrive(8) * ease(self.on_choice / 0.25);
+        g.text(Font::Body, 34.0, 0.0, X, 880.0, 0.0, alpha(ASH, a), rows[self.sel.min(6)].2);
         self.hints(g, None, Some(self.tr("Indietro", "Back")));
     }
 

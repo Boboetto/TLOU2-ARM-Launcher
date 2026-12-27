@@ -48,6 +48,7 @@ pub fn save(p: &Path, v: &Value) -> std::io::Result<()> {
 pub struct Settings {
     pub language: String,
     pub height: i64,
+    pub lights: String,
     pub fps: i64,
     pub power: String,
     pub game_dir: String,
@@ -65,6 +66,7 @@ impl Settings {
         Self {
             language: text("language", lang),
             height: num("height", &HEIGHTS, 720),
+            lights: text("lights", "full"),
             fps: num("fps", &FPS, 30),
             power: text("power", "balanced"),
             game_dir: text("game_dir", ""),
@@ -73,7 +75,7 @@ impl Settings {
     }
 
     pub fn save(&mut self, p: &Path) -> std::io::Result<()> {
-        let new = json!({"language": self.language, "height": self.height, "fps": self.fps,
+        let new = json!({"language": self.language, "height": self.height, "lights": self.lights, "fps": self.fps,
             "power": self.power, "game_dir": self.game_dir});
         if let Value::Object(m) = new {
             self.all.extend(m);
@@ -82,7 +84,9 @@ impl Settings {
     }
 }
 
-pub const HEIGHTS: [i64; 4] = [540, 720, 900, 1080];
+pub const HEIGHTS: [i64; 5] = [480, 540, 720, 900, 1080];
+/// "light" leaves out the dearest shadows and reflections.
+pub const LIGHTS: [&str; 2] = ["full", "light"];
 pub const FPS: [i64; 2] = [30, 60];
 pub const POWER: [&str; 3] = ["powersave", "balanced", "performance"];
 pub const LANGUAGES: [(&str, &str); 8] = [
