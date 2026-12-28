@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Root service: ZRAM-friendly VM settings for shadPS4, only while the game runs. Until 2026-12-27
+# they were a global sysctl file (/etc/sysctl.d/90-tlou2-arm-memory.conf) and applied to the whole
+# system: desktop, Game Mode and every other game. The previous values come back when the game exits
+# or the service stops. Installed by setup-swapfile.sh, removed by revert-system.sh.
+set -u
+VM=/proc/sys/vm
+# swappiness 150 (Armada: 180) and page-cluster 0 are set as they are; the free-memory reserve
+# (256 MB) and kswapd's head start (watermark_scale_factor 400) are only ever raised.
+SET="swappiness:150 page-cluster:0"
+RAISE="min_free_kbytes:262144 watermark_scale_factor:400"
+declare -A OLD
+on=0
+
+game() { pgrep -f '^[^ ]*/shadps4 -g ' >/dev/null; }
+
+apply() {
+  local e k v
+  for e in $SET $RAISE; do k=${e%%:*}; v=${e##*:}
+    OLD[$k]=$(cat "$VM/$k") || continue
+    case " $RAISE " in *" $e "*) [ "${OLD[$k]}" -ge "$v" ] && continue;; esac
+    echo "$v" 2>/dev/null > "$VM/$k"
+  done
+  on=1
+  logger -t tlou2-memory "game up: swappiness $(cat $VM/swappiness), min_free_kbytes $(cat $VM/min_free_kbytes), watermark_scale_factor $(cat $VM/watermark_scale_factor)"
+}
+
+restore() {
+  local k
+  [ $on = 1 ] || return 0
+  for k in "${!OLD[@]}"; do echo "${OLD[$k]}" 2>/dev/null > "$VM/$k"; done
+  OLD=(); on=0
+  logger -t tlou2-memory "game gone: memory settings restored (swappiness $(cat $VM/swappiness))"
+}
+
+trap 'restore; exit 0' TERM INT
+while true; do
+  if game; then [ $on = 1 ] || apply; else restore; fi
+  sleep 2
+done

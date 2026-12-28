@@ -3,6 +3,10 @@
 # Undoes every system-level change made by setup-swapfile.sh. Usage: sudo scripts/revert-system.sh
 set -uo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run with sudo" >&2; exit 1; }
+# the service puts back the values it changed when it stops
+systemctl disable --now tlou2-memory.service 2>/dev/null
+rm -rf /etc/tlou2-arm /etc/systemd/system/tlou2-memory.service
+systemctl daemon-reload
 FILE=/var/swap/swapfile
 swapoff "$FILE" 2>/dev/null
 sed -i "\|^$FILE |d" /etc/fstab

@@ -116,8 +116,11 @@ if [ -n "${GAMEMODE_DISPLAY:-}" ]; then
   envs+=(SDL_VIDEO_DRIVER=x11)
   mapfile -t pads < <(bash "$here/game-mode.sh" pads)
   envs+=("${pads[@]}")
-  printf 'game mode: %s\n' "${pads[@]}" >&2
-  bash "$here/game-mode.sh" claim "$GAMEMODE_APPID" >&2 8>&- & claim=$!
+  export SQUEEZE_MB=900
+  # Kept over the next starts: whoever is in Game Mode cannot look at a log.
+  modelog="$PROJECT_DIR/logs/game-mode.log"
+  { date '+%F %T'; printf 'game mode: %s\n' "${pads[@]}"; } | tee -a "$modelog" >&2
+  bash "$here/game-mode.sh" claim "$GAMEMODE_APPID" >> "$modelog" 2>&1 8>&- & claim=$!
 fi
 
 started="$(mktemp)"

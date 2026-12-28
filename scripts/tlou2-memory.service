@@ -1,0 +1,10 @@
+[Unit]
+Description=TLOU2-ARM: ZRAM-friendly memory settings only while shadPS4 runs
+
+[Service]
+ExecStart=/etc/tlou2-arm/tlou2-memory
+Restart=always
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

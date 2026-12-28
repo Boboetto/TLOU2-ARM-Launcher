@@ -159,7 +159,10 @@ time left; otherwise their calls and the signals behind them are held back and r
 
 ### Memory
 
-`sudo scripts/setup-swapfile.sh 12g` adds a 12 GB swap file below ZRAM and ZRAM-friendly VM settings.
+`sudo scripts/setup-swapfile.sh 12g` adds a 12 GB swap file below ZRAM and the `tlou2-memory` service,
+which sets ZRAM-friendly VM settings (swappiness 150, a 256 MB free-memory reserve, an earlier kswapd)
+only while shadPS4 runs and puts the previous values back when it exits. The rest of the system keeps
+the distro's values. `sudo scripts/revert-system.sh` undoes all of it.
 Do not cap the emulator with a hard cgroup memory limit: an OOM kill while the GPU has work in flight
 can leave the process stuck in the kernel waiting on a GPU fence.
 

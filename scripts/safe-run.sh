@@ -120,7 +120,8 @@ if [ "${SHADPS4_DMAHEAP:-0}" = 1 ] && [ ! -w /dev/dma_heap/system ]; then
 fi
 
 log "Starting $UNIT (limit ${LIMIT}s, RAM cap $GAME_MEM_MAX + swap $GAME_SWAP_MAX); logs in $LOG_DIR"
-squeezed=(); for part in app session background; do squeeze "$SLICES/$part.slice" 300 & squeezed+=($!); done
+# SQUEEZE_MB: in Game Mode Steam lies idle behind the game, with much more memory than a desktop.
+squeezed=(); for part in app session background; do squeeze "$SLICES/$part.slice" "${SQUEEZE_MB:-300}" & squeezed+=($!); done
 wait "${squeezed[@]}" || true
 START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 cd "$HOME/.local/share/shadPS4"

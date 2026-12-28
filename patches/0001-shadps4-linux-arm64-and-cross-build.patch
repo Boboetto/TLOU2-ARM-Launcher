@@ -24532,7 +24532,7 @@ index 00000000..93587ef2
 +
 +} // namespace VideoCore
 diff --git a/src/video_core/cache_storage.cpp b/src/video_core/cache_storage.cpp
-index a403e85a..0a5531c2 100644
+index a403e85a..aef241e8 100644
 --- a/src/video_core/cache_storage.cpp
 +++ b/src/video_core/cache_storage.cpp
 @@ -1,6 +1,7 @@
@@ -24659,10 +24659,45 @@ index a403e85a..0a5531c2 100644
      request_cv.notify_one();
      return true;
  }
-@@ -259,6 +264,32 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
-     }
- }
- 
+@@ -245,18 +250,56 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
+             }
+         }
+     } else {
+-        for (const auto& file_name : std::filesystem::directory_iterator{cache_path}) {
+-            if (file_name.path().extension().string().ends_with(ext)) {
+-                using namespace Common::FS;
+-                const auto& file = IOFile{file_name, FileAccessMode::Read};
+-                if (file.IsOpen()) {
+-                    std::vector<u8> data(file.GetSize());
+-                    file.Read(data);
+-                    func(std::move(data));
+-                }
++        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
++        std::error_code ec;
++        for (const auto& entry : std::filesystem::directory_iterator{cache_path}) {
++            if (entry.path().extension().string().ends_with(ext)) {
++                files.emplace_back(entry.last_write_time(ec), entry.path());
+             }
+         }
++        std::ranges::sort(files);
++        for (const auto& [time, path] : files) {
++            using namespace Common::FS;
++            const auto file = IOFile{path, FileAccessMode::Read};
++            if (file.IsOpen()) {
++                std::vector<u8> data(file.GetSize());
++                file.Read(data);
++                func(std::move(data));
++            }
++        }
++    }
++}
++
++std::filesystem::path DataBase::PathOf(BlobType type, const std::string& name) const {
++    auto path = cache_path / name;
++    path.replace_extension(GetBlobFileExtension(type));
++    return path;
++}
++
 +void DataBase::Reset() {
 +    if (!IsOpened()) {
 +        return;
@@ -24685,18 +24720,24 @@ index a403e85a..0a5531c2 100644
 +    } else {
 +        LOG_INFO(Render, "Old pipeline cache moved to {}.old, starting a new one",
 +                 cache_path.string());
-+    }
+     }
 +    Open();
-+}
-+
+ }
+ 
  void DataBase::FinishPreload() {
-     if (EmulatorSettings.IsPipelineCacheArchived()) {
-         mz_zip_writer_init_from_reader(&zip_ar, cache_path.string().c_str());
 diff --git a/src/video_core/cache_storage.h b/src/video_core/cache_storage.h
-index 91f2136e..dc41cf16 100644
+index 91f2136e..0916d56d 100644
 --- a/src/video_core/cache_storage.h
 +++ b/src/video_core/cache_storage.h
-@@ -28,6 +28,8 @@ public:
+@@ -7,6 +7,7 @@
+ #include "common/singleton.h"
+ #include "common/types.h"
+ 
++#include <filesystem>
+ #include <functional>
+ #include <thread>
+ #include <vector>
+@@ -28,6 +29,8 @@ public:
  
      void Open();
      void Close();
@@ -24705,6 +24746,20 @@ index 91f2136e..dc41cf16 100644
      [[nodiscard]] bool IsOpened() const {
          return opened;
      }
+@@ -39,6 +42,13 @@ public:
+     void Load(BlobType type, const std::string& name, std::vector<u8>& data);
+     void Load(BlobType type, const std::string& name, std::vector<u32>& data);
+ 
++    /// Where it lies. Only if the cache is a folder.
++    std::filesystem::path PathOf(BlobType type, const std::string& name) const;
++    std::filesystem::path Folder() const {
++        return cache_path;
++    }
++
++    /// In the order in which they were stored
+     void ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func);
+ 
+ private:
 diff --git a/src/video_core/cpu_shaders/.gitignore b/src/video_core/cpu_shaders/.gitignore
 new file mode 100644
 index 00000000..10ed4068
@@ -28559,10 +28614,20 @@ index 00000000..869681e0
 +
 +} // namespace Vulkan::CommandThread
 diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
-index 5addcb00..598bf880 100644
+index 5addcb00..25845faf 100644
 --- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
-@@ -21,15 +21,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -13,23 +13,15 @@ namespace Vulkan {
+ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
+                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
+-                                 const Shader::Info& info_, vk::ShaderModule module,
+-                                 SerializationSupport& sdata, bool preloading /*=false*/)
++                                 const Shader::Info& info_, ShaderCode code,
++                                 SerializationSupport& sdata, bool is_lazy)
+     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
+       compute_key{compute_key_} {
+     auto& info = stages[int(Shader::SwStage::Compute)];
      info = &info_;
      const auto debug_str = GetDebugString();
  
@@ -28612,22 +28677,18 @@ index 5addcb00..598bf880 100644
      uses_push_descriptors = binding < instance.MaxPushDescriptors();
      const auto flags = uses_push_descriptors
                             ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
-@@ -102,16 +101,28 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -102,16 +101,32 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
      pipeline_layout = std::move(layout);
      SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
  
 -    const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
 -        .stage = shader_ci,
 -        .layout = *pipeline_layout,
--    };
--    auto [pipeline_result, pipe] =
--        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
--    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
--               vk::to_string(pipeline_result));
--    pipeline = std::move(pipe);
--    SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
-+    job = PipelineJob::Start([device, pipeline_cache, module, needs_size, debug_str,
-+                              layout = *pipeline_layout] {
++    auto work = [device, pipeline_cache, code, needs_size, debug_str,
++                 layout = *pipeline_layout]() -> vk::UniquePipeline {
++        const vk::UniqueShaderModule own{code.module ? vk::ShaderModule{}
++                                                     : LoadStoredShader(*code.stored, device),
++                                         device};
 +        const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
 +            .requiredSubgroupSize = 64,
 +        };
@@ -28636,7 +28697,7 @@ index 5addcb00..598bf880 100644
 +                {
 +                    .pNext = needs_size ? &subgroup_size_ci : nullptr,
 +                    .stage = vk::ShaderStageFlagBits::eCompute,
-+                    .module = module,
++                    .module = code.module ? code.module : *own,
 +                    .pName = "main",
 +                },
 +            .layout = layout,
@@ -28647,15 +28708,22 @@ index 5addcb00..598bf880 100644
 +                   "Failed to create compute pipeline: {}", vk::to_string(pipeline_result));
 +        SetObjectName(device, *pipe, "Compute Pipeline {}", debug_str);
 +        return std::move(pipe);
-+    });
+     };
+-    auto [pipeline_result, pipe] =
+-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+-               vk::to_string(pipeline_result));
+-    pipeline = std::move(pipe);
+-    SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
++    job = is_lazy ? PipelineJob::Defer(std::move(work)) : PipelineJob::Start(std::move(work));
  }
  
  ComputePipeline::~ComputePipeline() = default;
 diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.h b/src/video_core/renderer_vulkan/vk_compute_pipeline.h
-index 1cac7204..704e133a 100644
+index 1cac7204..accf7744 100644
 --- a/src/video_core/renderer_vulkan/vk_compute_pipeline.h
 +++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.h
-@@ -3,6 +3,8 @@
+@@ -3,8 +3,11 @@
  
  #pragma once
  
@@ -28663,9 +28731,16 @@ index 1cac7204..704e133a 100644
 +
  #include "video_core/renderer_vulkan/vk_common.h"
  #include "video_core/renderer_vulkan/vk_pipeline_common.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
  
-@@ -50,8 +52,17 @@ public:
-                     vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+ namespace VideoCore {
+ class BufferCache;
+@@ -47,11 +50,20 @@ public:
+     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
+                     ComputePipelineKey compute_key, const Shader::Info& info,
+-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
++                    ShaderCode code, SerializationSupport& sdata, bool is_lazy);
      ~ComputePipeline();
  
 +    const std::vector<vk::DescriptorSetLayoutBinding>& LayoutBindings() const {
@@ -29880,7 +29955,7 @@ index 00000000..c1e0b51b
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index 7b9bd2e1..408cc4b9 100644
+index 7b9bd2e1..471fe62c 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -8,6 +8,7 @@
@@ -29891,7 +29966,18 @@ index 7b9bd2e1..408cc4b9 100644
  #include "video_core/amdgpu/pixel_format.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
-@@ -73,6 +74,97 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -33,8 +34,8 @@ GraphicsPipeline::GraphicsPipeline(
+     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
+     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
+     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+-    const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
+-    SerializationSupport& sdata, bool preloading)
++    const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const ShaderCode> modules,
++    SerializationSupport& sdata, bool preloading, bool is_lazy)
+     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
+     if (fetch_shader_) {
+         fetch_shader = *fetch_shader_;
+@@ -73,6 +74,94 @@ GraphicsPipeline::GraphicsPipeline(
          }
      }
  
@@ -29927,24 +30013,21 @@ index 7b9bd2e1..408cc4b9 100644
 +        if (!preloading) {
 +            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
 +        }
-+        build.modules.emplace_back(vk::ShaderStageFlagBits::eTessellationControl,
-+                                   CompileSPV(sdata.tcs, device));
++        build.modules.emplace_back(vk::ShaderStageFlagBits::eTessellationControl, ShaderCode{});
 +    }
 +    if (!add_stage(Shader::SwStage::TessellationEval) && (is_rect_list || is_quad_list)) {
 +        if (!preloading) {
 +            sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
 +                AuxShaderType::PassthroughTES, fs_info);
 +        }
-+        build.modules.emplace_back(vk::ShaderStageFlagBits::eTessellationEvaluation,
-+                                   CompileSPV(sdata.tes, device));
++        build.modules.emplace_back(vk::ShaderStageFlagBits::eTessellationEvaluation, ShaderCode{});
 +    }
 +    if (!add_stage(Shader::SwStage::Fragment) && fs_info.clip_distance_emulation) {
 +        if (!preloading) {
 +            const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 +            sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
 +        }
-+        build.modules.emplace_back(vk::ShaderStageFlagBits::eFragment,
-+                                   CompileSPV(sdata.fragment, device));
++        build.modules.emplace_back(vk::ShaderStageFlagBits::eFragment, ShaderCode{});
 +    }
 +    const auto* const pixel_info = stages[int(Shader::SwStage::Fragment)];
 +    if (!preloading && pixel_info && (pixel_info->per_vertex_inputs || pixel_info->bary_inputs)) {
@@ -29971,15 +30054,15 @@ index 7b9bd2e1..408cc4b9 100644
 +        }
 +    }
 +    if (!sdata.geometry.empty()) {
-+        build.modules.emplace_back(vk::ShaderStageFlagBits::eGeometry,
-+                                   CompileSPV(sdata.geometry, device));
++        build.modules.emplace_back(vk::ShaderStageFlagBits::eGeometry, ShaderCode{});
 +    }
 +    build.pixel_needs_size = pixel_info && Shader::NeedsWaveSize(*pixel_info);
 +    build.sdata = sdata;
 +
-+    job = PipelineJob::Start([&instance, build = std::move(build)]() mutable {
-+        return Compile(instance, build);
-+    });
++    auto work = [&instance, build = std::make_shared<Build>(std::move(build))] {
++        return Compile(instance, *build);
++    };
++    job = is_lazy ? PipelineJob::Defer(std::move(work)) : PipelineJob::Start(std::move(work));
 +}
 +
 +vk::UniquePipeline GraphicsPipeline::Compile(const Instance& instance, Build& build) {
@@ -29989,7 +30072,7 @@ index 7b9bd2e1..408cc4b9 100644
      const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
          .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
          .pVertexBindingDivisors = sdata.divisors.data(),
-@@ -122,15 +214,6 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -122,15 +211,6 @@ GraphicsPipeline::GraphicsPipeline(
          raster_chain.unlink<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
      }
  
@@ -30005,7 +30088,7 @@ index 7b9bd2e1..408cc4b9 100644
      sdata.multisampling.pSampleMask = &key.sample_mask;
  
      const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
-@@ -173,76 +256,10 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -173,76 +253,31 @@ GraphicsPipeline::GraphicsPipeline(
  
      boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
          shader_stages;
@@ -30046,8 +30129,7 @@ index 7b9bd2e1..408cc4b9 100644
 -    }
 -    stage = u32(Shader::SwStage::TessellationEval);
 -    if (infos[stage]) {
-+    for (const auto& [stage, module] : build.modules) {
-         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
 -            .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
 -            .module = modules[stage],
 -            .pName = "main",
@@ -30057,7 +30139,19 @@ index 7b9bd2e1..408cc4b9 100644
 -            const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
 -            sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
 -                AuxShaderType::PassthroughTES, fs_info);
--        }
++    // Only for the driver's work below
++    boost::container::static_vector<vk::UniqueShaderModule, MaxShaderStages> own;
++    const auto own_code = [&sdata](vk::ShaderStageFlagBits stage) -> std::span<const u32> {
++        switch (stage) {
++        case vk::ShaderStageFlagBits::eTessellationControl:
++            return sdata.tcs;
++        case vk::ShaderStageFlagBits::eTessellationEvaluation:
++            return sdata.tes;
++        case vk::ShaderStageFlagBits::eGeometry:
++            return sdata.geometry;
++        default:
++            return sdata.fragment;
+         }
 -        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
 -            .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
 -            .module = CompileSPV(sdata.tes, instance.GetDevice()),
@@ -30076,8 +30170,16 @@ index 7b9bd2e1..408cc4b9 100644
 -            const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 -
 -            sdata.fragment = Shader::Backend::SPIRV::EmitDiscardFragmentShader(vs.outputs);
--        }
--        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
++    };
++    for (const auto& [stage, code] : build.modules) {
++        vk::ShaderModule module = code.module;
++        if (!module) {
++            const auto device = instance.GetDevice();
++            module = code.stored ? LoadStoredShader(*code.stored, device)
++                                 : CompileSPV(own_code(stage), device);
++            own.emplace_back(module, device);
+         }
+         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
 -            .stage = vk::ShaderStageFlagBits::eFragment,
 -            .module = CompileSPV(sdata.fragment, instance.GetDevice()),
 +            .stage = stage,
@@ -30085,7 +30187,7 @@ index 7b9bd2e1..408cc4b9 100644
              .pName = "main",
          });
      }
-@@ -251,7 +268,12 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -251,7 +286,12 @@ GraphicsPipeline::GraphicsPipeline(
          .requiredSubgroupSize = 64,
      };
      for (auto& stage : shader_stages) {
@@ -30099,7 +30201,7 @@ index 7b9bd2e1..408cc4b9 100644
      }
  
      const auto depth_format =
-@@ -414,15 +436,16 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -414,15 +454,16 @@ GraphicsPipeline::GraphicsPipeline(
              !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
          .pColorBlendState = &color_blending,
          .pDynamicState = &dynamic_info,
@@ -30120,7 +30222,7 @@ index 7b9bd2e1..408cc4b9 100644
  }
  
  GraphicsPipeline::~GraphicsPipeline() = default;
-@@ -490,12 +513,14 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+@@ -490,12 +531,14 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
          }
          const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
          for (const auto& buffer : stage->buffers) {
@@ -30139,7 +30241,7 @@ index 7b9bd2e1..408cc4b9 100644
                  .descriptorCount = 1,
                  .stageFlags = stage_bit,
              });
-@@ -520,6 +545,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+@@ -520,6 +563,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
              });
          }
      }
@@ -30149,10 +30251,18 @@ index 7b9bd2e1..408cc4b9 100644
      const auto flags = uses_push_descriptors
                             ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-index b1048095..c1c4d054 100644
+index b1048095..73e32730 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-@@ -86,6 +86,7 @@ public:
+@@ -11,6 +11,7 @@
+ #include "video_core/amdgpu/regs_depth.h"
+ #include "video_core/amdgpu/regs_primitive.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_common.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+ namespace VideoCore {
+ class BufferCache;
+@@ -86,6 +87,7 @@ public:
          std::vector<u32> tcs{};
          std::vector<u32> tes{};
          std::vector<u32> fragment{};
@@ -30160,7 +30270,18 @@ index b1048095..c1c4d054 100644
  
          void Serialize(Serialization::Archive& ar) const;
          bool Deserialize(Serialization::Archive& ar);
-@@ -117,6 +118,20 @@ public:
+@@ -97,8 +99,8 @@ public:
+                      std::span<const Shader::Info*, MaxShaderStages> stages,
+                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+                      const Shader::Gcn::FetchShaderData* fetch_shader,
+-                     std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
+-                     bool preloading);
++                     std::span<const ShaderCode> modules, SerializationSupport& sdata,
++                     bool preloading, bool is_lazy);
+     ~GraphicsPipeline();
+ 
+     const Shader::Gcn::FetchShaderData& GetFetchShader() const noexcept {
+@@ -117,6 +119,20 @@ public:
                           u32 step_rate_1) const;
  
  private:
@@ -30170,7 +30291,7 @@ index b1048095..c1c4d054 100644
 +        vk::PipelineLayout layout;
 +        vk::PipelineCache pipeline_cache;
 +        std::string debug_str;
-+        boost::container::static_vector<std::pair<vk::ShaderStageFlagBits, vk::ShaderModule>,
++        boost::container::static_vector<std::pair<vk::ShaderStageFlagBits, ShaderCode>,
 +                                        MaxShaderStages>
 +            modules{};
 +        bool pixel_needs_size{};
@@ -30644,10 +30765,10 @@ index 40e27c02..c0cc3f0a 100644
      u64 total_memory_budget{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_builder.cpp b/src/video_core/renderer_vulkan/vk_pipeline_builder.cpp
 new file mode 100644
-index 00000000..483a653d
+index 00000000..71773a82
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_builder.cpp
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,268 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -30658,6 +30779,7 @@ index 00000000..483a653d
 +#include <deque>
 +#include <mutex>
 +#include <thread>
++#include <vector>
 +
 +#ifdef __linux__
 +#include <pthread.h>
@@ -30681,6 +30803,7 @@ index 00000000..483a653d
 +    std::condition_variable filled;
 +    std::condition_variable emptied;
 +    std::deque<std::shared_ptr<PipelineJob>> jobs;
++    std::vector<std::shared_ptr<PipelineJob>> deferred; ///< Complete before anybody wants one
 +    u32 unfinished = 0;
 +
 +    // For the "[pipelines]" lines
@@ -30738,6 +30861,15 @@ index 00000000..483a653d
 +    q.last_report = now;
 +}
 +
++void StartThreads(void (*run)()) {
++    static std::once_flag once;
++    std::call_once(once, [run] {
++        for (u32 i = 0; i < NumThreads(); ++i) {
++            std::thread{run}.detach();
++        }
++    });
++}
++
 +} // namespace
 +
 +std::shared_ptr<PipelineJob> PipelineJob::Start(Work work) {
@@ -30755,14 +30887,56 @@ index 00000000..483a653d
 +        job->TryRun();
 +        return job;
 +    }
-+    static std::once_flag once;
-+    std::call_once(once, [] {
-+        for (u32 i = 0; i < NumThreads(); ++i) {
-+            std::thread{&PipelineJob::RunWorker}.detach();
-+        }
-+    });
++    StartThreads(&PipelineJob::RunWorker);
 +    q.filled.notify_one();
 +    return job;
++}
++
++std::shared_ptr<PipelineJob> PipelineJob::Defer(Work work) {
++    auto job = std::make_shared<PipelineJob>();
++    job->work = std::move(work);
++    job->is_wanted = false;
++    job->is_asleep = true;
++    auto& q = Q();
++    std::scoped_lock lock{q.mutex};
++    job->order = static_cast<u32>(q.deferred.size());
++    q.deferred.push_back(job);
++    return job;
++}
++
++void PipelineJob::WantNow(const std::shared_ptr<PipelineJob>& job) {
++    if (job->is_wanted.exchange(true)) {
++        return;
++    }
++    static const u32 num_ahead = [] {
++        const char* env = std::getenv("SHADPS4_PIPELINE_AHEAD");
++        return env ? static_cast<u32>(std::clamp(std::atoi(env), 0, 4096)) : 8u;
++    }();
++    if (NumThreads() == 0) {
++        return; // Get() does it
++    }
++    auto& q = Q();
++    {
++        std::scoped_lock lock{q.mutex};
++        const size_t end = std::min<size_t>(q.deferred.size(), size_t{job->order} + 1 + num_ahead);
++        for (size_t i = size_t{job->order} + 1; i < end; ++i) {
++            if (auto& next = q.deferred[i]; next->is_asleep) {
++                next->is_asleep = false;
++                ++q.unfinished;
++                q.jobs.push_back(next);
++            }
++        }
++        if (job->is_asleep) {
++            job->is_asleep = false;
++            ++q.unfinished;
++        }
++        // Before those that are only expected. It may be in the queue twice: the second is skipped.
++        if (job->state.load(std::memory_order_relaxed) == Queued) {
++            q.jobs.push_front(job);
++        }
++    }
++    StartThreads(&PipelineJob::RunWorker);
++    q.filled.notify_all();
 +}
 +
 +void PipelineJob::WaitForAll() {
@@ -30792,6 +30966,14 @@ index 00000000..483a653d
 +
 +vk::Pipeline PipelineJob::Get() {
 +    if (!IsReady()) {
++        {
++            auto& q = Q();
++            std::scoped_lock lock{q.mutex};
++            if (is_asleep) {
++                is_asleep = false;
++                ++q.unfinished;
++            }
++        }
 +        const Common::PictureClock::Wait wait;
 +        const auto start = Clock::now();
 +        if (!TryRun()) {
@@ -30857,10 +31039,10 @@ index 00000000..483a653d
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_builder.h b/src/video_core/renderer_vulkan/vk_pipeline_builder.h
 new file mode 100644
-index 00000000..dfa0d603
+index 00000000..8bf02200
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_builder.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,69 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -30879,12 +31061,27 @@ index 00000000..dfa0d603
 +/// and a new view of the game needs several: they are compiled at the same time, and only the thread
 +/// that records the commands waits, when it comes to the first use.
 +/// SHADPS4_PIPELINE_THREADS=<number>: how many threads compile (0: whoever needs a pipeline).
++///
++/// The pipelines of earlier sessions sleep until the game looks one up. The driver has them on the
++/// disk, so each takes about a millisecond; all 16,000 of them took 1.5 GB of memory. The ones that
++/// were first used right after it, back then, are built along with it.
++/// SHADPS4_PIPELINE_AHEAD=<number>: how many of those (8; with 64 one scene woke 14,000 of 20,000).
 +class PipelineJob {
 +public:
 +    using Work = std::function<vk::UniquePipeline()>;
 +
 +    /// Hands the work to the threads.
 +    static std::shared_ptr<PipelineJob> Start(Work work);
++
++    /// Keeps the work for later. In the order in which the game first used the pipelines.
++    static std::shared_ptr<PipelineJob> Defer(Work work);
++
++    /// Somebody looked the pipeline up: it is needed in a moment.
++    static void Want(const std::shared_ptr<PipelineJob>& job) {
++        if (!job->is_wanted.load(std::memory_order_relaxed)) [[unlikely]] {
++            WantNow(job);
++        }
++    }
 +
 +    /// Waits until nothing is left to do.
 +    static void WaitForAll();
@@ -30902,17 +31099,21 @@ index 00000000..dfa0d603
 +    /// False if somebody else has begun with it.
 +    bool TryRun();
 +    static void RunWorker();
++    static void WantNow(const std::shared_ptr<PipelineJob>& job);
 +    /// The next one nobody has begun with, or nothing.
 +    static std::shared_ptr<PipelineJob> TakeJob();
 +
 +    std::atomic<u32> state{Queued};
++    std::atomic<bool> is_wanted{true};
++    bool is_asleep{}; ///< Under the mutex of the queue: nobody counts on it yet
++    u32 order{};      ///< Among the deferred ones
 +    Work work;
 +    vk::UniquePipeline pipeline;
 +};
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index e54270f7..2cba1917 100644
+index e54270f7..d4b7ef2e 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -1,15 +1,30 @@
@@ -31091,7 +31292,7 @@ index e54270f7..2cba1917 100644
  
      auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
      ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-@@ -402,64 +470,364 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -402,64 +470,368 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
  
  PipelineCache::~PipelineCache() = default;
  
@@ -31152,6 +31353,7 @@ index e54270f7..2cba1917 100644
 -            runtime_infos, fetch_shader, modules, sdata, false);
 +    if (const auto it = graphics_pipelines.find(look.graphics_key);
 +        it != graphics_pipelines.end()) {
++        it->second->Want();
 +        return it->second.get();
 +    }
 +    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(look.graphics_key);
@@ -31163,7 +31365,7 @@ index e54270f7..2cba1917 100644
 +        const CompileClock clock{CompileClock::Kind::Pipeline};
 +        pipeline = std::make_unique<GraphicsPipeline>(
 +            instance, scheduler, desc_heap, profile, look.graphics_key, *pipeline_cache,
-+            look.infos, look.runtime_infos, look.fetch_shader, look.modules, sdata, false);
++            look.infos, look.runtime_infos, look.fetch_shader, look.modules, sdata, false, false);
 +    }
  
 -        RegisterPipelineData(graphics_key, pipeline_hash, sdata);
@@ -31181,7 +31383,7 @@ index e54270f7..2cba1917 100644
 +        for (auto stage = 0; stage < MaxShaderStages; ++stage) {
 +            if (look.infos[stage]) {
 +                auto& m = look.modules[stage];
-+                module_related_pipelines[m].emplace_back(look.graphics_key);
++                module_related_pipelines[m.module].emplace_back(look.graphics_key);
              }
          }
      }
@@ -31205,6 +31407,7 @@ index e54270f7..2cba1917 100644
 -        const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
 -        LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
 +    if (const auto it = compute_pipelines.find(look.compute_key); it != compute_pipelines.end()) {
++        it->second->Want();
 +        return it->second.get();
 +    }
 +    const auto pipeline_hash = std::hash<ComputePipelineKey>{}(look.compute_key);
@@ -31229,7 +31432,7 @@ index e54270f7..2cba1917 100644
 -        ++num_new_pipelines;
 +    if (EmulatorSettings.IsShaderCollect()) {
 +        auto& m = look.modules[0];
-+        module_related_pipelines[m].emplace_back(look.compute_key);
++        module_related_pipelines[m.module].emplace_back(look.compute_key);
 +    }
 +    const auto lock = LockLookups();
 +    return compute_pipelines.emplace(look.compute_key, std::move(pipeline)).first->second.get();
@@ -31265,15 +31468,11 @@ index e54270f7..2cba1917 100644
 +    if (const auto it = graphics_pipelines.find(look.graphics_key);
 +        it != graphics_pipelines.end()) {
 +        look.pipeline = it->second.get();
-     }
--    return it->second.get();
++        look.pipeline->Want();
++    }
 +    return look.pipeline != nullptr;
- }
- 
--bool PipelineCache::RefreshGraphicsKey() {
--    std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
--    const auto& regs = liverpool->regs;
--    auto& key = graphics_key;
++}
++
 +bool PipelineCache::PrepareCompute(const std::array<u32, 3>& groups) {
 +    std::scoped_lock lock{lookup_mutex};
 +    Lookup& look = ahead;
@@ -31288,7 +31487,9 @@ index e54270f7..2cba1917 100644
 +    }
 +    if (const auto it = compute_pipelines.find(look.compute_key); it != compute_pipelines.end()) {
 +        look.pipeline = it->second.get();
-+    }
++        look.pipeline->Want();
+     }
+-    return it->second.get();
 +    return look.pipeline != nullptr;
 +}
 +
@@ -31320,9 +31521,13 @@ index e54270f7..2cba1917 100644
 +                            Common::AlignUp(stage.program->ahead->flattened_ud_buf.size() * 4, 8) +
 +                            Common::AlignUp(stage.num_pages * sizeof(Shader::WalkedPage), 8) +
 +                            stage.num_deferred * sizeof(Shader::Optimization::DeferredWord));
-+}
+ }
 +} // namespace
-+
+ 
+-bool PipelineCache::RefreshGraphicsKey() {
+-    std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
+-    const auto& regs = liverpool->regs;
+-    auto& key = graphics_key;
 +u32 PipelineCache::PreparedSize() const {
 +    u32 size = sizeof(PreparedPipeline);
 +    for (u32 i = 0; i < ahead.num_stages; ++i) {
@@ -31496,7 +31701,7 @@ index e54270f7..2cba1917 100644
  
      const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
  
-@@ -507,7 +875,7 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -507,7 +879,7 @@ bool PipelineCache::RefreshGraphicsKey() {
      }
  
      // Compile and bind shader stages
@@ -31505,7 +31710,7 @@ index e54270f7..2cba1917 100644
          return false;
      }
  
-@@ -554,10 +922,10 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -554,10 +926,10 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -31520,7 +31725,7 @@ index e54270f7..2cba1917 100644
  
      Shader::Backend::Bindings binding{};
      const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
-@@ -565,29 +933,37 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -565,29 +937,37 @@ bool PipelineCache::RefreshGraphicsStages() {
          const auto stage_out_idx = static_cast<u32>(stage_out);
          if (!regs.stage_enable.IsStageEnabled(stage_in_idx)) {
              key.stage_hashes[stage_out_idx] = 0;
@@ -31552,7 +31757,7 @@ index e54270f7..2cba1917 100644
 -    infos.fill(nullptr);
 -    modules.fill(nullptr);
 +    look.infos.fill(nullptr);
-+    look.modules.fill(nullptr);
++    look.modules.fill({});
  
      bind_stage(HwStage::Fragment, SwStage::Fragment);
  
@@ -31565,7 +31770,7 @@ index e54270f7..2cba1917 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -655,12 +1031,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -655,12 +1035,16 @@ bool PipelineCache::RefreshGraphicsStages() {
          return false;
      }
  
@@ -31585,7 +31790,7 @@ index e54270f7..2cba1917 100644
              const auto& buffer = attrib.GetSharp(*vs_info);
              ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                         "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
-@@ -673,25 +1053,80 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -673,25 +1057,96 @@ bool PipelineCache::RefreshGraphicsStages() {
      return true;
  }
  
@@ -31606,7 +31811,8 @@ index e54270f7..2cba1917 100644
      return true;
  }
  
-+vk::ShaderModule PipelineCache::MakeModule(std::span<const u32> spv) {
++/// Creates the module of a translated shader, changed where that makes it faster.
++static vk::ShaderModule MakeModule(std::span<const u32> spv, vk::Device device) {
 +    // Changes that make a shader faster. The shader cache always holds the shader without them.
 +    // SHADPS4_LIGHT_REACH=0: the lights' distance is tested where the game does it.
 +    // SHADPS4_SIMPLE_CLAMPS=0: limits stay the general median of three values.
@@ -31632,7 +31838,22 @@ index e54270f7..2cba1917 100644
 +    change(is_on[0], DropBarriersOfPrivateWords);
 +    change(is_on[1], SimplifyClamps);
 +    change(is_on[2], [](std::span<const u32> from) { return TestLightReachFirst(from); });
-+    return CompileSPV(spv, instance.GetDevice());
++    return CompileSPV(spv, device);
++}
++
++vk::ShaderModule LoadStoredShader(const StoredShader& shader, vk::Device device) {
++    std::vector<u32> spv;
++    Storage::DataBase::Instance().Load(
++        Storage::BlobType::ShaderBinary,
++        fmt::format("{:#018x}_{}", shader.pgm_hash, shader.perm_idx), spv);
++    ASSERT_MSG(spv.size() > 5, "The shader cache lost {:#x}_{} while the game runs",
++               shader.pgm_hash, shader.perm_idx);
++    if (shader.is_compute) {
++        if (auto own = FindRewrittenShader(shader.pgm_hash, spv, shader.merge); !own.empty()) {
++            spv = std::move(own);
++        }
++    }
++    return MakeModule(spv, device);
 +}
 +
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
@@ -31657,7 +31878,7 @@ index e54270f7..2cba1917 100644
 +    }
      DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 +    if (info.hw_stage != Shader::HwStage::Compute) {
-+        NoteUsedSlots(info, spv);
++        NoteUsedSlots(info, FindUsedSlots(spv));
 +    }
 +    // The cache on disk keeps the translation
 +    std::vector<u32> rewritten;
@@ -31670,16 +31891,16 @@ index e54270f7..2cba1917 100644
  
      vk::ShaderModule module;
  
-@@ -701,7 +1136,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -701,7 +1156,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
          LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
          module = CompileSPV(*patch, instance.GetDevice());
      } else {
 -        module = CompileSPV(spv, instance.GetDevice());
-+        module = MakeModule(rewritten.empty() ? spv : rewritten);
++        module = MakeModule(rewritten.empty() ? spv : rewritten, instance.GetDevice());
      }
  
      RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
-@@ -715,58 +1150,345 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -715,68 +1170,355 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      return module;
  }
  
@@ -31787,7 +32008,7 @@ index e54270f7..2cba1917 100644
 +        look.last_variant = 0;
 +        const auto lock = LockLookups();
 +        const auto& added = program_cache.emplace(pgm_key, std::move(program)).first->second;
-+        return std::make_tuple(&added->info, module, perm_hash);
++        return std::make_tuple(&added->info, ShaderCode{.module = module}, perm_hash);
      }
  
 -    auto& program = it_pgm.value();
@@ -31860,7 +32081,8 @@ index e54270f7..2cba1917 100644
 -    u64 perm_hash = HashCombine(params.hash, perm_idx);
 +    u64 perm_hash = HashCombine(pgm_key, perm_idx);
  
-     vk::ShaderModule module{};
+-    vk::ShaderModule module{};
++    ShaderCode module{};
  
      const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
      if (it == program->modules.end()) {
@@ -31888,15 +32110,18 @@ index e54270f7..2cba1917 100644
 +                     image.is_array, text);
 +        }
          auto new_info = Shader::Info(hw_stage, sw_stage, params);
+-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 +        set_real_slots(new_info);
-         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
++        module.module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
  
          RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+-        program->AddPermut(module, std::move(spec));
 +        const auto lock = LockLookups();
-         program->AddPermut(module, std::move(spec));
++        program->AddPermut(module.module, std::move(spec));
      } else {
          info.AddBindings(binding);
-         module = it->module;
+-        module = it->module;
++        module = it->code;
          perm_idx = std::distance(program->modules.begin(), it);
 -        perm_hash = HashCombine(params.hash, perm_idx);
 +        perm_hash = HashCombine(pgm_key, perm_idx);
@@ -32018,7 +32243,7 @@ index e54270f7..2cba1917 100644
 +    }
 +    const auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 +    const auto it = std::ranges::find(program.modules, spec, &Program::Module::spec);
-+    if (it == program.modules.end() || !it->module) {
++    if (it == program.modules.end() || !it->code) {
 +        return unknown(it == program.modules.end() ? 2 : 3);
 +    }
 +    const size_t perm_idx = std::distance(program.modules.begin(), it);
@@ -32039,8 +32264,22 @@ index e54270f7..2cba1917 100644
  std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                               std::span<const u32> spv_code) {
      std::optional<vk::ShaderModule> new_module{};
+     for (const auto& [_, program] : program_cache) {
+         for (auto& m : program->modules) {
+-            if (m.module == module) {
++            if (m.code.module == module) {
+                 const auto& d = instance.GetDevice();
+-                d.destroyShaderModule(m.module);
+-                m.module = CompileSPV(spv_code, d);
+-                new_module = m.module;
++                d.destroyShaderModule(m.code.module);
++                m.code.module = CompileSPV(spv_code, d);
++                new_module = m.code.module;
+             }
+         }
+     }
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
-index d863594d..681a994d 100644
+index d863594d..86757639 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 @@ -3,11 +3,16 @@
@@ -32071,7 +32310,23 @@ index d863594d..681a994d 100644
  }
  
  namespace Serialization {
-@@ -48,6 +55,7 @@ struct Program {
+@@ -37,30 +44,42 @@ namespace Vulkan {
+ class Instance;
+ class Scheduler;
+ class ShaderCache;
++class StoredIndex;
+ 
+ struct Program {
+     struct Module {
+-        vk::ShaderModule module;
++        ShaderCode code;
+         Shader::StageSpecialization spec;
++        std::unique_ptr<StoredShader> stored{};
+     };
+-    static constexpr size_t MaxPermutations = 8;
++    // Each takes 1.5 KB, and most programs have one
++    static constexpr size_t MaxPermutations = 1;
+     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
  
      Shader::Info info;
      ModuleList modules{};
@@ -32079,7 +32334,33 @@ index d863594d..681a994d 100644
  
      Program() = default;
      Program(Shader::HwStage stage, Shader::SwStage l_stage, Shader::ShaderParams params)
-@@ -70,10 +78,27 @@ struct DrawIndirectParams {
+         : info{stage, l_stage, params} {}
+ 
+     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
+-        modules.emplace_back(module, std::move(spec));
++        modules.push_back(Module{.code = {.module = module}, .spec = std::move(spec)});
+     }
+ 
+-    void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
+-                      size_t perm_idx) {
+-        modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
+-        modules[perm_idx] = {module, std::move(spec)};
++    ShaderCode& InsertPermut(const StoredShader& stored, Shader::StageSpecialization&& spec,
++                            size_t perm_idx) {
++        if (modules.size() <= perm_idx) {
++            modules.resize(perm_idx + 1); // <-- beware of realloc
++        }
++        auto& entry = modules[perm_idx];
++        if (!entry.stored) {
++            entry.stored = std::make_unique<StoredShader>(stored); // pipelines point to it
++            entry.code = {.stored = entry.stored.get()};
++        }
++        entry.spec = std::move(spec);
++        return entry.code;
+     }
+ };
+ 
+@@ -70,30 +89,102 @@ struct DrawIndirectParams {
      bool is_indirect;
  };
  
@@ -32108,7 +32389,14 @@ index d863594d..681a994d 100644
      ~PipelineCache();
  
      void WarmUp();
-@@ -85,15 +110,70 @@ public:
+     void Sync();
+ 
+-    bool LoadComputePipeline(Serialization::Archive& ar);
+-    bool LoadGraphicsPipeline(Serialization::Archive& ar);
+-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
++    bool LoadComputePipeline(Serialization::Archive& ar, StoredIndex& index);
++    bool LoadGraphicsPipeline(Serialization::Archive& ar, StoredIndex& index);
++    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage, StoredIndex& index);
  
      const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
  
@@ -32132,7 +32420,9 @@ index d863594d..681a994d 100644
 +    void WritePrepared(u8* out) const;
 +    /// For the renderer: sets the stages up. Null if the tables were written since.
 +    const Pipeline* Adopt(const u8* prepared);
-+
+ 
+-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
+-    Result GetProgram(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
 +    /// The state of a lookup.
 +    struct Lookup {
 +        const AmdGpu::Regs* regs{};
@@ -32142,7 +32432,7 @@ index d863594d..681a994d 100644
 +        std::array<u32, 2> merged_groups{1, 1};
 +        std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
 +        std::array<const Shader::Info*, MaxShaderStages> infos{};
-+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
++        std::array<ShaderCode, MaxShaderStages> modules{};
 +        Shader::Gcn::FetchShaderData* fetch_shader{};
 +        GraphicsPipelineKey graphics_key{};
 +        ComputePipelineKey compute_key{};
@@ -32164,9 +32454,8 @@ index d863594d..681a994d 100644
 +        std::array<Stage, MaxShaderStages> stages;
 +        const Pipeline* pipeline{};
 +    };
- 
-     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
--    Result GetProgram(Shader::HwStage hw_stage, Shader::SwStage sw_stage,
++
++    using Result = std::tuple<const Shader::Info*, ShaderCode, u64>;
 +    Result GetProgram(Lookup& look, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
                        const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
  
@@ -32181,7 +32470,7 @@ index d863594d..681a994d 100644
      static std::string GetShaderName(Shader::HwStage stage, u64 hash,
                                       std::optional<size_t> perm = {});
  
-@@ -101,19 +181,30 @@ public:
+@@ -101,10 +192,17 @@ public:
          return profile;
      }
  
@@ -32202,11 +32491,7 @@ index d863594d..681a994d 100644
  
      void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                      std::string_view ext);
-     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
-                                                    std::string_view ext);
-+    /// Creates the module of a translated shader, changed where that makes it faster.
-+    vk::ShaderModule MakeModule(std::span<const u32> spv);
-+
+@@ -113,7 +211,8 @@ private:
      vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                     const std::span<const u32>& code, size_t perm_idx,
                                     Shader::Backend::Bindings& binding);
@@ -32216,7 +32501,7 @@ index d863594d..681a994d 100644
  
      [[nodiscard]] bool IsPipelineCacheDirty() const {
          return num_new_pipelines > 0;
-@@ -123,21 +214,28 @@ private:
+@@ -123,21 +222,29 @@ private:
      const Instance& instance;
      Scheduler& scheduler;
      AmdGpu::Liverpool* liverpool;
@@ -32249,6 +32534,7 @@ index d863594d..681a994d 100644
 -    Shader::Gcn::FetchShaderData* fetch_shader{};
 -    GraphicsPipelineKey graphics_key{};
 -    ComputePipelineKey compute_key{};
++    bool is_lazy{}; ///< The pipelines of the cache are built when the game looks them up
      u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
  
      // Only if Config::collectShadersForDebug()
@@ -32304,7 +32590,7 @@ index 197120a4..7ad9da43 100644
          set_write.dstSet = desc_set;
      }
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_common.h b/src/video_core/renderer_vulkan/vk_pipeline_common.h
-index 00ca80c0..4cab2cda 100644
+index 00ca80c0..22029ae1 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_common.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_common.h
 @@ -3,9 +3,14 @@
@@ -32322,7 +32608,7 @@ index 00ca80c0..4cab2cda 100644
  
  #include <boost/container/small_vector.hpp>
  
-@@ -32,8 +37,18 @@ public:
+@@ -32,8 +37,23 @@ public:
               bool is_compute = false);
      virtual ~Pipeline();
  
@@ -32337,13 +32623,18 @@ index 00ca80c0..4cab2cda 100644
 +        return job;
 +    }
 +
++    /// It was looked up, so it is needed in a moment.
++    void Want() const {
++        PipelineJob::Want(job);
++    }
++
 +    /// Waits for the driver if need be.
 +    vk::Pipeline Handle() const {
 +        return job->Get();
      }
  
      vk::PipelineLayout GetLayout() const noexcept {
-@@ -49,6 +64,12 @@ public:
+@@ -49,6 +69,12 @@ public:
          }
      }
  
@@ -32356,7 +32647,7 @@ index 00ca80c0..4cab2cda 100644
      const Shader::Info& GetStage(Shader::SwStage stage) const noexcept {
          return *stages[u32(stage)];
      }
-@@ -61,16 +82,23 @@ public:
+@@ -61,16 +87,23 @@ public:
      void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
  
  protected:
@@ -32382,10 +32673,23 @@ index 00ca80c0..4cab2cda 100644
      bool is_compute;
  };
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index 3ca3e2de..bf2f0438 100644
+index 3ca3e2de..2148f26d 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -8,12 +8,14 @@
+@@ -1,6 +1,12 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <unordered_map>
++
++#include "common/io_file.h"
+ #include "common/serdes.h"
+ #include "core/emulator_settings.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+@@ -8,12 +14,14 @@
  #include "video_core/cache_storage.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -32402,11 +32706,173 @@ index 3ca3e2de..bf2f0438 100644
  static constexpr u32 PipelineKeyVersion = 5u;
  } // namespace Serialization
  
-@@ -138,14 +140,14 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive&
+@@ -137,34 +145,194 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive&
+     return true;
  }
  
- bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+-bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 -    compute_key.Deserialize(ar);
++/// What the start needs to know of each stored shader, so that it does not have to read them all:
++/// they are whole, and which words of the tables they read. A file next to them, made from them
++/// whenever it is missing. It also names the driver that has built every pipeline before.
++class StoredIndex {
++public:
++    using Uuid = std::array<u8, VK_UUID_SIZE>;
++
++    explicit StoredIndex(std::filesystem::path path_, const Uuid& driver_)
++        : path{std::move(path_)}, driver{driver_} {
++        const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
++        if (!file.IsOpen()) {
++            return;
++        }
++        std::vector<u8> data(file.GetSize());
++        if (file.Read(data) != data.size()) {
++            return;
++        }
++        Head head;
++        const u8* at = data.data();
++        const u8* const end = at + data.size();
++        const auto take = [&](void* out, size_t size) {
++            if (size_t(end - at) < size) {
++                return false;
++            }
++            std::memcpy(out, at, size);
++            at += size;
++            return true;
++        };
++        if (!take(&head, sizeof(head)) || head.magic != Magic) {
++            return;
++        }
++        for (u32 i = 0; i < head.count; ++i) {
++            Record record;
++            Entry entry;
++            if (!take(&record, sizeof(record))) {
++                break;
++            }
++            entry.size = record.size;
++            entry.time = record.time;
++            entry.used.all = record.all_slots != 0;
++            entry.used.slots.resize(record.num_slots);
++            if (!take(entry.used.slots.data(), record.num_slots * sizeof(u16))) {
++                break;
++            }
++            entries.emplace(Key{record.pgm_hash, record.perm_idx}, std::move(entry));
++        }
++        is_same_driver = head.driver == driver;
++    }
++
++    /// The driver has built all of them before: it finds each on the disk.
++    bool IsKnownToDriver() const {
++        return is_same_driver;
++    }
++
++    /// Null if the shader is broken.
++    const UsedSlots* Find(u64 pgm_hash, u32 perm_idx, bool is_compute) {
++        auto& db = Storage::DataBase::Instance();
++        const auto name = fmt::format("{:#018x}_{}", pgm_hash, perm_idx);
++        const auto file = db.PathOf(Storage::BlobType::ShaderBinary, name);
++        std::error_code ec;
++        const u64 size = std::filesystem::file_size(file, ec);
++        const s64 time =
++            ec ? 0 : std::filesystem::last_write_time(file, ec).time_since_epoch().count();
++        auto& entry = entries[Key{pgm_hash, perm_idx}];
++        if (!ec && entry.size != 0 && entry.size == size && entry.time == time) {
++            return &entry.used;
++        }
++        std::vector<u32> spv;
++        db.Load(Storage::BlobType::ShaderBinary, name, spv);
++        if (!IsWholeModule(spv)) {
++            entry = {};
++            return nullptr;
++        }
++        entry.used = is_compute ? UsedSlots{} : FindUsedSlots(spv);
++        entry.size = size;
++        entry.time = time;
++        has_changed = true;
++        return &entry.used;
++    }
++
++    /// Later on the driver has built everything.
++    void Save(bool is_built) {
++        if (!has_changed && is_built == is_same_driver) {
++            return;
++        }
++        std::vector<u8> data;
++        const auto put = [&](const void* from, size_t size) {
++            const auto* bytes = static_cast<const u8*>(from);
++            data.insert(data.end(), bytes, bytes + size);
++        };
++        Head head{.magic = Magic, .driver = is_built ? driver : Uuid{}};
++        put(&head, sizeof(head));
++        for (const auto& [key, entry] : entries) {
++            if (entry.size == 0) {
++                continue;
++            }
++            const Record record{
++                .pgm_hash = key.first,
++                .time = entry.time,
++                .size = entry.size,
++                .perm_idx = key.second,
++                .num_slots = static_cast<u16>(entry.used.slots.size()),
++                .all_slots = entry.used.all,
++            };
++            put(&record, sizeof(record));
++            put(entry.used.slots.data(), entry.used.slots.size() * sizeof(u16));
++            ++head.count;
++        }
++        std::memcpy(data.data(), &head, sizeof(head));
++        auto tmp = path;
++        tmp += ".tmp";
++        {
++            const Common::FS::IOFile file{tmp, Common::FS::FileAccessMode::Create};
++            if (!file.IsOpen() || file.Write(data) != data.size() || !file.Flush()) {
++                LOG_ERROR(Render_Vulkan, "[cache] the index could not be written");
++                return;
++            }
++        }
++        std::error_code ec;
++        std::filesystem::rename(tmp, path, ec);
++        has_changed = false;
++        is_same_driver = is_built;
++    }
++
++private:
++    static constexpr u32 Magic = 0x31584449; // "IDX1"
++    struct Head {
++        u32 magic{};
++        u32 count{};
++        Uuid driver{};
++    };
++    struct Record {
++        u64 pgm_hash;
++        s64 time;
++        u64 size;
++        u32 perm_idx;
++        u16 num_slots;
++        u16 all_slots;
++    };
++    struct Entry {
++        u64 size{};
++        s64 time{};
++        UsedSlots used{};
++    };
++    using Key = std::pair<u64, u32>;
++    struct KeyHash {
++        size_t operator()(const Key& key) const noexcept {
++            return static_cast<size_t>(key.first ^ (u64{key.second} * 0x9e3779b97f4a7c15ull));
++        }
++    };
++
++    static bool IsWholeModule(std::span<const u32> spv);
++
++    std::filesystem::path path;
++    Uuid driver;
++    std::unordered_map<Key, Entry, KeyHash> entries;
++    bool is_same_driver{};
++    bool has_changed{};
++};
++
++bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar, StoredIndex& index) {
 +    now.compute_key.Deserialize(ar);
  
      ComputePipeline::SerializationSupport sdata{};
@@ -32419,7 +32885,11 @@ index 3ca3e2de..bf2f0438 100644
      if (meta_blob.empty()) {
          return false;
      }
-@@ -156,15 +158,15 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+ 
+     Serialization::Archive meta_ar{std::move(meta_blob)};
+ 
+-    if (!LoadPipelineStage(meta_ar, 0)) {
++    if (!LoadPipelineStage(meta_ar, 0, index)) {
          return false;
      }
  
@@ -32430,16 +32900,16 @@ index 3ca3e2de..bf2f0438 100644
      it.value() =
          std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
 -                                          compute_key, *infos[0], modules[0], sdata, true);
-+                                          now.compute_key, *now.infos[0], now.modules[0], sdata, true);
++                                          now.compute_key, *now.infos[0], now.modules[0], sdata, is_lazy);
  
 -    infos.fill(nullptr);
 -    modules.fill(nullptr);
 +    now.infos.fill(nullptr);
-+    now.modules.fill(nullptr);
++    now.modules.fill({});
  
      return true;
  }
-@@ -191,6 +193,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
+@@ -191,6 +359,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
      sdata.Write(multisampling);
      sdata.Write(tcs);
      sdata.Write(tes);
@@ -32447,7 +32917,7 @@ index 3ca3e2de..bf2f0438 100644
  }
  
  bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
-@@ -202,17 +205,18 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
+@@ -202,17 +371,18 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
      sdata.Read(multisampling);
      sdata.Read(tcs);
      sdata.Read(tes);
@@ -32455,8 +32925,9 @@ index 3ca3e2de..bf2f0438 100644
      return true;
  }
  
- bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+-bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 -    graphics_key.Deserialize(ar);
++bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, StoredIndex& index) {
 +    now.graphics_key.Deserialize(ar);
  
      GraphicsPipeline::SerializationSupport sdata{};
@@ -32468,7 +32939,13 @@ index 3ca3e2de..bf2f0438 100644
          if (!hash) {
              continue;
          }
-@@ -231,20 +235,33 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+@@ -226,26 +396,40 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+ 
+         Serialization::Archive meta_ar{std::move(meta_blob)};
+ 
+-        if (!LoadPipelineStage(meta_ar, stage_idx)) {
++        if (!LoadPipelineStage(meta_ar, stage_idx, index)) {
+             return false;
          }
      }
  
@@ -32480,20 +32957,21 @@ index 3ca3e2de..bf2f0438 100644
 -        instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
 -        runtime_infos, fetch_shader, modules, sdata, true);
 +        instance, scheduler, desc_heap, profile, now.graphics_key, *pipeline_cache, now.infos,
-+        now.runtime_infos, now.fetch_shader, now.modules, sdata, true);
++        now.runtime_infos, now.fetch_shader, now.modules, sdata, true, is_lazy);
  
 -    infos.fill(nullptr);
 -    modules.fill(nullptr);
 -    fetch_shader = nullptr;
 +    now.infos.fill(nullptr);
-+    now.modules.fill(nullptr);
++    now.modules.fill({});
 +    now.fetch_shader = nullptr;
  
      return true;
  }
  
+-bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
 +/// A power loss can leave empty or shortened files behind; drivers crash on half a module.
-+static bool IsWholeModule(std::span<const u32> spv) {
++bool StoredIndex::IsWholeModule(std::span<const u32> spv) {
 +    constexpr size_t HeaderWords = 5;
 +    if (spv.size() <= HeaderWords || spv[0] != 0x07230203) {
 +        return false;
@@ -32505,62 +32983,75 @@ index 3ca3e2de..bf2f0438 100644
 +    return word == spv.size();
 +}
 +
- bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
++bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
++                                      StoredIndex& index) {
      auto program = std::make_unique<Program>();
      Shader::StageSpecialization spec{};
-@@ -258,10 +275,18 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
-     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
-                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
-                                        spv);
--    if (spv.empty()) {
-+    if (!IsWholeModule(spv)) {
+     spec.info = &program->info;
+@@ -254,22 +438,26 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
          return false;
      }
  
-+    if (program->info.sw_stage == Shader::SwStage::Compute) {
-+        if (auto own = FindRewrittenShader(program->info.pgm_hash, spv,
-+                                           spec.runtime_info.hw.cs.merge);
-+            !own.empty()) {
-+            spv = std::move(own);
-+        }
-+    }
-+
+-    std::vector<u32> spv{};
+-    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
+-                                       fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
+-                                       spv);
+-    if (spv.empty()) {
++    const StoredShader stored{
++        .pgm_hash = program->info.pgm_hash,
++        .perm_idx = static_cast<u32>(perm_idx),
++        .is_compute = program->info.sw_stage == Shader::SwStage::Compute,
++        .merge = program->info.sw_stage == Shader::SwStage::Compute
++                     ? spec.runtime_info.hw.cs.merge
++                     : std::array<u32, 2>{1, 1},
++    };
++    const UsedSlots* const used_slots =
++        index.Find(stored.pgm_hash, stored.perm_idx,
++                   program->info.hw_stage == Shader::HwStage::Compute);
++    if (!used_slots) {
+         return false;
+     }
+ 
      // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
      // at the exact position rather than append
  
-@@ -269,7 +294,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
- 
+-    vk::ShaderModule module{};
+-
      auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
      if (new_program) {
 -        module = CompileSPV(spv, instance.GetDevice());
-+        module = MakeModule(spv);
          it_pgm.value() = std::move(program);
      } else {
          const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-@@ -287,20 +312,50 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+@@ -285,22 +473,52 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage)
+                             perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
+                 return false;
              }
-             module = it->module;
-         } else {
+-            module = it->module;
+-        } else {
 -            module = CompileSPV(spv, instance.GetDevice());
-+            module = MakeModule(spv);
          }
      }
+-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 +    u64 address_buffers = 0;
 +    for (size_t i = 0; i < spec.buffers.size(); ++i) {
 +        address_buffers |= u64{spec.buffers[i].by_address} << i;
 +    }
 +    it_pgm.value()->info.address_buffers = address_buffers;
 +    if (it_pgm.value()->info.hw_stage != Shader::HwStage::Compute) {
-+        NoteUsedSlots(it_pgm.value()->info, spv);
++        NoteUsedSlots(it_pgm.value()->info, *used_slots);
 +    }
 +    // Without a new program, the one that was just read goes away at the end of this function.
 +    spec.info = &it_pgm.value()->info;
-     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
++    auto& code = it_pgm.value()->InsertPermut(stored, std::move(spec), perm_idx);
++    if (EmulatorSettings.IsPipelineCacheArchived() && !code.module) {
++        code.module = LoadStoredShader(stored, instance.GetDevice()); // the archive closes soon
++    }
  
 -    infos[stage] = &it_pgm.value()->info;
 -    modules[stage] = module;
 +    now.infos[stage] = &it_pgm.value()->info;
-+    now.modules[stage] = module;
++    now.modules[stage] = code;
 +    if (const auto& info = it_pgm.value()->info; !info.real_slots.empty()) {
 +        auto& known = real_slot_programs[info.guest_hash];
 +        if (known.slots.size() < info.real_slots.size()) {
@@ -32592,7 +33083,7 @@ index 3ca3e2de..bf2f0438 100644
  void PipelineCache::WarmUp() {
      if (!EmulatorSettings.IsPipelineCacheEnabled()) {
          return;
-@@ -324,7 +379,7 @@ void PipelineCache::WarmUp() {
+@@ -324,7 +542,7 @@ void PipelineCache::WarmUp() {
          LOG_WARNING(Render,
                      "Pipeline cache profile has unexpected size ({} != {}). Ignoring the cache",
                      profile_data.size(), sizeof(Shader::Profile));
@@ -32601,7 +33092,7 @@ index 3ca3e2de..bf2f0438 100644
          return;
      }
  
-@@ -333,7 +388,7 @@ void PipelineCache::WarmUp() {
+@@ -333,10 +551,25 @@ void PipelineCache::WarmUp() {
      if (cached_profile != profile) {
          LOG_WARNING(Render,
                      "Pipeline cache isn't compatible with current system. Ignoring the cache");
@@ -32610,7 +33101,25 @@ index 3ca3e2de..bf2f0438 100644
          return;
      }
  
-@@ -344,27 +399,37 @@ void PipelineCache::WarmUp() {
++    // SHADPS4_LAZY_PIPELINES=0: the pipelines of the cache are all built now.
++    // A driver that has not built them before needs seconds for some: then it does that now, too.
++    auto& db = Storage::DataBase::Instance();
++    const auto properties = instance.GetPhysicalDevice().getProperties();
++    StoredIndex::Uuid driver;
++    std::memcpy(driver.data(), properties.pipelineCacheUUID.data(), driver.size());
++    const bool is_archived = EmulatorSettings.IsPipelineCacheArchived();
++    auto index = std::make_shared<StoredIndex>(
++        is_archived ? std::filesystem::path{} : db.Folder() / "shaders.index", driver);
++    const char* lazy = std::getenv("SHADPS4_LAZY_PIPELINES");
++    const char* warmup_only = std::getenv("SHADPS4_WARMUP_ONLY");
++    is_lazy = !(lazy && lazy[0] == '0') && !(warmup_only && warmup_only[0] == '1') &&
++              !is_archived && index->IsKnownToDriver();
++    const auto start = std::chrono::steady_clock::now();
++
+     u32 num_pipelines{};
+     u32 num_total_pipelines{};
+ 
+@@ -344,31 +577,55 @@ void PipelineCache::WarmUp() {
          Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
              ++num_total_pipelines;
  
@@ -32645,9 +33154,9 @@ index 3ca3e2de..bf2f0438 100644
 +                pldata.Read(is_compute);
 +
 +                if (is_compute) {
-+                    result = LoadComputePipeline(ar);
++                    result = LoadComputePipeline(ar, *index);
 +                } else {
-+                    result = LoadGraphicsPipeline(ar);
++                    result = LoadGraphicsPipeline(ar, *index);
 +                }
 +            } catch (const std::exception& e) {
 +                // Built again, and stored again, when the game asks for it
@@ -32659,12 +33168,31 @@ index 3ca3e2de..bf2f0438 100644
 +            } else {
 +                // What was read so far must not end up in the next pipeline
 +                now.infos.fill(nullptr);
-+                now.modules.fill(nullptr);
++                now.modules.fill({});
 +                now.fetch_shader = nullptr;
              }
          });
  
-@@ -385,11 +450,30 @@ void PipelineCache::Sync() {
+-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
++    LOG_INFO(Render, "Preloaded {} pipelines in {} ms, {}", num_pipelines,
++             std::chrono::duration_cast<std::chrono::milliseconds>(
++                 std::chrono::steady_clock::now() - start)
++                 .count(),
++             is_lazy ? "to be built when the game needs them" : "building them all");
++    if (!is_archived) {
++        index->Save(index->IsKnownToDriver());
++        if (!is_lazy) {
++            std::thread{[index] {
++                PipelineJob::WaitForAll();
++                index->Save(true);
++                LOG_INFO(Render, "[cache] the driver has built every pipeline");
++            }}.detach();
++        }
++    }
+     if (num_total_pipelines > num_pipelines) {
+         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+                     num_total_pipelines - num_pipelines);
+@@ -385,11 +642,30 @@ void PipelineCache::Sync() {
  
  namespace Shader {
  
@@ -32695,7 +33223,7 @@ index 3ca3e2de..bf2f0438 100644
      srt_info.Serialize(ar);
  }
  
-@@ -398,6 +482,10 @@ bool Info::Deserialize(Serialization::Archive& ar) {
+@@ -398,6 +674,10 @@ bool Info::Deserialize(Serialization::Archive& ar) {
  
      info.Read(this, sizeof(Shader::InfoPersistent));
      info.Read(flattened_ud_buf);
@@ -32706,7 +33234,7 @@ index 3ca3e2de..bf2f0438 100644
  
      return srt_info.Deserialize(ar);
  }
-@@ -428,7 +516,7 @@ void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
+@@ -428,7 +708,7 @@ void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
  
      srt.Write(this, sizeof(*this));
      if (walker_func_size) {
@@ -41606,6 +42134,47 @@ index 2d41303e..d192f013 100644
      default:
          return false;
      }
+diff --git a/src/video_core/renderer_vulkan/vk_shader_util.h b/src/video_core/renderer_vulkan/vk_shader_util.h
+index 9cc54236..2fbb5ef6 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_util.h
++++ b/src/video_core/renderer_vulkan/vk_shader_util.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <span>
+ 
+ #include "common/types.h"
+@@ -17,4 +18,28 @@ namespace Vulkan {
+  */
+ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
+ 
++/// A translated shader in the cache on the disk. The driver gets it only while it builds a pipeline:
++/// a module keeps a copy of the whole shader, and those of the game together take 800 MB.
++struct StoredShader {
++    u64 pgm_hash;
++    u32 perm_idx;
++    bool is_compute;
++    std::array<u32, 2> merge;
++};
++
++/// Reads such a shader, changed where that makes it faster. The caller destroys the module.
++/// Any thread may ask.
++vk::ShaderModule LoadStoredShader(const StoredShader& shader, vk::Device device);
++
++/// What a pipeline is built from: a module, or a shader on the disk, or neither for a small shader
++/// that the pipeline brings along itself.
++struct ShaderCode {
++    vk::ShaderModule module{};
++    const StoredShader* stored{};
++
++    explicit operator bool() const {
++        return module || stored;
++    }
++};
++
+ } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_shadow_maps.cpp b/src/video_core/renderer_vulkan/vk_shadow_maps.cpp
 new file mode 100644
 index 00000000..93ab6460
@@ -42754,10 +43323,10 @@ index c51432ac..53cc9324 100644
      struct Ring {
 diff --git a/src/video_core/renderer_vulkan/vk_still_shadows.cpp b/src/video_core/renderer_vulkan/vk_still_shadows.cpp
 new file mode 100644
-index 00000000..89a2d49a
+index 00000000..fa185823
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_still_shadows.cpp
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,587 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -42786,12 +43355,11 @@ index 00000000..89a2d49a
 +constexpr u32 MinStable = 3;
 +constexpr u32 MinStill = 12;
 +
-+void NoteUsedSlots(Shader::Info& info, std::span<const u32> spv) {
++UsedSlots FindUsedSlots(std::span<const u32> spv) {
 +    static constexpr u32 OpName = 5, OpConstant = 43, OpVariable = 59, OpAccessChain = 65,
 +                         OpInBoundsAccessChain = 66, OpFunction = 54, OpFunctionParameter = 55,
 +                         OpFunctionCall = 57;
-+    auto& used = info.used_slots;
-+    used.resize(std::max<size_t>(info.srt_info.flattened_bufsize_dw, used.size()));
++    UsedSlots used;
 +    std::unordered_map<u32, u32> constants;
 +    u32 buffer = 0;
 +    // A function that reads the word it is told
@@ -42801,10 +43369,10 @@ index 00000000..89a2d49a
 +    u32 function = 0;
 +    const auto use = [&](u32 id) {
 +        const auto it = constants.find(id);
-+        if (it != constants.end() && it->second < used.size()) {
-+            used[it->second] = 1;
++        if (it != constants.end() && it->second <= 0xffff) {
++            used.slots.push_back(static_cast<u16>(it->second));
 +        } else {
-+            std::ranges::fill(used, 1);
++            used.all = true;
 +        }
 +    };
 +    for (size_t i = 5; i < spv.size();) {
@@ -42846,8 +43414,25 @@ index 00000000..89a2d49a
 +            use(call[4 + it->second]);
 +        }
 +    }
-+    if (buffer == 0) {
++    used.all |= buffer == 0;
++    if (used.all) {
++        used.slots.clear();
++    }
++    std::ranges::sort(used.slots);
++    const auto [first, last] = std::ranges::unique(used.slots);
++    used.slots.erase(first, last);
++    return used;
++}
++
++void NoteUsedSlots(Shader::Info& info, const UsedSlots& found) {
++    auto& used = info.used_slots;
++    used.resize(std::max<size_t>(info.srt_info.flattened_bufsize_dw, used.size()));
++    if (found.all || (!found.slots.empty() && found.slots.back() >= used.size())) {
 +        std::ranges::fill(used, 1);
++    } else {
++        for (const u16 slot : found.slots) {
++            used[slot] = 1;
++        }
 +    }
 +    info.num_used_slots = static_cast<u32>(std::ranges::count(used, 1));
 +}
@@ -43331,10 +43916,10 @@ index 00000000..89a2d49a
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_still_shadows.h b/src/video_core/renderer_vulkan/vk_still_shadows.h
 new file mode 100644
-index 00000000..5f4da850
+index 00000000..bca229ab
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_still_shadows.h
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,132 @@
 +// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -43367,7 +43952,12 @@ index 00000000..5f4da850
 +class ShadowMaps;
 +
 +/// Notes which of the flattened words this translation of a shader reads.
-+void NoteUsedSlots(Shader::Info& info, std::span<const u32> spv);
++struct UsedSlots {
++    bool all{}; ///< Nobody can tell
++    std::vector<u16> slots;
++};
++UsedSlots FindUsedSlots(std::span<const u32> spv);
++void NoteUsedSlots(Shader::Info& info, const UsedSlots& found);
 +
 +/// Whoever walks through the light of a lamp has its whole shadow map drawn in every frame: 440 of
 +/// the 1300 draws in Ellie's room, nearly all of them walls and furniture. So a second map per lamp
@@ -44971,18 +45561,43 @@ index 00000000..4866917d
 +
 +} // namespace VideoCore
 diff --git a/src/video_core/texture_cache/sampler.cpp b/src/video_core/texture_cache/sampler.cpp
-index 192ad33d..c6ce13c2 100644
+index 192ad33d..94e3a882 100644
 --- a/src/video_core/texture_cache/sampler.cpp
 +++ b/src/video_core/texture_cache/sampler.cpp
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,8 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
  #include <algorithm>
++#include <cstdlib>
 +#include "video_core/renderer_vulkan/vk_dispatch_capture.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/texture_cache/sampler.h"
-@@ -66,6 +67,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
+@@ -43,6 +45,14 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
+         }
+     }();
+ 
++    // SHADPS4_TEXTURE_BIAS=<levels>: added to the level of detail of surfaces, 0.5 for example. With
++    // fewer lines than the game was made for, a fine weave turns into rings and dots.
++    static const float extra_bias = [] {
++        const char* env = std::getenv("SHADPS4_TEXTURE_BIAS");
++        return env ? std::clamp(std::strtof(env, nullptr), -2.0f, 2.0f) : 0.0f;
++    }();
++    const float lod_bias = sampler.LodBias() + (anisotropy_enable && !is_depth ? extra_bias : 0.0f);
++
+     const vk::SamplerCreateInfo sampler_ci = {
+         .pNext = custom_color ? &*custom_color : nullptr,
+         .magFilter = LiverpoolToVK::Filter(sampler.xy_mag_filter),
+@@ -51,7 +61,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
+         .addressModeU = LiverpoolToVK::ClampMode(sampler.clamp_x),
+         .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
+         .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),
+-        .mipLodBias = std::min(sampler.LodBias(), instance.MaxSamplerLodBias()),
++        .mipLodBias = std::min(lod_bias, instance.MaxSamplerLodBias()),
+         .anisotropyEnable = anisotropy_enable,
+         .maxAnisotropy = max_anisotropy,
+         // GCN compares per instruction; a plain read of a compare sampler is undefined in Vulkan.
+@@ -66,6 +76,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
      ASSERT_MSG(sampler_result == vk::Result::eSuccess, "Failed to create sampler: {}",
                 vk::to_string(sampler_result));
      handle = std::move(smplr);

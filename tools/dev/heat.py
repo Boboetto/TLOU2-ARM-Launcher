@@ -3,13 +3,15 @@ Eco while the game loads and closes. In between Balanced, where the clock limit 
 goes down in small steps and up again once it is cool. A cluster that gets close to the pause learns a lower limit, which rises
 again only by a step every 20 s: a steady clock instead of sprints and pauses. The GPU gets Eco only when its own sensors are hot. The core sensors jump by 5 to 10 C within 20 ms, so all this goes
 by means: over half a second for the limits; the game is paused (SIGSTOP) when the mean of a second reaches 78 C or one sample 84 C,
-until the hottest sensor is below 71 C, as the last resort. The profile Balanced, set again at the end, writes back all limits."""
+until the hottest sensor is below 71 C, as the last resort. The profile from before, set again at the end, writes back all limits."""
 import sys,time,glob,re,signal,subprocess,os,collections
 S=float(sys.argv[1]); TARGET=float(os.environ.get('TARGET','74')); LOAD=float(os.environ.get('LOAD','55'))
 def rd(p):
     with open(p) as f: return f.read().strip()
 def out(*a): print(time.strftime('%T'),*a,flush=True)
 def profile(p): subprocess.run(['armada-power','profile',p],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+before=(subprocess.run(['armada-power','profile'],capture_output=True,text=True).stdout.split() or ['balanced'])[0].lower()
+before=before if before in('eco','balanced','performance') else 'balanced'
 def game():
     r=subprocess.run(['pgrep','-f','^[^ ]*/shadps4 -g '],capture_output=True,text=True).stdout.split(); return int(r[0]) if r else 0
 zones=[]
@@ -46,7 +48,7 @@ def end(*_):
     if paused:
         try: os.kill(paused,signal.SIGCONT)
         except OSError: pass
-    profile('balanced')
+    profile(before)
     print('hottest %d %s, highest mean of a second %.1f; pauses %d; mean limits %s MHz'%(top*1000,where,topm,pauses,' '.join('%s %.0f (last %.0f)'%(c.name,c.sum/c.n/1000,c.at/1000) for c in C.values() if c.n)),flush=True); os._exit(0)
 signal.signal(signal.SIGTERM,end); signal.signal(signal.SIGINT,end); profile('eco'); t0=time.time()
 try:
