@@ -40,17 +40,12 @@ case "${1:-}" in
       [ -n "$display" ] && [ -n "$appid" ] && { echo "DISPLAY=$display"; echo "APPID=${appid#AppId=}"; exit 0; }
     done ;;
   claim)
-    main="$(sed -n 's/^DISPLAY=//p' "$XDG_RUNTIME_DIR/gamescope-environment" 2>/dev/null)"
-    for _ in $(seq 120); do
+    # The emulator starts late: first the pause after the last run and the memory have to be right.
+    for _ in $(seq 300); do
+      pid="${GAME_PID:-$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1)}"
+      [ -n "$pid" ] && exec python3 -I "$(dirname "$(readlink -f "$0")")/game-window.py" "$DISPLAY" "$pid" "$2"
       sleep 1
-      pid="$(pgrep -f '^[^ ]*/shadps4 -g ' | head -1)"; [ -n "$pid" ] || continue
-      # triples: window, Steam entry, process
-      list="$(xprop -display "${main:-:0}" -root GAMESCOPE_FOCUSABLE_WINDOWS 2>/dev/null | sed 's/.*= *//; s/,/ /g')"
-      window="$(awk -v pid="$pid" '{for (i = 1; i + 2 <= NF; i += 3) if ($(i + 2) == pid) {print $i; exit}}' <<< "$list")"
-      [ -n "$window" ] || continue
-      xprop -id "$window" -f STEAM_GAME 32c -set STEAM_GAME "$2" && echo "game mode: window $window belongs to entry $2"
-      exit
     done
-    echo "game mode: the window of the game was not found" ;;
+    echo "game mode: the game did not start" ;;
   *) echo "usage: $0 env | pads | claim <appid>"; exit 2 ;;
 esac
