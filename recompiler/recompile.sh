@@ -81,6 +81,7 @@ if [ ! -f "$d/ready" ]; then
   done
   ls "$d"/Part*.cpp | xargs -P "$jobs" -n 70 python3 -I "$here/pause_patch.py" "$work/eboot.elf" >&2
   ls "$d"/Part*.cpp | xargs -P "$jobs" -n 70 python3 -I "$here/check_patch.py" >&2
+  f="$(part 211d9e0)" || fail "$other"; python3 -I "$here/cloth_patch.py" "$f" >&2
   cp "$here/tool/hot_init.cpp" "$d/"
   rules "$d" "$out/librx_game.so" "-DRX_TRAP_UNALIGNED -DRX_FIXED_BASE=0x400000ull"; touch "$d/ready"
 fi

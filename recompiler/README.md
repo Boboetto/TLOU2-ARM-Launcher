@@ -21,6 +21,7 @@ on the console itself (in a container, see `scripts/tlou2-prepare`) or on a PC w
 | `fallback_patch.py` | functions with an instruction that cannot be translated yet go to the JIT |
 | `idle_patch.py` | idle workers of the job system sleep instead of polling: less heat |
 | `check_patch.py` | one check of the game that stops it (a ray hit at no place) reports and goes on instead |
+| `cloth_patch.py` | the solver of cloth and hair ends after 1000 rounds; with a value that is not a number it went on for ever, and the picture stood still (open part of Seattle) |
 | `sync_log.py` | the clock of the films: catches up at most twice as fast after a stop, instead of leaving scenes out |
 | `pause_patch.py` | threads that wait for a spin lock rest until it changes; constants of the game file are written into the code |
 | `lib_patch.py` | memory and string functions come from the host; `setjmp` and C++ exceptions stay in the JIT |
