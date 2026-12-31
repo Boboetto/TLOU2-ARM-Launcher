@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""tlou2-steam add|remove: the launcher among the non-Steam games, so that game mode shows it. Prints DONE, DONE later (Steam
-was closed: it sees it at its next start) or ERROR <text>. The old list stays next to the new one as shortcuts.vdf.before-tlou2."""
+"""tlou2-steam add|remove|pictures: the launcher among the non-Steam games, so that game mode shows it. Prints DONE, DONE later (Steam
+was closed: it sees it at its next start) or ERROR <text>. pictures: only the banners made by tlou2-art, for the entry that exists. The old list stays next to the new one as shortcuts.vdf.before-tlou2."""
 import binascii, os, shutil, struct, subprocess, sys, urllib.parse
 from pathlib import Path
 
@@ -59,6 +59,18 @@ def entry():
         num("LastPlayTime", 0), text("FlatpakAppID", ""), text("sortas", ""), [0, b"tags", []]]
 
 
+def pictures(config, appid):
+    """Banners for the entry. Pictures that the user chose stay; those of an earlier version of this project are replaced."""
+    art, grid = SHARE / "tlou2-arm/art", config / "grid"
+    ours = {p.read_bytes() for p in art.glob("*.jpg")} | {p.read_bytes() for p in art.glob("*.png")}
+    for source, target in (("steam-wide.jpg", f"{appid}.jpg"), ("steam-hero.jpg", f"{appid}_hero.jpg"),
+                           ("steam-tall.jpg", f"{appid}p.jpg"), ("steam-logo.png", f"{appid}_logo.png")):
+        old = [p for p in grid.glob(target.rsplit(".", 1)[0] + ".*")]
+        if (art / source).is_file() and all(p.read_bytes() in ours for p in old):
+            grid.mkdir(exist_ok=True)
+            shutil.copyfile(art / source, grid / target)
+
+
 def change(config, add):
     path = config / "shortcuts.vdf"
     old = path.read_bytes() if path.exists() else write([[0, b"shortcuts", []]])
@@ -70,11 +82,7 @@ def change(config, add):
     if add:
         appid, new = entry()
         games.append([0, b"", new])
-        for source, target in (("banner.jpg", f"{appid}.jpg"), ("skyline.jpg", f"{appid}_hero.jpg"), ("cover.jpg", f"{appid}p.jpg")):
-            picture = SHARE / "tlou2-arm/art" / source
-            if picture.is_file() and not (config / "grid" / target).exists():
-                (config / "grid").mkdir(exist_ok=True)
-                shutil.copyfile(picture, config / "grid" / target)
+        pictures(config, appid)
     for n, g in enumerate(games):
         g[1] = str(n).encode()
     tree[0][2] = games
@@ -85,6 +93,15 @@ def change(config, add):
     os.replace(new_file, path)
 
 
+configs = [p for p in STEAM.glob("userdata/*/config") if p.parent.name.isdigit() and p.parent.name != "0"]
+if sys.argv[1:] == ["pictures"]:
+    for c in configs:
+        if (c / "shortcuts.vdf").is_file():
+            for g in read((c / "shortcuts.vdf").read_bytes(), 0)[0][0][2]:
+                if mine(g):
+                    pictures(c, next(struct.unpack("<I", v)[0] for _, k, v in g[2] if k.lower() == b"appid"))
+    print("DONE")
+    sys.exit()
 add = sys.argv[1:] == ["add"]
 if not add and sys.argv[1:] != ["remove"]:
     sys.exit(__doc__)
@@ -98,7 +115,6 @@ if running:
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     print("DONE")
     sys.exit()
-configs = [p for p in STEAM.glob("userdata/*/config") if p.parent.name.isdigit() and p.parent.name != "0"]
 if not configs:
     fail("Non trovo Steam su questa console.")
 for c in configs:

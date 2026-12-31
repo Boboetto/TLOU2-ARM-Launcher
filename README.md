@@ -58,6 +58,7 @@ scripts/install-game.sh my-dump.pkg /path/to/Games/CUSAxxxxx
 recompiler/recompile.sh <game> <out> # your copy -> ARM64 code, on the console or on a PC
 scripts/tlou2-prepare <pkg|folder>   # unpacks and checks your copy (called by the launcher)
 scripts/tlou2-play                  # starts the game (called by the launcher)
+scripts/tlou2-art fetch             # fetches the official pictures for the launcher and makes the Steam banners
 ```
 
 In the game: hold View and Menu together for two seconds to close it. The gamepad you use is the first

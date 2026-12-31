@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""tlou2-art fetch: the official pictures for the launcher, fetched once from Steam's public store pages into
+~/.local/share/tlou2-arm/art (they belong to Sony and are not part of this project), and out of them the banners for Steam
+(needs ImageMagick; without it only the launcher has them). Prints DONE or ERROR <text>."""
+import os, shutil, subprocess, sys, tempfile, urllib.request
+from pathlib import Path
+
+ART = Path(os.environ.get("TLOU2_ART_DIR", Path.home() / ".local/share/tlou2-arm/art"))
+STORE = "https://cdn.cloudflare.steamstatic.com/steam/apps/"
+PICTURES = {"part1.jpg": "1888930/library_hero_2x.jpg", "part2.jpg": "2531310/library_hero_2x.jpg",
+            "city.jpg": "2531310/page_bg_raw.jpg", "title.png": "2531310/logo_2x.png"}
+
+
+def fetch(name, source):
+    target = ART / name
+    if target.is_file():
+        return
+    with urllib.request.urlopen(STORE + source, timeout=20) as answer:
+        data = answer.read(20 << 20)
+    if not data.startswith((b"\xff\xd8", b"\x89PNG")):
+        raise ValueError(f"{source}: ?")
+    new = target.with_name(name + ".new")
+    new.write_bytes(data)
+    new.replace(target)
+
+
+def banner(magick, out, size, left, right, seam, title, height=1134):
+    """The two pictures at the same height, cut at `left` and `right` (x, y), joined softly in the middle."""
+    w, h = size
+    cut = lambda name, at: ["(", str(ART / name), "-resize", f"x{height}", "-background", "black", "-gravity", "NorthWest", "-extent", f"{w}x{h}{at[0]:+}{at[1]:+}", ")"]
+    mask = ["(", "-size", f"{h}x{w}", "gradient:black-white", "-rotate", "-90", "-level", seam, "-sigmoidal-contrast", "4,50%", ")"]
+    words = []
+    if title:
+        tw, y = title
+        # Without the word "Remastered": the two lines are cut out and set one below the other.
+        words = ["(", "(", str(ART / "title.png"), "-crop", "1280x277+0+120", "+repage", "-resize", f"{tw}x", ")",
+                 "(", str(ART / "title.png"), "-crop", "415x182+11+416", "+repage", "-resize", f"{tw // 5}x", ")",
+                 "-background", "none", "-gravity", "center", "-smush", str(tw // 28), ")", "-gravity", "north",
+                 "-geometry", f"+0+{y}", "-composite"]
+    new = out.with_name("new-" + out.name)
+    subprocess.run([magick, *cut("part1.jpg", left), *cut("part2.jpg", right), *mask, "-composite", *words, "-quality", "92", str(new)],
+                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    new.replace(out)
+
+
+def banners():
+    magick = shutil.which("magick")
+    if not magick:
+        return
+    todo = {"steam-wide.jpg": dict(size=(1920, 897), left=(1330, 60), right=(400, 60), seam="41%,59%", title=(640, 500)),
+            "steam-hero.jpg": dict(size=(3300, 1066), left=(640, 14), right=(-400, 14), seam="44%,56%", title=None),
+            "steam-tall.jpg": dict(size=(756, 1134), left=(1665, 0), right=(1140, 0), seam="42%,58%", title=(560, 800))}
+    for name, how in todo.items():
+        if not (ART / name).is_file():
+            banner(magick, ART / name, **how)
+    if not (ART / "steam-logo.png").is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "logo.png"
+            subprocess.run([magick, "(", str(ART / "title.png"), "-crop", "1280x277+0+120", "+repage", ")", "(", str(ART / "title.png"),
+                            "-crop", "415x182+11+416", "+repage", "-resize", "62%", ")", "-background", "none", "-gravity", "center",
+                            "-smush", "46", str(out)], check=True, stdin=subprocess.DEVNULL)
+            shutil.copyfile(out, ART / "steam-logo.png")
+
+
+if sys.argv[1:] != ["fetch"]:
+    sys.exit(__doc__)
+try:
+    ART.mkdir(parents=True, exist_ok=True)
+    for item in PICTURES.items():
+        fetch(*item)
+    banners()
+except (OSError, ValueError, subprocess.CalledProcessError) as e:
+    print("ERROR", e)
+    sys.exit(1)
+print("DONE")
