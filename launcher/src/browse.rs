@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! File chooser: folders and PKG files only.
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,13 +33,16 @@ impl Browser {
                 places.push((d.to_string(), home.join(d)));
             }
         }
-        // Memory cards and USB disks.
+        // Memory cards and USB disks. The same one can stand under several names: it is listed once.
+        let same = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+        let mut seen = vec![];
         let user = home.file_name().unwrap_or_default();
         for root in [Path::new("/run/media").join(user), "/run/media".into(), "/media".into(), "/mnt".into()] {
             for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
                 let p = e.path();
                 let empty = std::fs::read_dir(&p).map_or(true, |mut d| d.next().is_none());
-                if p.is_dir() && !empty && p != Path::new("/run/media").join(user) {
+                if p.is_dir() && !empty && e.file_name() != user && !seen.contains(&same(&p)) {
+                    seen.push(same(&p));
                     places.push((e.file_name().to_string_lossy().into_owned(), p));
                 }
             }

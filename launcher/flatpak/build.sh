@@ -11,7 +11,7 @@ work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 flatpak build-init --arch=aarch64 "$work/app" "$id" org.kde.Platform org.kde.Platform 6.11
 f="$work/app/files"
 install -Dm755 "$bin" "$f/bin/tlou2-arm-launcher"
-for s in tlou2-play tlou2-prepare tlou2-steam; do install -m755 on-host.sh "$f/bin/$s"; done
+for s in tlou2-play tlou2-prepare tlou2-steam tlou2-art; do install -m755 on-host.sh "$f/bin/$s"; done
 install -m755 powerprofilesctl "$f/bin/powerprofilesctl"
 install -Dm644 "$id.desktop" "$f/share/applications/$id.desktop"
 install -Dm644 "$id.svg" "$f/share/icons/hicolor/scalable/apps/$id.svg"

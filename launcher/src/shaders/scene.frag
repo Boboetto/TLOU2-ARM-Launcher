@@ -1,16 +1,16 @@
 #version 300 es
-// Living background, drawn at half resolution. Two scenes: the portrait (home) and the flooded city
-// (everything else). With the user's own pictures they are brought to life, without them both are drawn here.
+// Living background. Two scenes: the two faces (home) and the flooded city (everything else).
+// With the official pictures they are brought to life, without them both are drawn here.
 precision highp float;
 in vec2 vUv;
 out vec4 o;
-uniform sampler2D uFace, uCity;
-uniform vec2 uHas;      // pictures present: portrait, city
+uniform sampler2D uLeft, uRight, uCity;
+uniform vec2 uHas;      // pictures present: the two faces, city
 uniform float uT;       // seconds
 uniform float uAspect;
-uniform float uMix;     // 0 portrait, 1 city
+uniform float uMix;     // 0 faces, 1 city
 uniform float uReveal;  // 0 black, 1 visible
-uniform float uPush;    // camera into the eyes
+uniform float uPush;    // the game starts: the two sides part
 uniform float uDawn;    // the city comes out of the fog
 uniform vec2 uCam;      // stick, -1..1
 
@@ -24,67 +24,57 @@ float fbm(vec2 p) {
     for (int i = 0; i < 4; i++) { s += a * noise(p); p = m * p + 7.3; a *= 0.5; }
     return s;
 }
-// Catmull-Rom: small pictures on a large screen stay crisp, without squares.
-vec3 cubic(sampler2D t, vec2 uv) {
-    vec2 size = vec2(textureSize(t, 0)), p = uv * size, c = floor(p - 0.5) + 0.5, f = p - c;
-    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
-    vec2 a = (c - 1.0) / size, b = (c + w2 / w12) / size, d = (c + 2.0) / size;
-    vec3 r = texture(t, vec2(b.x, a.y)).rgb * w12.x * w0.y + texture(t, vec2(a.x, b.y)).rgb * w0.x * w12.y
-           + texture(t, b).rgb * w12.x * w12.y + texture(t, vec2(d.x, b.y)).rgb * w3.x * w12.y
-           + texture(t, vec2(b.x, d.y)).rgb * w12.x * w3.y;
-    return max(r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
+const vec2 PAGE = vec2(0.5467, 0.9524);   // part of a picture (3840x1240) that fills a 16:9 screen
+const vec2 FACE_L = vec2(0.33, 0.36), FACE_R = vec2(0.68, 0.33);
+
+vec3 side(sampler2D t, vec2 uv, float corner, vec2 face, float dir) {
+    float zoom = 1.030 + 0.010 * sin(uT * 0.19 + dir) + 0.16 * uPush;
+    vec2 p = face + (uv - face) / zoom;
+    // The figure is closer than the city behind: it moves more with the camera.
+    vec2 q = (p - face - vec2(0.0, 0.10)) * vec2(2.4, 1.5);
+    float near = exp(-dot(q, q) * 2.2);
+    p -= (vec2(sin(uT * 0.13), 0.5 * cos(uT * 0.17)) * 0.5 + uCam) * (near - 0.3) * 0.0060;
+    p.x += dir * 0.13 * uPush;
+    return texture(t, vec2(corner, 0.01235) + clamp(p, 0.0, 1.0) * PAGE).rgb;
 }
 
-const vec2 EYES = vec2(0.655, 0.452);
-
-vec3 portrait(vec2 uv) {
+vec3 faces(vec2 uv) {
     // Fill screens of any shape without stretching.
-    float shape = uAspect / (738.0 / 414.0);
-    uv = EYES + (uv - EYES) * (shape < 1.0 ? vec2(shape, 1.0) : vec2(1.0, 1.0 / shape));
-    float breath = 0.5 + 0.5 * sin(uT * 0.21);
-    float zoom = 1.035 + 0.022 * breath + 2.6 * uPush * uPush;
-    vec2 p = EYES + (uv - EYES) / zoom;
-    // The face is closer than the room behind: it moves more with the camera.
-    vec2 q = (p - vec2(0.69, 0.55)) * vec2(1.5, 1.0);
-    float depth = exp(-dot(q, q) * 5.0);
-    vec2 sway = vec2(sin(uT * 0.13), cos(uT * 0.17) * 0.6) * 0.5 + uCam;
-    p -= sway * (depth - 0.35) * 0.011;
-    vec3 c = cubic(uFace, clamp(p, 0.0, 1.0));
-    float l = dot(c, vec3(0.3, 0.59, 0.11));
-    // Cold shadows, skin barely warm.
-    c = l * mix(vec3(0.62, 0.80, 0.94), vec3(1.05, 0.98, 0.88), smoothstep(0.08, 0.62, l));
-    // A lantern swinging somewhere off screen.
-    float swing = sin(uT * 0.37) * 0.6 + sin(uT * 0.83) * 0.18;
-    float lamp = smoothstep(0.75, 0.0, abs(p.x - 0.68 - swing * 0.26 + (p.y - 0.5) * 0.25));
-    float flick = 0.94 + 0.06 * noise(vec2(uT * 7.0, 2.0));
-    c *= (0.52 + 0.78 * lamp) * flick;
-    // The picture has the title on the left: that side is left to the dark.
-    c *= smoothstep(0.268, 0.375, p.x);
-    return c;
+    float shape = uAspect / (16.0 / 9.0);
+    uv = 0.5 + (uv - 0.5) * (shape < 1.0 ? vec2(shape, 1.0) : vec2(1.0, 1.0 / shape));
+    // The two worlds meet in slow smoke.
+    float smoke = fbm(vec2(uv.x * 5.0 - uT * 0.020, uv.y * 3.4 + uT * 0.035) + fbm(uv * 4.0 - uT * 0.015));
+    float cut = smoothstep(0.40, 0.60, uv.x + (smoke - 0.47) * 0.20);
+    vec3 a = side(uLeft, uv, 0.3787, FACE_L, 1.0), b = side(uRight, uv, 0.1139, FACE_R, -1.0);
+    a *= 0.97 + 0.03 * sin(uT * 0.7);
+    vec3 c = mix(a, b, cut);
+    // A little haze on the seam, and darkness below for the words.
+    float seam = exp(-pow((uv.x - 0.5) * 7.0, 2.0));
+    c = mix(c, vec3(0.40, 0.38, 0.36) * (0.5 + smoke), seam * 0.18 * smoothstep(0.35, 0.8, smoke));
+    vec2 w = (uv - vec2(0.5, 0.86)) * vec2(2.05, 1.65);
+    c *= 1.0 - 0.80 * exp(-dot(w, w) * 2.2);
+    c *= 1.0 - 0.55 * smoothstep(0.70, 1.05, uv.y);
+    return c * (1.0 - 0.6 * uPush * seam);
 }
 
 vec3 city(vec2 uv) {
-    float span = (399.0 / 501.0) / uAspect;
-    float zoom = 1.06 - 0.03 * uDawn;
-    float top = mix(0.27, 0.395, smoothstep(0.0, 1.0, uDawn));
-    vec2 p = vec2(0.5 + (uv.x - 0.5) / zoom, top + span * (0.5 + (uv.y - 0.5) / zoom));
-    p += (uCam + vec2(sin(uT * 0.07), 0.0)) * vec2(0.008, 0.003);
+    float shape = uAspect / (16.0 / 9.0), zoom = 1.07 - 0.04 * uDawn;
+    vec2 p = 0.5 + (uv - 0.5) * (shape < 1.0 ? vec2(shape, 1.0) : vec2(1.0, 1.0 / shape)) / zoom;
+    p += (uCam + vec2(sin(uT * 0.07), 0.0)) * vec2(0.007, 0.003);
     // Clouds flow: two copies out of phase, each one fades before it stretches too much.
-    float skyline = mix(0.47, 0.32, smoothstep(0.45, 0.72, p.x));
-    float sky = 1.0 - smoothstep(skyline - 0.09, skyline, p.y);
-    vec2 v = vec2(0.045, 0.006) * (0.6 + 0.8 * noise(p * 6.0)) * sky;
-    float ph0 = fract(uT * 0.045), ph1 = fract(uT * 0.045 + 0.5);
-    // Water: ripples grow towards the viewer. The broken bridge on the left stays still.
-    float water = smoothstep(0.695, 0.735, p.y) * (1.0 - (1.0 - smoothstep(0.24, 0.32, p.x)) * (1.0 - smoothstep(0.78, 0.81, p.y)))
-                * (1.0 - smoothstep(0.62, 0.72, p.x) * (1.0 - smoothstep(0.75, 0.79, p.y)));
-    float near = clamp((p.y - 0.68) * 5.0, 0.0, 1.0);
-    vec2 w = vec2(p.x * mix(70.0, 26.0, near), p.y * mix(420.0, 150.0, near) - uT * 1.3);
-    vec2 rip = (vec2(noise(w), noise(w + 31.7)) - 0.5) * vec2(0.016, 0.010) * (0.3 + near) * water;
-    vec3 a = cubic(uCity, clamp(p + rip - v * (ph0 - 0.5), 0.002, 0.998));
-    vec3 b = cubic(uCity, clamp(p + rip - v * (ph1 - 0.5), 0.002, 0.998));
+    float sky = (1.0 - smoothstep(0.15, 0.32, p.y)) * smoothstep(0.10, 0.30, p.x + 0.4 * (0.25 - p.y)) * (1.0 - smoothstep(0.60, 0.70, p.x));
+    vec2 v = vec2(0.030, 0.004) * (0.6 + 0.8 * noise(p * 6.0)) * sky;
+    float ph0 = fract(uT * 0.040), ph1 = fract(uT * 0.040 + 0.5);
+    // Water: ripples grow towards the viewer; the fallen train and the bank stay still.
+    float water = smoothstep(0.66, 0.74, p.y) * (1.0 - (1.0 - smoothstep(0.46, 0.50, p.x)) * (1.0 - smoothstep(0.76, 0.82, p.y)))
+                * (1.0 - smoothstep(0.62, 0.68, p.x) * (1.0 - smoothstep(0.72, 0.79, p.y)));
+    float near = clamp((p.y - 0.62) * 2.6, 0.0, 1.0);
+    vec2 w = vec2(p.x * mix(80.0, 28.0, near), p.y * mix(300.0, 90.0, near) - uT * 1.1);
+    vec2 rip = (vec2(noise(w), noise(w + 31.7)) - 0.5) * vec2(0.010, 0.006) * (0.3 + near) * water;
+    vec3 a = texture(uCity, clamp(p + rip - v * (ph0 - 0.5), 0.002, 0.998)).rgb;
+    vec3 b = texture(uCity, clamp(p + rip - v * (ph1 - 0.5), 0.002, 0.998)).rgb;
     vec3 c = mix(a, b, abs(ph0 * 2.0 - 1.0));
-    c += water * near * pow(noise(w * 1.7 + 5.0), 7.0) * vec3(0.30, 0.36, 0.42) * 0.8;
+    c += water * pow(noise(w * 1.7 + 5.0), 7.0) * exp(-abs(p.x - 0.52) * 7.0) * vec3(0.20, 0.25, 0.30);
     return c;
 }
 
@@ -166,31 +156,25 @@ void main() {
     vec3 a = vec3(0.0), b = vec3(0.0);
     float ink = fbm(uv * vec2(uAspect, 1.0) * 2.6 + 3.0);
     if (uMix < 0.999) {
-        a = uHas.x > 0.5 ? portrait(uv) : drawn(EYES + (uv - EYES) / (1.03 + 2.0 * uPush * uPush), 1.0);
-        float f = fbm(vec2(uv.x * 2.2 - uT * 0.035, uv.y * 3.1 + uT * 0.018) + fbm(uv * 3.0 + uT * 0.02));
-        a += vec3(0.075, 0.092, 0.104) * smoothstep(0.38, 0.85, f) * (0.35 + 0.9 * uv.y) * (1.0 - 0.6 * uPush);
+        a = uHas.x > 0.5 ? faces(uv) : drawn(0.5 + (uv - 0.5) / (1.03 + 0.5 * uPush), 1.0) * (1.0 - 0.4 * smoothstep(0.45, 1.0, uv.y));
     }
     if (uMix > 0.001) {
         b = uHas.y > 0.5 ? city(uv) : drawn(uv, 0.0);
         // Lightning, rare: a double flash that lights the clouds from inside.
-        float slot = floor(uT / 11.0), lt = uT - slot * 11.0 - 3.0 - 5.0 * hash(vec2(slot, 4.0));
+        float slot = floor(uT / 17.0), lt = uT - slot * 17.0 - 3.0 - 9.0 * hash(vec2(slot, 4.0));
         float flash = lt > 0.0 ? exp(-lt * 9.0) + 0.7 * step(0.16, lt) * exp(-(lt - 0.16) * 6.0) : 0.0;
-        flash *= smoothstep(0.75, 0.0, uv.y) * smoothstep(0.35, 0.75, fbm(uv * 3.0 + slot));
+        flash *= smoothstep(0.55, 0.0, uv.y) * smoothstep(0.35, 0.75, fbm(uv * 3.0 + slot));
         float f = fbm(vec2(uv.x * 1.8 + uT * 0.03, uv.y * 3.4) + fbm(uv * 2.4 - uT * 0.015));
-        vec3 mist = mix(vec3(0.095, 0.120, 0.140), vec3(0.34, 0.35, 0.34), uDawn);
-        b *= mix(0.50, 0.92, uDawn);
-        b = mix(b, mist, clamp((1.0 - uDawn * 0.80) * smoothstep(0.22, 0.80, f) * 0.85, 0.0, 1.0));
-        b *= mix(vec3(0.90, 0.99, 1.06), vec3(1.10, 1.01, 0.90), uDawn);
-        b += vec3(0.50, 0.58, 0.68) * flash * 0.9;
-        b += vec3(0.32, 0.38, 0.43) * rain(uv, uT) * mix(0.34, 0.12, uDawn);
-        // Words stand on the left.
-        b *= mix(0.30, 1.0, smoothstep(0.0, 0.85, uv.x));
+        vec3 mist = mix(vec3(0.080, 0.100, 0.118), vec3(0.34, 0.35, 0.34), uDawn);
+        b *= mix(0.70, 1.15, uDawn);
+        b = mix(b, mist, clamp((1.0 - uDawn * 0.80) * smoothstep(0.25, 0.85, f) * 0.55, 0.0, 1.0));
+        b *= mix(vec3(0.94, 0.99, 1.04), vec3(1.14, 1.02, 0.88), uDawn);
+        b += vec3(0.50, 0.58, 0.68) * flash * 0.45;
+        b += vec3(0.32, 0.38, 0.43) * rain(uv, uT) * mix(0.20, 0.06, uDawn);
     }
-    float cut = smoothstep(ink * 0.8 - 0.02, ink * 0.8 + 0.22, uMix * 1.05);
-    vec3 c = mix(a, b, uMix <= 0.0 ? 0.0 : cut);
-    // First thing out of the dark: the eyes.
-    float d = length((uv - EYES) * vec2(uAspect, 1.6)) * 0.62;
-    float th = mix(d, uv.y * 0.6, uMix) + (ink - 0.45) * 0.7;
-    c *= smoothstep(th, th + 0.30, uReveal * 1.75 - 0.18);
+    vec3 c = mix(a, b, smoothstep(0.0, 1.0, uMix));
+    // Out of the dark, from the middle to the sides.
+    float th = abs(uv.x - 0.5) * 1.1 + (ink - 0.45) * 0.5;
+    c *= smoothstep(th, th + 0.45, uReveal * 1.75 - 0.18);
     o = vec4(c, 1.0);
 }

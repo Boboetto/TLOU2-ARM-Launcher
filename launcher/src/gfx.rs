@@ -48,10 +48,13 @@ pub struct Gfx {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     atlas: glow::Texture,
-    face: glow::Texture,
+    left: glow::Texture,
+    right: glow::Texture,
     city: glow::Texture,
-    pub has_face: bool,
+    title: glow::Texture,
+    has_faces: bool,
     has_city: bool,
+    pub has_title: bool,
     target: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     fonts: [fontdue::Font; 6],
     glyphs: HashMap<(usize, char, u32), Glyph>,
@@ -99,17 +102,28 @@ fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
     }
 }
 
-/// A picture from the user's folder; a black pixel when it is missing or broken.
-fn picture(gl: &glow::Context, path: &Path) -> Result<(glow::Texture, bool), String> {
-    let t = texture(gl)?;
-    let img = std::fs::read(path).ok().and_then(|data| {
-        let opt = zune_jpeg::zune_core::options::DecoderOptions::default()
-            .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
-        let mut d = zune_jpeg::JpegDecoder::new_with_options(data, opt);
+/// A JPEG or PNG as RGBA; none when it is missing, broken or too large.
+fn decode(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+    let data = std::fs::read(path).ok()?;
+    let (w, h, px) = if data.starts_with(b"\x89PNG") {
+        let mut d = zune_png::PngDecoder::new_with_options(data, DecoderOptions::default().png_set_strip_to_8bit(true));
+        let px = d.decode().ok()?.u8()?;
+        let (w, h) = d.get_dimensions()?;
+        (w, h, px)
+    } else {
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(data, DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA));
         let px = d.decode().ok()?;
         let (w, h) = d.dimensions()?;
-        (px.len() == w * h * 4 && w <= 4096 && h <= 4096).then_some((w, h, px))
-    });
+        (w, h, px)
+    };
+    (px.len() == w * h * 4 && w <= 4096 && h <= 4096).then_some((w, h, px))
+}
+
+/// A picture on the GPU; a black pixel in its place when there is none.
+fn picture(gl: &glow::Context, path: &Path) -> Result<(glow::Texture, bool), String> {
+    let t = texture(gl)?;
+    let img = decode(path);
     let ok = img.is_some();
     let (w, h, px) = img.unwrap_or((1, 1, vec![0, 0, 0, 255]));
     unsafe {
@@ -124,6 +138,9 @@ fn picture(gl: &glow::Context, path: &Path) -> Result<(glow::Texture, bool), Str
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(Some(&px)),
         );
+        // Shown smaller than they are: without these the letters and the hair would shimmer.
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
     }
     Ok((t, ok))
 }
@@ -147,8 +164,10 @@ impl Gfx {
             font(include_bytes!("../assets/fonts/FiraSansCondensed-SemiBold.ttf"))?,
             font(include_bytes!("../assets/fonts/FiraSansCondensed-Medium.ttf"))?,
         ];
-        let (face, has_face) = picture(&gl, &art.join("banner.jpg"))?;
-        let (city, has_city) = picture(&gl, &art.join("skyline.jpg"))?;
+        let (left, has_left) = picture(&gl, &art.join("part1.jpg"))?;
+        let (right, has_right) = picture(&gl, &art.join("part2.jpg"))?;
+        let (city, has_city) = picture(&gl, &art.join("city.jpg"))?;
+        let (title, has_title) = picture(&gl, &art.join("title.png"))?;
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             let atlas = texture(&gl)?;
@@ -182,10 +201,13 @@ impl Gfx {
                 vao,
                 vbo,
                 atlas,
-                face,
+                left,
+                right,
                 city,
-                has_face,
+                title,
+                has_faces: has_left && has_right,
                 has_city,
+                has_title,
                 target: None,
                 fonts,
                 glyphs: HashMap::new(),
@@ -196,6 +218,23 @@ impl Gfx {
                 origin: (0.0, 0.0),
             })
         }
+    }
+
+    /// The pictures arrived after the start.
+    pub fn reload(&mut self, art: &Path) -> Result<(), String> {
+        let (left, has_left) = picture(&self.gl, &art.join("part1.jpg"))?;
+        let (right, has_right) = picture(&self.gl, &art.join("part2.jpg"))?;
+        let (city, has_city) = picture(&self.gl, &art.join("city.jpg"))?;
+        let (title, has_title) = picture(&self.gl, &art.join("title.png"))?;
+        for (old, new) in [(&mut self.left, left), (&mut self.right, right), (&mut self.city, city), (&mut self.title, title)] {
+            unsafe { self.gl.delete_texture(std::mem::replace(old, new)) };
+        }
+        (self.has_faces, self.has_city, self.has_title) = (has_left && has_right, has_city, has_title);
+        Ok(())
+    }
+
+    pub fn has_art(&self) -> bool {
+        self.has_faces && self.has_city && self.has_title
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
@@ -219,7 +258,7 @@ impl Gfx {
     }
 
     fn target(&mut self) -> Result<(glow::Framebuffer, glow::Texture, i32, i32), String> {
-        let (w, h) = ((self.size.0 / 2).max(1), (self.size.1 / 2).max(1));
+        let (w, h) = self.size;
         if let Some(t) = self.target {
             if (t.2, t.3) == (w, h) {
                 return Ok(t);
@@ -281,9 +320,10 @@ impl Gfx {
             self.gl.viewport(0, 0, tw, th);
             let p = self.scene;
             self.gl.use_program(Some(p));
-            self.bind(p, 0, "uFace", self.face);
-            self.bind(p, 1, "uCity", self.city);
-            self.set(p, "uHas", &[self.has_face as u8 as f32, self.has_city as u8 as f32]);
+            self.bind(p, 0, "uLeft", self.left);
+            self.bind(p, 1, "uRight", self.right);
+            self.bind(p, 2, "uCity", self.city);
+            self.set(p, "uHas", &[self.has_faces as u8 as f32, self.has_city as u8 as f32]);
             self.set(p, "uT", &[s.time]);
             self.set(p, "uAspect", &[w as f32 / h as f32]);
             self.set(p, "uMix", &[s.mix]);
@@ -328,17 +368,39 @@ impl Gfx {
 
     const UNIT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-    /// Thin line that fades out to the right.
-    pub fn hairline(&mut self, x: f32, y: f32, w: f32, c: Color) {
+    /// Thin line; `soft` fades both ends.
+    pub fn hairline(&mut self, x: f32, y: f32, w: f32, soft: bool, c: Color) {
         let mut r = self.page(x, y, w, 1.0);
         r[1] = r[1].round();
         r[3] = self.scale.round().max(1.0);
-        self.quad(r, Self::UNIT, c, [6.0, 0.0, 0.0, 0.0]);
+        self.quad(r, Self::UNIT, c, [if soft { 8.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
     }
 
-    pub fn brush(&mut self, x: f32, y: f32, w: f32, h: f32, seed: f32, painted: f32, c: Color) {
-        let r = self.page(x, y, w, h);
-        self.quad(r, Self::UNIT, c, [3.0, seed, painted, w / h]);
+    /// A box in pixels around its own middle, larger than itself by `more` on each side.
+    fn boxed(&mut self, r: [f32; 4], more: f32, mode: f32, last: f32, c: Color) {
+        let mut p = self.page(r[0], r[1], r[2], r[3]);
+        // On whole pixels the edges stay sharp.
+        let (x1, y1) = ((p[0] + p[2]).round(), (p[1] + p[3]).round());
+        (p[0], p[1]) = (p[0].round(), p[1].round());
+        (p[2], p[3]) = (x1 - p[0], y1 - p[1]);
+        let (hw, hh) = (p[2] / 2.0, p[3] / 2.0);
+        let q = [p[0] - more, p[1] - more, p[2] + 2.0 * more, p[3] + 2.0 * more];
+        self.quad(q, [-hw - more, -hh - more, hw + more, hh + more], c, [mode, hw, hh, last]);
+    }
+
+    /// Filled plate with round corners: x, y, width, height.
+    pub fn plate(&mut self, r: [f32; 4], radius: f32, c: Color) {
+        self.boxed(r, 1.0, 2.0, (radius * self.scale).min(r[2].min(r[3]) * self.scale / 2.0), c);
+    }
+
+    pub fn outline(&mut self, r: [f32; 4], radius: f32, c: Color) {
+        self.boxed(r, 1.0, 3.0, (radius * self.scale).min(r[2].min(r[3]) * self.scale / 2.0), c);
+    }
+
+    /// Soft light (or shadow) around a plate.
+    pub fn glow(&mut self, r: [f32; 4], reach: f32, c: Color) {
+        let reach = reach * self.scale;
+        self.boxed(r, reach, 6.0, reach, c);
     }
 
     pub fn dust(&mut self, x: f32, y: f32, size: f32, blur: f32, c: Color) {
@@ -351,10 +413,17 @@ impl Gfx {
         self.quad(r, Self::UNIT, c, [5.0, thick / radius, radius * self.scale, 0.0]);
     }
 
-    /// The title as printed on the user's own picture (738x414, title at 80..197 x 104..332).
-    pub fn title_art(&mut self, x: f32, y: f32, h: f32, c: Color) {
-        let r = self.page(x, y, h * 117.0 / 228.0, h);
-        self.quad(r, [80.0 / 738.0, 104.0 / 414.0, 197.0 / 738.0, 332.0 / 414.0], c, [7.0, 0.0, 0.0, 0.0]);
+    /// The official title around `x`, without the word "Remastered". Returns its height.
+    pub fn title_art(&mut self, x: f32, y: f32, w: f32, c: Color) -> f32 {
+        // Picture of 1280x720: first line at rows 120..397, "PART II" at 11..426 x 416..598.
+        let k = w / 1280.0;
+        let small = k * 0.62;
+        let r = self.page(x - w / 2.0, y, w, 277.0 * k);
+        self.quad(r, [0.0, 120.0 / 720.0, 1.0, 397.0 / 720.0], c, [7.0, 0.0, 0.0, 0.0]);
+        let top = 277.0 * k + 22.0;
+        let r = self.page(x - 415.0 * small / 2.0, y + top, 415.0 * small, 182.0 * small);
+        self.quad(r, [11.0 / 1280.0, 416.0 / 720.0, 426.0 / 1280.0, 598.0 / 720.0], c, [7.0, 0.0, 0.0, 0.0]);
+        top + 182.0 * small
     }
 
     /// The font for the whole text: one missing letter is enough to take the second one.
@@ -415,23 +484,29 @@ impl Gfx {
         (w - track).max(0.0)
     }
 
-    /// `y` is the baseline. `worn` 0 clean, 1 as scratched as the cover. Returns the end of the line.
+    /// `y` is the baseline. Returns the end of the line.
     #[allow(clippy::too_many_arguments)]
-    pub fn text(&mut self, font: Font, size: f32, track: f32, x: f32, y: f32, worn: f32, c: Color, s: &str) -> f32 {
+    pub fn text(&mut self, font: Font, size: f32, track: f32, x: f32, y: f32, c: Color, s: &str) -> f32 {
         let px = size * self.scale;
         let mut pen = self.origin.0 + x * self.scale;
         let base = (self.origin.1 + y * self.scale).round();
-        let mode = if worn > 0.0 { 2.0 } else { 1.0 };
         let font = self.face_for(font, s);
         for ch in s.chars() {
             let g = self.glyph(font, ch, px);
             if g.size[0] > 0.0 {
                 let r = [(pen + g.off[0]).round(), base + g.off[1], g.size[0], g.size[1]];
-                self.quad(r, g.uv, c, [mode, worn, 0.0, 0.0]);
+                self.quad(r, g.uv, c, [1.0, 0.0, 0.0, 0.0]);
             }
             pen += g.advance + track * self.scale;
         }
         (pen - self.origin.0) / self.scale - track
+    }
+
+    /// The same around `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn centred(&mut self, font: Font, size: f32, track: f32, x: f32, y: f32, c: Color, s: &str) {
+        let w = self.width(font, size, track, s);
+        self.text(font, size, track, x - w / 2.0, y, c, s);
     }
 
     /// Cuts the text with dots so that it fits.
@@ -480,7 +555,7 @@ impl Gfx {
             self.set(p, "uRes", &[self.size.0 as f32, self.size.1 as f32]);
             self.set(p, "uScale", &[self.scale]);
             self.bind(p, 0, "uAtlas", self.atlas);
-            self.bind(p, 1, "uFace", self.face);
+            self.bind(p, 1, "uTitle", self.title);
             self.gl.bind_vertex_array(Some(self.vao));
             self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);

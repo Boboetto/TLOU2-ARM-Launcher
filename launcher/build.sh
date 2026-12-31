@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Usage: launcher/build.sh [x86_64|aarch64]   (needs podman; result in launcher/dist/<arch>/)
+#        launcher/build.sh here   (cargo and SDL3-devel of this very machine)
 # aarch64 also needs a Fedora 44 sysroot: SYSROOT_AARCH64 (only read).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+if [ "${1:-}" = here ]; then
+  arch=$(uname -m); export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/here}"
+  [ "$arch" = aarch64 ] && export RUSTFLAGS="${RUSTFLAGS:--Ctarget-cpu=cortex-a76}"
+  cargo build --release --locked
+  install -Dm755 "$CARGO_TARGET_DIR/release/tlou2-arm-launcher" "dist/$arch/tlou2-arm-launcher"; ls -l "dist/$arch"; exit
+fi
 arch="${1:-aarch64}"; image=tlou2-launcher-build
 podman image exists "$image" || podman build -t "$image" -f Containerfile .
 opts=(--rm --security-opt label=disable -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/target/box -v tlou2-launcher-cargo:/opt/cargo/registry)

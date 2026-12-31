@@ -37,7 +37,12 @@ tocco simulato, crash durante il gioco, sessione KDE Wayland virtuale. Binario a
 - `launcher/build.sh aarch64` (serve podman) → `launcher/dist/aarch64/tlou2-arm-launcher`
 - Prova con i comandi finti: `TLOU2_ARM_BIN=$PWD/launcher/fake launcher/dist/x86_64/tlou2-arm-launcher`.
   `TLOU2_LAUNCHER_WINDOW=1` per averlo in finestra.
-- Immagini dell'utente: `~/.local/share/tlou2-arm/art/banner.jpg` (738x414) e `skyline.jpg` (399x501). Mai nel repo.
+- Sulla console stessa, senza podman: `launcher/build.sh here` (cargo e SDL3-devel).
+- Prova senza finestra: `SDL_VIDEO_DRIVER=offscreen TLOU2_LAUNCHER_WINDOW=1 TLOU2_LAUNCHER_SCRIPT=wait:5000,shot:/tmp/a.ppm,quit`,
+  con una `HOME` propria: il launcher scrive nelle impostazioni.
+- Immagini ufficiali: `part1.jpg`, `part2.jpg`, `city.jpg`, `title.png` in `~/.local/share/tlou2-arm/art`. Le scarica una volta
+  `tlou2-art fetch` dalle pagine pubbliche di Steam; ne ricava anche i banner (`tlou2-steam pictures`). Mai nel repo.
+  Senza immagini il launcher disegna da solo lo sfondo.
 
 ## Flatpak
 - `launcher/flatpak/build.sh <versione>` → `launcher/dist/TLOU2-ARM-<versione>.flatpak` (serve solo `flatpak`, non `flatpak-builder`).

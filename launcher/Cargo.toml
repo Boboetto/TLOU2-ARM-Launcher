@@ -1,6 +1,6 @@
 [package]
 name = "tlou2-arm-launcher"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Gamepad launcher of TLOU2-ARM"
@@ -9,7 +9,9 @@ description = "Gamepad launcher of TLOU2-ARM"
 sdl3-sys = "=0.7.4"
 glow = "0.16"
 fontdue = "0.9.3"
+zune-core = "0.4"
 zune-jpeg = "0.4"
+zune-png = "0.4"
 serde_json = "1"
 libc = "0.2"
 

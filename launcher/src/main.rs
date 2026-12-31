@@ -22,11 +22,15 @@ use std::time::{Duration, Instant};
 
 const BONE: Color = [0.90, 0.88, 0.83, 1.0];
 const ASH: Color = [0.62, 0.65, 0.66, 1.0];
-const RUST: Color = [0.46, 0.082, 0.055, 1.0];
-const EMBER: Color = [0.86, 0.36, 0.24, 1.0];
+/// Words on a bright button, and the dark glass of the panels.
+const INK: Color = [0.055, 0.060, 0.068, 1.0];
+const GLASS: Color = [0.030, 0.038, 0.047, 0.70];
+const EMBER: Color = [0.89, 0.36, 0.20, 1.0];
 /// Left margin of every screen.
 const X: f32 = 130.0;
 const ROWS: f32 = 8.0;
+/// Lines of the settings.
+const SETTINGS: usize = 6;
 
 fn alpha(c: Color, a: f32) -> Color {
     [c[0], c[1], c[2], c[3] * a.clamp(0.0, 1.0)]
@@ -177,7 +181,7 @@ impl App {
     fn count(&self) -> usize {
         match self.screen {
             Screen::Browse => self.browser.as_ref().map_or(0, |b| b.entries.len()),
-            Screen::Settings => 7,
+            Screen::Settings => SETTINGS,
             // With two disks the first row chooses where to install.
             Screen::Check => 2 + (self.places.len() > 1) as usize,
             _ => self.items().len(),
@@ -372,9 +376,8 @@ impl App {
             0 => s.language = config::LANGUAGES[step(at(config::LANGUAGES.iter().position(|l| l.0 == s.language)), config::LANGUAGES.len())].0.into(),
             1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), config::HEIGHTS.len())],
             2 => s.lights = config::LIGHTS[step(at(config::LIGHTS.iter().position(|v| *v == s.lights)), 2)].into(),
-            3 => s.fps = config::FPS[step(at(config::FPS.iter().position(|v| *v == s.fps)), 2)],
-            4 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
-            5 => self.state.sound = !self.state.sound,
+            3 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
+            4 => self.state.sound = !self.state.sound,
             _ => return Some(self.steam(!self.in_steam)),
         }
         self.save();
@@ -446,6 +449,11 @@ impl App {
         }
     }
 
+    /// The chosen line has a value to change.
+    fn on_dial(&self) -> bool {
+        self.screen == Screen::Settings || (self.screen == Screen::Check && self.places.len() > 1 && self.sel == 0)
+    }
+
     fn input(&mut self, i: Input, gfx: &Gfx) -> Option<Sound> {
         // The first picture can be skipped.
         if self.screen == Screen::Home && self.scene.reveal < 0.7 && i != Input::Quit {
@@ -460,8 +468,34 @@ impl App {
             }
             Input::Ok => self.accept(),
             Input::Back => self.back(),
-            Input::Nav(d @ (Dir::Left | Dir::Right)) if self.dialog.is_none() => {
-                matches!(self.screen, Screen::Settings | Screen::Check).then(|| self.change(self.sel, d))?
+            // A large button above, the others side by side below it.
+            Input::Nav(d) if self.dialog.is_none() && matches!(self.screen, Screen::Home | Screen::Ready) => {
+                let n = self.count();
+                let next = match (d, self.sel) {
+                    (Dir::Up, _) => 0,
+                    (Dir::Down, 0) => 1,
+                    (Dir::Right, s) if s > 0 => (s % (n - 1)) + 1,
+                    (Dir::Left, s) if s > 0 => (s + n - 3) % (n - 1) + 1,
+                    (_, s) => s,
+                };
+                if next == self.sel || next >= n {
+                    return None;
+                }
+                self.sel = next;
+                self.on_choice = 0.0;
+                Some(Sound::Move(next))
+            }
+            Input::Nav(d @ (Dir::Left | Dir::Right)) if self.dialog.is_none() && self.on_dial() => self.change(self.sel, d),
+            // A page of the list at once.
+            Input::Nav(d @ (Dir::Left | Dir::Right)) if self.dialog.is_none() && self.screen == Screen::Browse => {
+                let last = self.count().checked_sub(1)?;
+                let next = if d == Dir::Left { self.sel.saturating_sub(ROWS as usize) } else { (self.sel + ROWS as usize).min(last) };
+                if next == self.sel {
+                    return None;
+                }
+                self.sel = next;
+                self.on_choice = 0.0;
+                Some(Sound::Move(next))
             }
             Input::Nav(d) => {
                 let n = self.dialog.as_ref().map_or(self.count(), |x| x.options.len());
@@ -487,7 +521,7 @@ impl App {
             Input::Drag(dy) => {
                 self.drag += dy;
                 let moved = gfx.to_page(0.0, self.drag).1 - gfx.to_page(0.0, 0.0).1;
-                if self.screen != Screen::Browse || moved.abs() < 78.0 {
+                if self.screen != Screen::Browse || moved.abs() < 86.0 {
                     return None;
                 }
                 let d = if self.drag > 0.0 { Dir::Up } else { Dir::Down };
@@ -577,10 +611,10 @@ impl App {
         let launch = self.screen == Screen::Launch;
         let s = &mut self.scene;
         s.time += dt;
-        s.reveal = (s.reveal + dt * 0.30).min(1.0);
+        s.reveal = (s.reveal + dt * 0.45).min(1.0);
         let city = !matches!(self.screen, Screen::Home | Screen::Launch);
         let to = city as u8 as f32;
-        s.mix = if to > s.mix { (s.mix + dt * 0.75).min(to) } else { (s.mix - dt * 0.75).max(to) };
+        s.mix = if to > s.mix { (s.mix + dt * 1.6).min(to) } else { (s.mix - dt * 1.6).max(to) };
         follow(&mut s.cam[0], self.pads.look[0], 3.0, dt);
         follow(&mut s.cam[1], self.pads.look[1], 3.0, dt);
         let dawn = match self.screen {
@@ -592,12 +626,11 @@ impl App {
         follow(&mut s.dawn, dawn, 0.8, dt);
         let dlg = self.dialog.is_some() as u8 as f32;
         follow(&mut self.dialog_fade, dlg, 9.0, dt);
-        s.dim = self.dialog_fade * 0.72;
+        s.dim = self.dialog_fade * 0.55;
         if launch {
             let t = self.on_screen;
             s.push = ease(t / 3.4);
-            s.bars = 0.115 * ease(t / 1.2);
-            s.black = ease((t - 1.9) / 1.4);
+            s.black = ease((t - 1.5) / 1.6);
         }
         let part = self.job.as_ref().map_or(self.shown_part, |j| j.part as f32);
         follow(&mut self.shown_part, part, 2.5, dt);
@@ -630,41 +663,72 @@ impl App {
             let t = s.time * (0.008 + 0.022 * rnd(i, 2) + near * 0.03) + rnd(i, 3) * 7.0;
             let x = (rnd(i, 4) + t * 0.6 + 0.02 * (t * 23.0).sin()).fract() * 2120.0 - 100.0;
             let y = (rnd(i, 5) - t * 0.45 + 0.03 * (t * 17.0 + 1.0).sin()).rem_euclid(1.0) * 1200.0 - 60.0;
-            let x = x - s.cam[0] * (10.0 + near * 90.0) + (x - W * 0.65) * s.push * (0.8 + near * 3.0);
+            let x = x - s.cam[0] * (10.0 + near * 90.0) + (x - W * 0.5) * s.push * (0.8 + near * 3.0);
             let twinkle = 0.55 + 0.45 * (s.time * (0.5 + rnd(i, 6)) + i as f32).sin();
-            let side = ease((x - 250.0) / 900.0);
-            let a = vis * twinkle * side * if near > 0.25 { 0.055 } else { 0.42 };
-            g.dust(x, y, 4.0 + rnd(i, 7) * 5.0 + near * 95.0, (near * 3.0).min(1.0), [1.0, 0.90, 0.74, a]);
+            let a = vis * twinkle * if near > 0.25 { 0.045 } else { 0.50 };
+            // Embers on the side of the sunset, cold dust on the other.
+            let cold = ease((x - W * 0.40) / (W * 0.20));
+            let mix = |warm: f32, blue: f32| warm + (blue - warm) * cold;
+            let c = [1.0 - 0.30 * cold, mix(0.62, 0.82), mix(0.26, 0.95), a];
+            g.dust(x, y, 3.5 + rnd(i, 7) * 4.5 + near * 85.0, (near * 3.0).min(1.0), c);
         }
     }
 
     fn heading(&self, g: &mut Gfx, text: &str) {
         let a = self.arrive(0);
-        g.text(Font::Title, 118.0, 3.0, X, 210.0, 1.0, alpha(BONE, a), &text.to_uppercase());
+        g.plate([X, 104.0, 6.0, 62.0], 3.0, alpha(EMBER, a));
+        g.text(Font::Title, 84.0, 2.0, X + 30.0, 165.0, alpha(BONE, a), &text.to_uppercase());
     }
 
-    /// Menu line with the brush stroke behind it when chosen.
-    #[allow(clippy::too_many_arguments)]
-    fn option(&mut self, g: &mut Gfx, i: usize, on: bool, x: f32, y: f32, size: f32, a: f32, text: &str) {
-        let big = size > 100.0;
-        let text = if big { text.to_uppercase() } else { text.to_string() };
-        let (font, track, worn) = if big { (Font::Title, 4.0, 0.9) } else { (Font::Bold, 0.5, 0.0) };
-        let w = g.width(font, size, track, &text);
+    /// Dark glass behind the words.
+    fn panel(&self, g: &mut Gfx, r: [f32; 4], a: f32) {
+        g.plate(r, 18.0, alpha(GLASS, a));
+        g.outline(r, 18.0, alpha(BONE, a * 0.12));
+    }
+
+    /// How far the choice has moved onto the new place.
+    fn arrived(&self) -> f32 {
+        1.0 - (1.0 - (self.on_choice / 0.22).clamp(0.0, 1.0)).powi(3)
+    }
+
+    /// Button in the box `r`. The first one of a screen is `main`: larger letters.
+    fn button(&mut self, g: &mut Gfx, i: usize, on: bool, r: [f32; 4], size: f32, a: f32, text: &str) {
+        let main = size > 50.0;
+        let round = r[3] / 2.0;
         if on {
-            let t = 1.0 - (1.0 - (self.on_choice / 0.38).clamp(0.0, 1.0)).powi(3);
-            let (bw, bh) = (w + size * 1.25 + 40.0, size * if big { 1.12 } else { 1.42 });
-            let mid = y - size * if big { 0.35 } else { 0.33 };
-            g.brush(x - size * 0.42, mid - bh / 2.0, bw, bh, i as f32 * 5.3 + 1.7, t, alpha(RUST, a));
+            let t = self.arrived();
+            let beat = 0.85 + 0.15 * (self.scene.time * 2.2).sin();
+            g.glow(r, 46.0, alpha(EMBER, a * t * 0.42 * beat));
+            g.plate(r, round, alpha(BONE, a * (0.35 + 0.65 * t)));
+        } else {
+            g.plate(r, round, alpha(GLASS, a * 0.85));
+            g.outline(r, round, alpha(BONE, a * if main { 0.55 } else { 0.26 }));
         }
-        let c = if on || big { BONE } else { ASH };
-        g.text(font, size, track, x, y, worn, alpha(c, a), &text);
-        self.hits.push(([x - 40.0, y - size * 0.95, w.max(320.0) + 80.0, size * 1.3], Hit::Item(i)));
+        let font = if main { Font::Title } else { Font::Bold };
+        let (text, track, base) = if main { (text.to_uppercase(), 4.0, 0.355) } else { (text.to_string(), 0.4, 0.335) };
+        let c = if on { INK } else { BONE };
+        g.centred(font, size, track, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 + size * base, alpha(c, a), &text);
+        self.hits.push((r, Hit::Item(i)));
     }
 
-    fn hints(&mut self, g: &mut Gfx, ok: Option<&str>, back: Option<&str>) {
+    /// Buttons side by side from the left. Returns nothing: a screen has at most one such line.
+    fn buttons(&mut self, g: &mut Gfx, items: &[String], first: usize, sel: usize, at: [f32; 2], a: f32) {
+        let mut x = at[0];
+        for (i, text) in items.iter().enumerate() {
+            let w = g.width(Font::Bold, 38.0, 0.4, text).max(150.0) + 76.0;
+            self.button(g, i + first, sel == i + first, [x, at[1], w, 72.0], 38.0, a, text);
+            x += w + 24.0;
+        }
+    }
+
+    fn hints(&mut self, g: &mut Gfx, change: bool, ok: Option<&str>, back: Option<&str>) {
         let names = self.pads.labels();
-        let (y, a) = (1012.0, self.arrive(4) * 0.9);
+        let (y, a) = (1030.0, self.arrive(4) * 0.95);
         let mut x = X;
+        if change {
+            x = g.text(Font::Bold, 34.0, 6.0, x, y, alpha(BONE, a), "‹›") + 14.0;
+            x = g.text(Font::Body, 28.0, 0.0, x, y, alpha(ASH, a), self.tr("Cambia", "Change")) + 48.0;
+        }
         for (text, hit, name, key) in [
             (ok, Hit::Ok, names.map(|n| n.0), self.tr("Invio", "Enter")),
             (back, Hit::Back, names.map(|n| n.1), "Esc"),
@@ -672,46 +736,51 @@ impl App {
             let Some(text) = text else { continue };
             let start = x;
             if let Some(n) = name {
-                g.ring(x + 19.0, y - 10.0, 19.0, 2.2, alpha(BONE, a));
-                let w = g.width(Font::Bold, 26.0, 0.0, n);
-                g.text(Font::Bold, 26.0, 0.0, x + 19.0 - w / 2.0, y - 1.0, 0.0, alpha(BONE, a), n);
-                x += 52.0;
+                g.ring(x + 18.0, y - 10.0, 18.0, 2.2, alpha(BONE, a));
+                g.centred(Font::Bold, 25.0, 0.0, x + 18.0, y - 1.0, alpha(BONE, a), n);
+                x += 48.0;
             } else {
-                x = g.text(Font::Bold, 28.0, 0.0, x, y, 0.0, alpha(BONE, a), key) + 14.0;
+                x = g.text(Font::Bold, 28.0, 0.0, x, y, alpha(BONE, a), key) + 12.0;
             }
-            x = g.text(Font::Body, 28.0, 0.0, x, y, 0.0, alpha(ASH, a), text) + 52.0;
+            x = g.text(Font::Body, 28.0, 0.0, x, y, alpha(ASH, a), text) + 48.0;
             self.hits.push(([start - 20.0, y - 60.0, x - start, 100.0], hit));
         }
     }
 
-    fn row(&mut self, g: &mut Gfx, y: f32, a: f32, label: &str, value: &str, note: &str, bad: bool) {
-        g.text(Font::Body, 36.0, 0.0, X, y, 0.0, alpha(ASH, a), label);
+    /// A line of facts in a panel that is `w` wide: label left, value and note right of it.
+    #[allow(clippy::too_many_arguments)]
+    fn row(&mut self, g: &mut Gfx, y: f32, w: f32, a: f32, label: &str, value: &str, note: &str, bad: bool) {
+        g.text(Font::Body, 36.0, 0.0, X + 40.0, y, alpha(ASH, a), label);
         let value = g.fit(Font::Bold, 38.0, value, 760.0);
-        let end = g.text(Font::Bold, 38.0, 0.0, X + 330.0, y, 0.0, alpha(BONE, a), &value);
-        g.text(Font::Body, 32.0, 0.0, end + 22.0, y, 0.0, alpha(if bad { EMBER } else { ASH }, a), note);
-        g.hairline(X, y + 24.0, 1150.0, alpha(BONE, a * 0.22));
+        let end = g.text(Font::Bold, 38.0, 0.0, X + 400.0, y, alpha(BONE, a), &value);
+        g.text(Font::Body, 32.0, 0.0, end + 24.0, y, alpha(if bad { EMBER } else { ASH }, a), note);
+        g.hairline(X + 40.0, y + 28.0, w - 80.0, false, alpha(BONE, a * 0.12));
     }
 
     /// A row whose value changes with left and right.
     #[allow(clippy::too_many_arguments)]
-    fn dial(&mut self, g: &mut Gfx, i: usize, y: f32, a: f32, label: &str, value: &str, note: &str, bad: bool) {
+    fn dial(&mut self, g: &mut Gfx, i: usize, y: f32, w: f32, a: f32, label: &str, value: &str) {
         let on = self.sel == i && self.dialog.is_none();
-        let vx = X + 460.0;
-        let value = g.fit(Font::Bold, 44.0, value, 640.0);
-        let w = g.width(Font::Bold, 44.0, 0.0, &value);
+        let r = [X + 16.0, y - 55.0, w - 32.0, 80.0];
         if on {
-            let t = 1.0 - (1.0 - (self.on_choice / 0.38).clamp(0.0, 1.0)).powi(3);
-            g.brush(vx - 66.0, y - 48.0, w + 150.0, 66.0, i as f32 * 3.1 + 2.0, t, alpha(RUST, a));
-            for (s, x) in [("‹", vx - 34.0), ("›", vx + w + 20.0)] {
-                g.text(Font::Bold, 48.0, 0.0, x, y, 0.0, alpha(BONE, a), s);
-            }
+            let t = self.arrived();
+            g.plate(r, 12.0, alpha(BONE, a * 0.13 * t));
+            g.plate([r[0], r[1] + 16.0, 5.0, r[3] - 32.0], 2.5, alpha(EMBER, a * t));
+        } else {
+            g.hairline(X + 40.0, y + 25.0, w - 80.0, false, alpha(BONE, a * 0.10));
         }
-        g.text(Font::Body, 42.0, 0.0, X, y, 0.0, alpha(if on { BONE } else { ASH }, a), label);
-        g.text(Font::Bold, 44.0, 0.0, vx, y, 0.0, alpha(BONE, a * if on { 1.0 } else { 0.8 }), &value);
-        g.text(Font::Body, 30.0, 0.0, vx + w + 70.0, y, 0.0, alpha(if bad { EMBER } else { ASH }, a), note);
-        self.hits.push(([X - 20.0, y - 55.0, 420.0, 80.0], Hit::Change(i, Dir::Right)));
-        self.hits.push(([vx - 80.0, y - 55.0, 80.0 + w / 2.0, 80.0], Hit::Change(i, Dir::Left)));
-        self.hits.push(([vx + w / 2.0, y - 55.0, w / 2.0 + 100.0, 80.0], Hit::Change(i, Dir::Right)));
+        let right = X + w - 48.0;
+        let value = g.fit(Font::Bold, 40.0, value, 620.0);
+        let vw = g.width(Font::Bold, 40.0, 0.0, &value);
+        g.text(Font::Body, 40.0, 0.0, X + 44.0, y, alpha(if on { BONE } else { ASH }, a), label);
+        g.text(Font::Bold, 40.0, 0.0, right - 40.0 - vw, y, alpha(BONE, a * if on { 1.0 } else { 0.8 }), &value);
+        if on {
+            g.text(Font::Bold, 46.0, 0.0, right - 18.0, y + 1.0, alpha(EMBER, a), "›");
+            g.text(Font::Bold, 46.0, 0.0, right - 74.0 - vw, y + 1.0, alpha(EMBER, a), "‹");
+        }
+        let middle = right - 40.0 - vw / 2.0;
+        self.hits.push((r, Hit::Change(i, Dir::Right)));
+        self.hits.push(([middle - vw / 2.0 - 90.0, r[1], vw / 2.0 + 90.0, r[3]], Hit::Change(i, Dir::Left)));
     }
 
     fn draw(&mut self, g: &mut Gfx) {
@@ -721,48 +790,53 @@ impl App {
             Screen::Home => self.draw_home(g),
             Screen::Browse => self.draw_browse(g),
             Screen::Check => self.draw_check(g),
-            Screen::Prepare | Screen::Ready => self.draw_prepare(g),
+            Screen::Prepare => self.draw_prepare(g),
+            Screen::Ready => self.draw_ready(g),
             Screen::Settings => self.draw_settings(g),
             Screen::Launch => self.draw_launch(g),
         }
         self.draw_dialog(g);
     }
 
-    fn title(&self, g: &mut Gfx, a: f32) {
-        if g.has_face {
-            g.title_art(X - 4.0, 92.0, 350.0, alpha(BONE, a));
+    /// The title in the middle, with its top at `y`.
+    fn title(&self, g: &mut Gfx, y: f32, a: f32) {
+        if g.has_title {
+            g.title_art(W / 2.0, y, 560.0, alpha(BONE, a));
         } else {
-            for (i, l) in ["THE", "LAST", "OF US"].iter().enumerate() {
-                g.text(Font::Title, 136.0, 0.0, X, 190.0 + i as f32 * 104.0, 1.0, alpha(BONE, a), l);
-            }
-            g.text(Font::Title, 58.0, 2.0, X + 2.0, 456.0, 1.0, alpha(BONE, a), self.tr("PARTE II", "PART II"));
+            g.centred(Font::Title, 122.0, 4.0, W / 2.0, y + 100.0, alpha(BONE, a), "THE LAST OF US");
+            g.centred(Font::Title, 66.0, 6.0, W / 2.0, y + 176.0, alpha(BONE, a), self.tr("PARTE II", "PART II"));
         }
     }
 
     fn draw_home(&mut self, g: &mut Gfx) {
-        let seen = ease((self.scene.reveal - 0.45) / 0.3) * (1.0 - self.scene.mix) * (1.0 - self.dialog_fade).powi(2);
-        self.title(g, seen);
-        let mut y = 660.0;
-        for (i, (text, _)) in self.items().into_iter().enumerate() {
-            let a = self.arrive(i + 2) * ease((self.scene.reveal - 0.55) / 0.15);
-            let on = self.sel == i && self.dialog.is_none();
-            if i == 0 {
-                self.option(g, i, on, X, y, 176.0, a, &text);
-                let s = &self.settings;
-                let line = if self.state.prepared {
-                    format!("{}p   {}", s.height, self.tr("Per uscire dal gioco: View + Menu per 2 secondi", "To leave the game: hold View + Menu for 2 seconds"))
-                } else if self.state.source.is_some() {
-                    self.tr("La preparazione riprende da dove era rimasta", "The preparation resumes where it was").into()
-                } else {
-                    self.tr("Scegli la tua copia: un PKG o la cartella del gioco", "Choose your own copy: a PKG or the game folder").into()
-                };
-                g.text(Font::Body, 30.0, 0.0, X + 4.0, y + 54.0, 0.0, alpha(ASH, a), &line);
-                y += 142.0;
-            } else {
-                self.option(g, i, on, X, y, 48.0, a, &text);
-                y += 68.0;
-            }
+        let seen = ease((self.scene.reveal - 0.40) / 0.3) * (1.0 - self.scene.mix) * (1.0 - self.dialog_fade).powi(2);
+        self.title(g, 560.0, seen);
+        let items = self.items();
+        let sel = if self.dialog.is_none() { self.sel } else { usize::MAX };
+        let a = self.arrive(2) * ease((self.scene.reveal - 0.55) / 0.15);
+        let w = (g.width(Font::Title, 62.0, 4.0, &items[0].0.to_uppercase()) + 150.0).max(400.0);
+        self.button(g, 0, sel == 0, [(W - w) / 2.0, 800.0, w, 92.0], 62.0, a, &items[0].0);
+        // The rest in one line below, around the middle.
+        let widths: Vec<f32> = items[1..].iter().map(|t| g.width(Font::Bold, 32.0, 0.4, &t.0).max(90.0) + 56.0).collect();
+        let mut x = (W - widths.iter().sum::<f32>() - 18.0 * (widths.len() - 1) as f32) / 2.0;
+        for (i, (text, _)) in items.iter().enumerate().skip(1) {
+            let a = a * self.arrive(i + 2);
+            self.button(g, i, sel == i, [x, 916.0, widths[i - 1], 56.0], 32.0, a, text);
+            x += widths[i - 1] + 18.0;
         }
+        let line = if self.state.prepared {
+            let lights = if self.settings.lights == "light" { self.tr("Leggere", "Light") } else { self.tr("Piene", "Full") };
+            let leave = self.tr("Per uscire dal gioco: View + Menu per 2 secondi", "To leave the game: hold View + Menu for 2 seconds");
+            format!("{}p   ·   {}: {}   ·   {leave}", self.settings.height, self.tr("Luci e ombre", "Lights and shadows"), lights.to_lowercase())
+        } else if self.state.source.is_some() {
+            self.tr("La preparazione riprende da dove era rimasta", "The preparation resumes where it was").into()
+        } else {
+            self.tr("Scegli la tua copia: un PKG o la cartella del gioco", "Choose your own copy: a PKG or the game folder").into()
+        };
+        g.centred(Font::Body, 27.0, 0.3, W / 2.0, 1024.0, alpha(BONE, a * 0.72), &line);
+        let version = concat!("TLOU2-ARM ", env!("CARGO_PKG_VERSION"));
+        let vw = g.width(Font::Body, 22.0, 0.5, version);
+        g.text(Font::Body, 22.0, 0.5, W - 48.0 - vw, 1050.0, alpha(BONE, a * 0.40), version);
     }
 
     fn draw_browse(&mut self, g: &mut Gfx) {
@@ -771,10 +845,12 @@ impl App {
         let path = b.dir.as_ref().map(|d| self.short(d));
         let path = path.unwrap_or_else(|| self.tr("Scegli un PKG o una cartella con eboot.bin", "Choose a PKG or a folder with eboot.bin").into());
         let path = g.fit(Font::Body, 32.0, &path, 1300.0);
-        g.text(Font::Body, 32.0, 0.0, X, 268.0, 0.0, alpha(ASH, self.arrive(1)), &path);
+        g.text(Font::Body, 32.0, 0.0, X + 30.0, 222.0, alpha(ASH, self.arrive(1)), &path);
+        let (w, tall) = (W - 2.0 * X, ROWS * 86.0 + 32.0);
+        self.panel(g, [X, 260.0, w, tall], self.arrive(1));
         if b.entries.is_empty() {
             let t = self.tr("Qui non ci sono cartelle né PKG", "No folders or PKG files here");
-            g.text(Font::Bold, 44.0, 0.0, X, 390.0, 0.0, alpha(ASH, self.arrive(2)), t);
+            g.text(Font::Bold, 42.0, 0.0, X + 44.0, 338.0, alpha(ASH, self.arrive(2)), t);
         }
         for (i, e) in b.entries.iter().enumerate() {
             let line = i as f32 - b.scroll;
@@ -783,20 +859,35 @@ impl App {
             }
             let edge = (line + 1.0).min(ROWS - line).clamp(0.0, 1.0);
             let a = self.arrive(2 + line.max(0.0) as usize) * edge;
-            let y = 366.0 + line * 78.0;
-            let name = g.fit(Font::Bold, 46.0, &e.name, 1050.0);
+            let top = 276.0 + line * 86.0;
+            let r = [X + 16.0, top, w - 32.0, 80.0];
             let on = self.sel == i && self.dialog.is_none();
-            self.option(g, i, on, X, y, 46.0, a, &name);
+            if on {
+                let t = self.arrived();
+                g.plate(r, 12.0, alpha(BONE, a * 0.13 * t));
+                g.plate([r[0], r[1] + 16.0, 5.0, r[3] - 32.0], 2.5, alpha(EMBER, a * t));
+            }
+            let name = g.fit(Font::Bold, 42.0, &e.name, 1200.0);
+            g.text(Font::Bold, 42.0, 0.0, X + 44.0, top + 54.0, alpha(if on { BONE } else { ASH }, a), &name);
             let note = match e.kind {
-                Kind::Folder => String::new(),
+                Kind::Folder => "›".into(),
                 Kind::Game => self.tr("cartella del gioco", "game folder").into(),
-                Kind::Pkg(n) => bytes(n),
+                Kind::Pkg(n) => format!("PKG   {}", bytes(n)),
             };
-            let x = X + g.width(Font::Bold, 46.0, 0.5, &name) + if on { 90.0 } else { 34.0 };
-            g.text(Font::Body, 32.0, 0.0, x, y, 0.0, alpha(ASH, a), &note);
+            let nw = g.width(Font::Body, 32.0, 0.0, &note);
+            let c = if e.kind == Kind::Folder { ASH } else { EMBER };
+            g.text(Font::Body, 32.0, 0.0, X + w - 48.0 - nw, top + 52.0, alpha(c, a), &note);
+            self.hits.push((r, Hit::Item(i)));
+        }
+        if b.entries.len() as f32 > ROWS {
+            // Where in the list we are.
+            let n = b.entries.len() as f32;
+            let (track, a) = (tall - 48.0, self.arrive(3));
+            g.plate([X + w - 14.0, 284.0, 4.0, track], 2.0, alpha(BONE, a * 0.10));
+            g.plate([X + w - 14.0, 284.0 + track * b.scroll / n, 4.0, track * ROWS / n], 2.0, alpha(BONE, a * 0.55));
         }
         self.browser = Some(b);
-        self.hints(g, Some(self.tr("Apri", "Open")), Some(self.tr("Indietro", "Back")));
+        self.hints(g, false, Some(self.tr("Apri", "Open")), Some(self.tr("Indietro", "Back")));
     }
 
     fn draw_check(&mut self, g: &mut Gfx) {
@@ -805,83 +896,98 @@ impl App {
         let place = self.places[self.place].clone();
         let (free, need) = (game::free_space(&place), game.space_needed());
         let (ram, swap) = game::memory();
-        let mut y = 330.0;
+        let w = W - 2.0 * X;
+        self.panel(g, [X, 240.0, w, 510.0], self.arrive(1));
+        let mut y = 318.0;
         let name = format!("The Last of Us Part II   {} {}", game.title_id, game.version);
-        self.row(g, y, self.arrive(1), self.tr("Gioco", "Game"), name.trim(), "", false);
-        y += 82.0;
+        self.row(g, y, w, self.arrive(1), self.tr("Gioco", "Game"), name.trim(), "", false);
+        y += 92.0;
         let kind = if game.is_pkg { format!("PKG, {}", bytes(game.size)) } else { self.tr("cartella già estratta", "folder, already extracted").into() };
-        self.row(g, y, self.arrive(2), self.tr("Copia", "Copy"), &kind, "", false);
-        y += 82.0;
+        self.row(g, y, w, self.arrive(2), self.tr("Copia", "Copy"), &kind, "", false);
+        y += 92.0;
         let low = ram + swap < 15 * GIB;
         let note = if low { self.tr("poca: possibili chiusure improvvise", "low: the game may close suddenly") } else { self.tr("basta", "enough") };
         let mem = format!("{} + {} swap", bytes(ram), bytes(swap));
-        self.row(g, y, self.arrive(3), self.tr("Memoria", "Memory"), &mem, note, low);
-        y += 82.0;
+        self.row(g, y, w, self.arrive(3), self.tr("Memoria", "Memory"), &mem, note, low);
+        y += 92.0;
         let bad = free < need;
         let note = format!("{} {}", self.tr(if bad { "non bastano, servono" } else { "bastano, servono" }, if bad { "not enough, needed:" } else { "enough, needed:" }), bytes(need));
-        self.row(g, y, self.arrive(4), self.tr("Spazio libero", "Free space"), &bytes(free), &note, bad);
-        y += 82.0;
+        self.row(g, y, w, self.arrive(4), self.tr("Spazio libero", "Free space"), &bytes(free), &note, bad);
+        y += 98.0;
         let shown = self.short(&place);
         let extra = (self.places.len() > 1) as usize;
         if extra == 1 {
-            self.dial(g, 0, y, self.arrive(5), self.tr("Installa in", "Install in"), &shown, "", false);
+            self.dial(g, 0, y, w, self.arrive(5), self.tr("Installa in", "Install in"), &shown);
         } else {
-            self.row(g, y, self.arrive(5), self.tr("Cartella", "Folder"), &shown, "", false);
+            self.row(g, y, w, self.arrive(5), self.tr("Cartella", "Folder"), &shown, "", false);
         }
-        y += 130.0;
-        for (i, (text, _)) in self.items().into_iter().enumerate() {
-            let on = self.sel == i + extra && self.dialog.is_none();
-            self.option(g, i + extra, on, X, y, if i == 0 { 64.0 } else { 46.0 }, self.arrive(6 + i), &text);
-            y += 80.0;
-        }
+        let items: Vec<String> = self.items().into_iter().map(|t| t.0).collect();
+        let sel = if self.dialog.is_none() { self.sel } else { usize::MAX };
+        self.buttons(g, &items, extra, sel, [X, 800.0], self.arrive(6));
+        self.hints(g, extra == 1 && self.sel == 0, None, Some(self.tr("Indietro", "Back")));
     }
 
     fn draw_prepare(&mut self, g: &mut Gfx) {
-        let ready = self.screen == Screen::Ready;
         let a = self.arrive(1);
-        if ready {
-            g.text(Font::Title, 330.0, 4.0, X - 8.0, 560.0, 1.0, alpha(BONE, a), self.tr("PRONTO", "READY"));
-            let items = self.items();
-            for (i, (text, _)) in items.into_iter().enumerate() {
-                let on = self.sel == i && self.dialog.is_none();
-                let (y, size) = if i == 0 { (740.0, 130.0) } else { (840.0, 48.0) };
-                self.option(g, i, on, X, y, size, self.arrive(5 + i * 2), &text);
-            }
+        self.heading(g, self.tr("Preparazione", "Preparation"));
+        let r = [X, 610.0, W - 2.0 * X, 320.0];
+        self.panel(g, r, a);
+        let part = self.shown_part;
+        let num = format!("{}", (part * 100.0 + 0.05).floor() as i32);
+        let nw = g.width(Font::Title, 150.0, 0.0, &num);
+        let right = r[0] + r[2] - 48.0;
+        g.text(Font::Title, 150.0, 0.0, right - 62.0 - nw, 776.0, alpha(BONE, a), &num);
+        g.text(Font::Title, 74.0, 0.0, right - 48.0, 776.0, alpha(ASH, a), "%");
+        let (text, left, stopping) = match &self.job {
+            Some(j) => (j.text.clone(), j.left(), j.stopping()),
+            None => (String::new(), None, false),
+        };
+        let text = lang::script(&self.settings.language, &text);
+        let text = if stopping {
+            self.tr("Mi fermo e salvo il punto raggiunto", "Stopping and saving where we are").to_string()
+        } else if text.is_empty() {
+            self.tr("Comincio", "Starting").to_string()
         } else {
-            let part = self.shown_part;
-            let num = format!("{}", (part * 100.0 + 0.05).floor() as i32);
-            let end = g.text(Font::Title, 460.0, 0.0, X - 14.0, 660.0, 1.0, alpha(BONE, a), &num);
-            g.text(Font::Title, 150.0, 0.0, end + 18.0, 660.0, 1.0, alpha(ASH, a), "%");
-            let (text, left, stopping) = match &self.job {
-                Some(j) => (j.text.clone(), j.left(), j.stopping()),
-                None => (String::new(), None, false),
-            };
-            let text = lang::script(&self.settings.language, &text);
-            let text = if stopping {
-                self.tr("Mi fermo e salvo il punto raggiunto", "Stopping and saving where we are").to_string()
-            } else if text.is_empty() {
-                self.tr("Comincio", "Starting").to_string()
-            } else {
-                text
-            };
-            let text = g.fit(Font::Bold, 52.0, &text, 1500.0);
-            g.text(Font::Bold, 52.0, 0.0, X, 760.0, 0.0, alpha(BONE, a), &text);
-            let left = match left.filter(|_| !stopping) {
-                Some(s) if s >= 5400 => format!("{} {} {}", self.tr("Circa", "About"), (s + 1800) / 3600, self.tr("ore", "hours")),
-                Some(s) if s >= 90 => format!("{} {} {}", self.tr("Circa", "About"), (s + 30) / 60, self.tr("minuti", "minutes")),
-                Some(_) => self.tr("Circa un minuto", "About a minute").into(),
-                None => self.tr("Tieni la console in carica", "Keep the console plugged in").into(),
-            };
-            g.text(Font::Body, 34.0, 0.0, X, 810.0, 0.0, alpha(ASH, a), &left);
-        }
-        // The bar is one long stroke of paint.
-        let part = if ready { 1.0 } else { self.shown_part };
-        let fade = if ready { 1.0 - ease((self.on_screen - 0.6) / 1.2) } else { a };
-        g.hairline(X, 896.0, 2400.0, alpha(BONE, 0.30 * fade));
-        g.brush(X, 866.0, W - 2.0 * X, 60.0, 8.0, part, alpha([0.62, 0.13, 0.08, 1.0], fade));
-        if !ready {
-            self.hints(g, None, Some(self.tr("Interrompi", "Stop")));
-        }
+            text
+        };
+        let text = g.fit(Font::Bold, 50.0, &text, 1180.0);
+        g.text(Font::Bold, 50.0, 0.0, X + 48.0, 706.0, alpha(BONE, a), &text);
+        let left = match left.filter(|_| !stopping) {
+            Some(s) if s >= 5400 => format!("{} {} {}", self.tr("Circa", "About"), (s + 1800) / 3600, self.tr("ore", "hours")),
+            Some(s) if s >= 90 => format!("{} {} {}", self.tr("Circa", "About"), (s + 30) / 60, self.tr("minuti", "minutes")),
+            Some(_) => self.tr("Circa un minuto", "About a minute").into(),
+            None => self.tr("Tieni la console in carica", "Keep the console plugged in").into(),
+        };
+        g.text(Font::Body, 34.0, 0.0, X + 48.0, 762.0, alpha(ASH, a), &left);
+        self.bar(g, [X + 48.0, 838.0, r[2] - 96.0, 14.0], part, a);
+        self.hints(g, false, None, Some(self.tr("Interrompi", "Stop")));
+    }
+
+    /// Progress; a light runs along it, so that one sees that the work goes on.
+    fn bar(&self, g: &mut Gfx, r: [f32; 4], part: f32, a: f32) {
+        g.plate(r, r[3] / 2.0, alpha(BONE, a * 0.14));
+        let w = (r[2] * part.clamp(0.0, 1.0)).max(r[3]);
+        let full = [r[0], r[1], w, r[3]];
+        g.glow(full, 22.0, alpha(EMBER, a * 0.35));
+        g.plate(full, r[3] / 2.0, alpha(EMBER, a));
+        let run = (self.scene.time * 0.35).fract();
+        let shine = (w * 0.3).min(220.0);
+        g.hairline(r[0] + (w - shine) * run, r[1] + r[3] * 0.4, shine, true, alpha(BONE, a * 0.8 * (run * std::f32::consts::PI).sin()));
+    }
+
+    fn draw_ready(&mut self, g: &mut Gfx) {
+        let a = self.arrive(1);
+        let word = self.tr("PRONTO", "READY");
+        // The sky behind is bright: the word stands on a shadow.
+        g.glow([W / 2.0 - 330.0, 370.0, 660.0, 200.0], 330.0, alpha([0.02, 0.03, 0.04, 1.0], a * 0.85));
+        g.centred(Font::Title, 250.0, 10.0, W / 2.0, 560.0, alpha(BONE, a), word);
+        let lw = 520.0 * ease((self.on_screen - 0.3) / 0.9);
+        g.hairline((W - lw) / 2.0, 620.0, lw, true, alpha(EMBER, a));
+        let items = self.items();
+        let sel = if self.dialog.is_none() { self.sel } else { usize::MAX };
+        self.button(g, 0, sel == 0, [W / 2.0 - 210.0, 700.0, 420.0, 92.0], 62.0, self.arrive(5), &items[0].0);
+        let w = g.width(Font::Bold, 34.0, 0.4, &items[1].0) + 70.0;
+        self.button(g, 1, sel == 1, [(W - w) / 2.0, 826.0, w, 60.0], 34.0, self.arrive(7), &items[1].0);
     }
 
     fn draw_settings(&mut self, g: &mut Gfx) {
@@ -897,34 +1003,42 @@ impl App {
         let lights = if s.lights == "light" { self.tr("Leggere", "Light") } else { self.tr("Piene", "Full") };
         let sound = if self.state.sound { self.tr("Accesi", "On") } else { self.tr("Spenti", "Off") };
         let steam = if self.in_steam { self.tr("Aggiunto", "Added") } else { self.tr("Aggiungi", "Add") };
-        let rows = [
+        let rows: [(&str, String, &str); SETTINGS] = [
             (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game and of these menus.")),
-            (self.tr("Altezza della scena", "Scene height"), s.height.to_string(), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
+            (self.tr("Altezza della scena", "Scene height"), format!("{}p", s.height), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
             (self.tr("Luci e ombre", "Lights and shadows"), lights.to_string(), self.tr("Leggere: meno ombre e riflessi, e il gioco va un po' più veloce.", "Light: fewer shadows and reflections, and the game runs a little faster.")),
-            (self.tr("Limite fps", "Fps limit"), s.fps.to_string(), self.tr("Ancora da collegare: per ora il gioco va più veloce che può.", "Not connected yet: for now the game runs as fast as it can.")),
             (self.tr("Profilo energia", "Power profile"), power.to_string(), self.tr("Vale solo durante il gioco. Alla chiusura torna quello di prima.", "Only while playing. The previous one comes back afterwards.")),
             (self.tr("Suoni del launcher", "Launcher sounds"), sound.to_string(), self.tr("Le corde e la pioggia di questi menu.", "The strings and the rain of these menus.")),
             ("Steam", steam.to_string(), self.tr("Per trovarlo anche in modalità gioco.", "To find it in game mode too.")),
         ];
+        let w = 1060.0;
+        self.panel(g, [X, 240.0, w, 92.0 * SETTINGS as f32 + 36.0], self.arrive(1));
         for (i, (label, value, _)) in rows.iter().enumerate() {
-            self.dial(g, i, 322.0 + i as f32 * 80.0, self.arrive(i + 1), label, value, "", false);
+            self.dial(g, i, 319.0 + i as f32 * 92.0, w, self.arrive(i + 1), label, value);
         }
-        let a = self.arrive(8) * ease(self.on_choice / 0.25);
-        g.text(Font::Body, 34.0, 0.0, X, 880.0, 0.0, alpha(ASH, a), rows[self.sel.min(6)].2);
-        self.hints(g, None, Some(self.tr("Indietro", "Back")));
+        // What the chosen line does, beside the list.
+        let row = &rows[self.sel.min(SETTINGS - 1)];
+        let (x, pw) = (X + w + 30.0, W - 2.0 * X - w - 30.0);
+        self.panel(g, [x, 240.0, pw, 92.0 * SETTINGS as f32 + 36.0], self.arrive(2));
+        let a = self.arrive(3) * ease(self.on_choice / 0.25);
+        g.text(Font::Title, 52.0, 1.0, x + 40.0, 326.0, alpha(BONE, a), &row.0.to_uppercase());
+        g.hairline(x + 40.0, 352.0, 90.0, false, alpha(EMBER, a));
+        for (i, l) in g.wrap(Font::Body, 34.0, row.2, pw - 80.0).iter().enumerate() {
+            g.text(Font::Body, 34.0, 0.0, x + 40.0, 410.0 + i as f32 * 46.0, alpha(ASH, a), l);
+        }
+        self.hints(g, true, None, Some(self.tr("Indietro", "Back")));
     }
 
     fn draw_launch(&mut self, g: &mut Gfx) {
-        self.title(g, 1.0 - ease(self.on_screen / 0.9));
+        self.title(g, 560.0 - 150.0 * ease(self.on_screen / 2.4), 1.0 - 0.25 * ease((self.on_screen - 2.0) / 1.2));
         let Some(j) = &self.job else { return };
         let (text, part) = (j.text.clone(), j.part as f32);
-        let a = ease((self.on_screen - 3.6) / 1.0);
+        let a = ease((self.on_screen - 3.2) / 0.8);
         let text = if text.is_empty() { self.tr("Avvio", "Starting").to_string() } else { lang::script(&self.settings.language, &text) };
-        let w = g.width(Font::Body, 32.0, 0.0, &text);
-        let pulse = 0.65 + 0.35 * (self.on_screen * 1.7).sin();
-        g.text(Font::Body, 32.0, 0.0, (W - w) / 2.0, 900.0, 0.0, alpha(ASH, a * pulse), &text);
+        let pulse = 0.75 + 0.25 * (self.on_screen * 1.7).sin();
+        g.centred(Font::Body, 32.0, 0.3, W / 2.0, 900.0, alpha(BONE, a * pulse * 0.8), &text);
         if part > 0.0 {
-            g.brush(W / 2.0 - 260.0, 926.0, 520.0, 22.0, 8.0, part, alpha(RUST, a));
+            self.bar(g, [W / 2.0 - 260.0, 934.0, 520.0, 6.0], part, a);
         }
     }
 
@@ -932,20 +1046,27 @@ impl App {
         let Some(d) = self.dialog.take() else { return };
         let a = ease(self.dialog_fade);
         self.hits.clear();
-        let lines = g.wrap(Font::Body, 38.0, &d.text, 1300.0);
-        let mut y = (H - 260.0 - lines.len() as f32 * 52.0) / 2.0 + 60.0;
-        let title = d.title.to_uppercase();
-        g.text(Font::Title, 110.0, 2.0, X, y, 1.0, alpha(BONE, a), &title);
-        y += 76.0;
+        let w = 1080.0;
+        let x = (W - w) / 2.0;
+        let titles = g.wrap(Font::Title, 66.0, &d.title.to_uppercase(), w - 120.0);
+        let lines = g.wrap(Font::Body, 36.0, &d.text, w - 120.0);
+        let h = 70.0 + titles.len() as f32 * 70.0 + lines.len() as f32 * 48.0 + 30.0 + 72.0 + 56.0;
+        let top = (H - h) / 2.0 + 16.0 * (1.0 - a);
+        g.glow([x, top, w, h], 90.0, alpha([0.0, 0.0, 0.0, 0.8], a));
+        g.plate([x, top, w, h], 22.0, alpha([0.045, 0.053, 0.062, 0.97], a));
+        g.outline([x, top, w, h], 22.0, alpha(BONE, a * 0.16));
+        let mut y = top + 56.0 + 52.0;
+        for l in &titles {
+            g.text(Font::Title, 66.0, 1.5, x + 60.0, y, alpha(BONE, a), l);
+            y += 70.0;
+        }
+        y -= 12.0;
         for l in &lines {
-            g.text(Font::Body, 38.0, 0.0, X, y, 0.0, alpha(ASH, a), l);
-            y += 52.0;
+            g.text(Font::Body, 36.0, 0.0, x + 60.0, y, alpha(ASH, a), l);
+            y += 48.0;
         }
-        y += 60.0;
-        for (i, (text, _)) in d.options.iter().enumerate() {
-            self.option(g, i, d.sel == i, X, y, 54.0, a, text);
-            y += 78.0;
-        }
+        let items: Vec<String> = d.options.iter().map(|o| o.0.clone()).collect();
+        self.buttons(g, &items, 0, d.sel, [x + 60.0, top + h - 56.0 - 72.0], a);
         self.dialog = Some(d);
     }
 }
@@ -1018,6 +1139,8 @@ fn show(app: &mut App, script: &mut Script, first: Option<Sound>) -> Result<bool
     let mut audio = Audio::new(app.state.sound);
     app.pads.open_all();
     first.into_iter().for_each(|s| audio.play(s));
+    // The official pictures are not ours to give away: each console fetches them for itself, once.
+    let mut art = (!gfx.has_art() && job::available("tlou2-art")).then(|| std::thread::spawn(|| job::once("tlou2-art", "fetch").and_then(|_| job::once("tlou2-steam", "pictures"))));
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -1025,6 +1148,10 @@ fn show(app: &mut App, script: &mut Script, first: Option<Sound>) -> Result<bool
         last = now;
         let (w, h) = window.pixels();
         gfx.resize(w, h);
+        if art.as_ref().is_some_and(|t| t.is_finished()) {
+            art = None;
+            gfx.reload(&app.paths.art)?;
+        }
         let mut inputs = app.pads.poll(Some(&window));
         inputs.extend(script.step(&gfx, &mut app.pads));
         for i in inputs {
@@ -1068,7 +1195,7 @@ fn run() -> Result<(), String> {
     unsafe {
         SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, c"0".as_ptr());
         SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, c"0".as_ptr());
-        SDL_SetAppMetadata(c"TLOU2-ARM".as_ptr(), c"0.1.0".as_ptr(), c"tlou2-arm-launcher".as_ptr());
+        SDL_SetAppMetadata(c"TLOU2-ARM".as_ptr(), concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(), c"tlou2-arm-launcher".as_ptr());
         if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) {
             return Err(platform::error());
         }
