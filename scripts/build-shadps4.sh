@@ -24,6 +24,9 @@ fi
 if ! git -C externals/libpng apply --reverse --check "$REPO_ROOT/patches/0002-libpng-genout-cross-target.patch" 2>/dev/null; then
   git -C externals/libpng apply "$REPO_ROOT/patches/0002-libpng-genout-cross-target.patch"
 fi
+if ! git -C externals/LibAtrac9 apply --reverse --check "$REPO_ROOT/patches/0003-libatrac9-single-precision-and-neon.patch" 2>/dev/null; then
+  git -C externals/LibAtrac9 apply "$REPO_ROOT/patches/0003-libatrac9-single-precision-and-neon.patch"
+fi
 
 COMMON=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache

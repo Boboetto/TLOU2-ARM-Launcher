@@ -1,0 +1,1029 @@
+diff --git a/C/src/band_extension.c b/C/src/band_extension.c
+index 2847053..c47409a 100644
+--- a/C/src/band_extension.c
++++ b/C/src/band_extension.c
+@@ -5,20 +5,20 @@
+ 
+ static void ApplyBandExtensionChannel(Channel* channel);
+ 
+-static void ScaleBexQuantUnits(double* spectra, double* scales, int startUnit, int totalUnits);
+-static void FillHighFrequencies(double* spectra, int groupABin, int groupBBin, int groupCBin, int totalBins);
++static void ScaleBexQuantUnits(float* spectra, float* scales, int startUnit, int totalUnits);
++static void FillHighFrequencies(float* spectra, int groupABin, int groupBBin, int groupCBin, int totalBins);
+ static void AddNoiseToSpectrum(Channel* channel, int index, int count);
+ 
+ static void RngInit(RngCxt* rng, unsigned short seed);
+ static unsigned short RngNext(RngCxt* rng);
+ 
+-static const double BexMode0Bands3[5][32];
+-static const double BexMode0Bands4[5][16];
+-static const double BexMode0Bands5[3][32];
+-static const double BexMode2Scale[64];
+-static const double BexMode3Initial[16];
+-static const double BexMode3Rate[16];
+-static const double BexMode4Multiplier[8];
++static const float BexMode0Bands3[5][32];
++static const float BexMode0Bands4[5][16];
++static const float BexMode0Bands5[3][32];
++static const float BexMode2Scale[64];
++static const float BexMode3Initial[16];
++static const float BexMode3Rate[16];
++static const float BexMode4Multiplier[8];
+ 
+ void ApplyBandExtension(Block* block)
+ {
+@@ -34,8 +34,8 @@ static void ApplyBandExtensionChannel(Channel* channel)
+ {
+ 	const int groupAUnit = channel->Block->QuantizationUnitCount;
+ 	int* scaleFactors = channel->ScaleFactors;
+-	double* spectra = channel->Spectra;
+-	double scales[6];
++	float* spectra = channel->Spectra;
++	float scales[6];
+ 	int* values = channel->BexValues;
+ 
+ 	const BexGroup* bexInfo = &BexGroupInfo[channel->Block->QuantizationUnitCount - 13];
+@@ -53,8 +53,8 @@ static void ApplyBandExtensionChannel(Channel* channel)
+ 
+ 	FillHighFrequencies(spectra, groupABin, groupBBin, groupCBin, totalBins);
+ 
+-	double groupAScale, groupBScale, groupCScale;
+-	double rate, scale, mult;
++	float groupAScale, groupBScale, groupCScale;
++	float rate, scale, mult;
+ 
+ 	switch (channel->BexMode)
+ 	{
+@@ -112,7 +112,7 @@ static void ApplyBandExtensionChannel(Channel* channel)
+ 		}
+ 		return;
+ 	case 3:
+-		rate = pow(2, BexMode3Rate[values[1]]);
++		rate = powf(2, BexMode3Rate[values[1]]);
+ 		scale = BexMode3Initial[values[0]];
+ 		for (int i = groupABin; i < totalBins; i++)
+ 		{
+@@ -122,9 +122,9 @@ static void ApplyBandExtensionChannel(Channel* channel)
+ 		return;
+ 	case 4:
+ 		mult = BexMode4Multiplier[values[0]];
+-		groupAScale = 0.7079468 * mult;
+-		groupBScale = 0.5011902 * mult;
+-		groupCScale = 0.3548279 * mult;
++		groupAScale = 0.7079468f * mult;
++		groupBScale = 0.5011902f * mult;
++		groupCScale = 0.3548279f * mult;
+ 
+ 		for (int i = groupABin; i < groupBBin; i++)
+ 		{
+@@ -143,7 +143,7 @@ static void ApplyBandExtensionChannel(Channel* channel)
+ 	}
+ }
+ 
+-static void ScaleBexQuantUnits(double* spectra, double* scales, int startUnit, int totalUnits)
++static void ScaleBexQuantUnits(float* spectra, float* scales, int startUnit, int totalUnits)
+ {
+ 	for (int i = startUnit; i < totalUnits; i++)
+ 	{
+@@ -154,7 +154,7 @@ static void ScaleBexQuantUnits(double* spectra, double* scales, int startUnit, i
+ 	}
+ }
+ 
+-static void FillHighFrequencies(double* spectra, int groupABin, int groupBBin, int groupCBin, int totalBins)
++static void FillHighFrequencies(float* spectra, int groupABin, int groupBBin, int groupCBin, int totalBins)
+ {
+ 	for (int i = 0; i < groupBBin - groupABin; i++)
+ 	{
+@@ -182,7 +182,7 @@ static void AddNoiseToSpectrum(Channel* channel, int index, int count)
+ 	}
+ 	for (int i = 0; i < count; i++)
+ 	{
+-		channel->Spectra[i + index] = RngNext(&channel->Rng) / 65535.0 * 2.0 - 1.0;
++		channel->Spectra[i + index] = RngNext(&channel->Rng) / 65535.0f * 2.0f - 1.0f;
+ 	}
+ }
+ 
+@@ -269,7 +269,7 @@ const char BexDataLengths[5][6][4] =
+ 	}
+ };
+ 
+-static const double BexMode0Bands3[5][32] =
++static const float BexMode0Bands3[5][32] =
+ {
+ 	{
+ 		0.000000e+0, 1.988220e-1, 2.514343e-1, 2.960510e-1,
+@@ -303,7 +303,7 @@ static const double BexMode0Bands3[5][32] =
+ 	}
+ };
+ 
+-static const double BexMode0Bands4[5][16] =
++static const float BexMode0Bands4[5][16] =
+ {
+ 	{
+ 		0.000000e+0, 2.708740e-1, 3.479614e-1, 3.578186e-1,
+@@ -331,7 +331,7 @@ static const double BexMode0Bands4[5][16] =
+ 	}
+ };
+ 
+-static const double BexMode0Bands5[3][32] =
++static const float BexMode0Bands5[3][32] =
+ {
+ 	{
+ 		0.000000e+0, 7.379150e-2, 1.806335e-1, 2.687073e-1,
+@@ -359,7 +359,7 @@ static const double BexMode0Bands5[3][32] =
+ 	}
+ };
+ 
+-static const double BexMode2Scale[64] =
++static const float BexMode2Scale[64] =
+ {
+ 	4.272461e-4, 1.312256e-3, 2.441406e-3, 3.692627e-3,
+ 	4.913330e-3, 6.134033e-3, 7.507324e-3, 8.972168e-3,
+@@ -379,7 +379,7 @@ static const double BexMode2Scale[64] =
+ 	8.718567e-1, 9.125671e-1, 9.575806e-1, 9.996643e-1
+ };
+ 
+-static const double BexMode3Initial[16] =
++static const float BexMode3Initial[16] =
+ {
+ 	3.491211e-1, 5.371094e-1, 6.782227e-1, 7.910156e-1,
+ 	9.057617e-1, 1.024902e+0, 1.156250e+0, 1.290527e+0,
+@@ -387,7 +387,7 @@ static const double BexMode3Initial[16] =
+ 	2.831543e+0, 3.659180e+0, 5.257813e+0, 8.373047e+0
+ };
+ 
+-static const double BexMode3Rate[16] =
++static const float BexMode3Rate[16] =
+ {
+ 	-2.913818e-1, -2.541504e-1, -1.664429e-1, -1.476440e-1,
+ 	-1.342163e-1, -1.220703e-1, -1.117554e-1, -1.026611e-1,
+@@ -395,7 +395,7 @@ static const double BexMode3Rate[16] =
+ 	-4.492188e-2, -2.447510e-2, +1.831055e-4, +4.174805e-2
+ };
+ 
+-static const double BexMode4Multiplier[8] =
++static const float BexMode4Multiplier[8] =
+ {
+ 	3.610229e-2, 1.260681e-1, 2.227478e-1, 3.338318e-1,
+ 	4.662170e-1, 6.221313e-1, 7.989197e-1, 9.939575e-1
+diff --git a/C/src/bit_reader.c b/C/src/bit_reader.c
+index 0bf63db..ff8f8a7 100644
+--- a/C/src/bit_reader.c
++++ b/C/src/bit_reader.c
+@@ -1,7 +1,7 @@
+ #include "bit_reader.h"
+ #include "utility.h"
+ 
+-static int PeekIntFallback(BitReaderCxt* br, int bitCount);
++static int PeekIntFallback(const BitReaderCxt* br, int bitCount);
+ 
+ void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, int bufferSize)
+ {
+@@ -10,20 +10,6 @@ void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, int bufferSize)
+ 	br->LengthBits = bufferSize * 8;
+ }
+ 
+-int ReadInt(BitReaderCxt* br, const int bits)
+-{
+-	const int value = PeekInt(br, bits);
+-	br->Position += bits;
+-	return value;
+-}
+-
+-int ReadSignedInt(BitReaderCxt* br, const int bits)
+-{
+-	const int value = PeekInt(br, bits);
+-	br->Position += bits;
+-	return SignExtend32(value, bits);
+-}
+-
+ int ReadOffsetBinary(BitReaderCxt* br, const int bits)
+ {
+ 	const int offset = 1 << (bits - 1);
+@@ -32,7 +18,7 @@ int ReadOffsetBinary(BitReaderCxt* br, const int bits)
+ 	return value;
+ }
+ 
+-int PeekInt(BitReaderCxt* br, const int bits)
++int PeekIntAtEnd(const BitReaderCxt* br, const int bits)
+ {
+ 	if (br->Position >= br->LengthBits)
+ 	{
+@@ -93,7 +79,7 @@ void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
+ 	br->Position = position + multiple - position % multiple;
+ }
+ 
+-static int PeekIntFallback(BitReaderCxt* br, int bitCount)
++static int PeekIntFallback(const BitReaderCxt* br, int bitCount)
+ {
+ 	int value = 0;
+ 	int byteIndex = br->Position / 8;
+diff --git a/C/src/bit_reader.h b/C/src/bit_reader.h
+index ab8dac2..582e903 100644
+--- a/C/src/bit_reader.h
++++ b/C/src/bit_reader.h
+@@ -1,16 +1,43 @@
+ #pragma once
+ 
++#include <stdint.h>
++#include <string.h>
++
+ typedef struct {
+ 	const unsigned char * Buffer;
+ 	int Position;
+ 	int LengthBits;
+ } BitReaderCxt;
+ 
+-// Make MSVC compiler happy. Leave const in for value parameters
+-
+ void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, int bufferSize);
+-int PeekInt(BitReaderCxt* br, const int bits);
+-int ReadInt(BitReaderCxt* br, const int bits);
+-int ReadSignedInt(BitReaderCxt* br, const int bits);
++int PeekIntAtEnd(const BitReaderCxt* br, int bits);
+ int ReadOffsetBinary(BitReaderCxt* br, const int bits);
+ void AlignPosition(BitReaderCxt* br, const unsigned int multiple);
++
++static inline int PeekInt(const BitReaderCxt* br, const int bits)
++{
++#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++	const int position = br->Position;
++	if (position + 64 <= br->LengthBits)
++	{
++		uint64_t next;
++		memcpy(&next, br->Buffer + (position >> 3), sizeof(next));
++		next = __builtin_bswap64(next) << (position & 7);
++		return (int)(next >> 1 >> (63 - bits)); // also right for no bits at all
++	}
++#endif
++	return PeekIntAtEnd(br, bits);
++}
++
++static inline int ReadInt(BitReaderCxt* br, const int bits)
++{
++	const int value = PeekInt(br, bits);
++	br->Position += bits;
++	return value;
++}
++
++static inline int ReadSignedInt(BitReaderCxt* br, const int bits)
++{
++	const int shift = 32 - bits;
++	return (int)((unsigned int)ReadInt(br, bits) << shift) >> shift;
++}
+diff --git a/C/src/decinit.c b/C/src/decinit.c
+index 9897f15..51285cc 100644
+--- a/C/src/decinit.c
++++ b/C/src/decinit.c
+@@ -149,14 +149,14 @@ static void InitMdctTables(int frameSizePower)
+ static void GenerateTrigTables(int sizeBits)
+ {
+ 	const int size = 1 << sizeBits;
+-	double* sinTab = SinTables[sizeBits];
+-	double* cosTab = CosTables[sizeBits];
++	float* sinTab = SinTables[sizeBits];
++	float* cosTab = CosTables[sizeBits];
+ 
+ 	for (int i = 0; i < size; i++)
+ 	{
+ 		const double value = M_PI * (4 * i + 1) / (4 * size);
+-		sinTab[i] = sin(value);
+-		cosTab[i] = cos(value);
++		sinTab[i] = (float)sin(value);
++		cosTab[i] = (float)cos(value);
+ 	}
+ }
+ 
+@@ -174,19 +174,19 @@ static void GenerateShuffleTable(int sizeBits)
+ static void GenerateMdctWindow(int frameSizePower)
+ {
+ 	const int frameSize = 1 << frameSizePower;
+-	double* mdct = MdctWindow[frameSizePower - 6];
++	float* mdct = MdctWindow[frameSizePower - 6];
+ 
+ 	for (int i = 0; i < frameSize; i++)
+ 	{
+-		mdct[i] = (sin(((i + 0.5) / frameSize - 0.5) * M_PI) + 1.0) * 0.5;
++		mdct[i] = (float)((sin(((i + 0.5) / frameSize - 0.5) * M_PI) + 1.0) * 0.5);
+ 	}
+ }
+ 
+ static void GenerateImdctWindow(int frameSizePower)
+ {
+ 	const int frameSize = 1 << frameSizePower;
+-	double* imdct = ImdctWindow[frameSizePower - 6];
+-	double* mdct = MdctWindow[frameSizePower - 6];
++	float* imdct = ImdctWindow[frameSizePower - 6];
++	float* mdct = MdctWindow[frameSizePower - 6];
+ 
+ 	for (int i = 0; i < frameSize; i++)
+ 	{
+diff --git a/C/src/decoder.c b/C/src/decoder.c
+index 9589256..35329ba 100644
+--- a/C/src/decoder.c
++++ b/C/src/decoder.c
+@@ -70,89 +70,90 @@ static At9Status DecodeFrame(Frame* frame, BitReaderCxt* br)
+ 	return ERR_SUCCESS;
+ }
+ 
+-void PcmFloatToShort(Frame* frame, short* pcmOut, int nointerleave)
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#define USE_NEON 1
++
++static inline int32x4_t Rounded(const float* from)
++{
++	return vcvtmq_s32_f32(vaddq_f32(vld1q_f32(from), vdupq_n_f32(0.5f)));
++}
++
++static inline int16x8_t Rounded16(const float* from)
++{
++	return vqmovn_high_s32(vqmovn_s32(Rounded(from)), Rounded(from + 4));
++}
++#endif
++
++// step: the distance between two samples of a channel
++static void ChannelToShort(const float* restrict pcm, short* restrict out, int count, int step)
++{
++	int i = 0;
++#ifdef USE_NEON
++	if (step == 1)
++	{
++		for (; i + 8 <= count; i += 8) vst1q_s16(out + i, Rounded16(pcm + i));
++	}
++#endif
++	for (; i < count; i++) out[i * step] = Clamp16(Round(pcm[i]));
++}
++
++static void PcmFloatToShort(Frame* frame, short* pcmOut, int nointerleave)
+ {
+ 	const int channelCount = frame->Config->ChannelCount;
+ 	const int sampleCount = frame->Config->FrameSamples;
+ 	Channel** channels = frame->Channels;
+-	int i = 0;
+ 
+-	if (nointerleave)
++#ifdef USE_NEON
++	if (channelCount == 2 && !nointerleave)
+ 	{
+-		for (int ch = 0; ch < channelCount; ch++)
++		// Frames have 64, 128 or 256 samples.
++		for (int i = 0; i < sampleCount; i += 8)
+ 		{
+-			for (int smpl = 0; smpl < sampleCount; smpl++, i++)
+-			{
+-				pcmOut[i] = Clamp16(Round(channels[ch]->Pcm[smpl]));
+-			}
++			const int16x8x2_t both = { { Rounded16(channels[0]->Pcm + i), Rounded16(channels[1]->Pcm + i) } };
++			vst2q_s16(pcmOut + i * 2, both);
+ 		}
++		return;
+ 	}
+-	else
++#endif
++	for (int ch = 0; ch < channelCount; ch++)
+ 	{
+-		for (int smpl = 0; smpl < sampleCount; smpl++)
+-		{
+-			for (int ch = 0; ch < channelCount; ch++, i++)
+-			{
+-				pcmOut[i] = Clamp16(Round(channels[ch]->Pcm[smpl]));
+-			}
+-		}
++		if (nointerleave) ChannelToShort(channels[ch]->Pcm, pcmOut + ch * sampleCount, sampleCount, 1);
++		else ChannelToShort(channels[ch]->Pcm, pcmOut + ch, sampleCount, channelCount);
+ 	}
+ }
+ 
+-void PcmFloatToS32(Frame* frame, int* pcmOut, int nointerleave)
++static void PcmFloatToS32(Frame* frame, int* pcmOut, int nointerleave)
+ {
+ 	const int channelCount = frame->Config->ChannelCount;
+ 	const int sampleCount = frame->Config->FrameSamples;
+-	Channel** channels = frame->Channels;
+-	int i = 0;
+ 
+-	if (nointerleave)
+-	{
+-		for (int ch = 0; ch < channelCount; ch++)
+-		{
+-			for (int smpl = 0; smpl < sampleCount; smpl++, i++)
+-			{
+-				pcmOut[i] = Round(channels[ch]->Pcm[smpl]);
+-			}
+-		}
+-	}
+-	else
++	for (int ch = 0; ch < channelCount; ch++)
+ 	{
+-		for (int smpl = 0; smpl < sampleCount; smpl++)
+-		{
+-			for (int ch = 0; ch < channelCount; ch++, i++)
+-			{
+-				pcmOut[i] = Round(channels[ch]->Pcm[smpl]);
+-			}
+-		}
++		const float* restrict pcm = frame->Channels[ch]->Pcm;
++		int* restrict out = nointerleave ? pcmOut + ch * sampleCount : pcmOut + ch;
++		const int step = nointerleave ? 1 : channelCount;
++		for (int i = 0; i < sampleCount; i++) out[i * step] = Round(pcm[i]);
+ 	}
+ }
+ 
+-void PcmFloatToF32(Frame* frame, float* pcmOut, int nointerleave)
++static void PcmFloatToF32(Frame* frame, float* pcmOut, int nointerleave)
+ {
+ 	const int channelCount = frame->Config->ChannelCount;
+ 	const int sampleCount = frame->Config->FrameSamples;
+-	Channel** channels = frame->Channels;
+-	int i = 0;
+ 
+-	if (nointerleave)
++	for (int ch = 0; ch < channelCount; ch++)
+ 	{
+-		for (int ch = 0; ch < channelCount; ch++)
++		const float* restrict pcm = frame->Channels[ch]->Pcm;
++		float* restrict out = nointerleave ? pcmOut + ch * sampleCount : pcmOut + ch;
++		const int step = nointerleave ? 1 : channelCount;
++		if (step == 1)
+ 		{
+-			for (int smpl = 0; smpl < sampleCount; smpl++, i++)
+-			{
+-				pcmOut[i] = (float)(channels[ch]->Pcm[smpl] / SHRT_MAX);
+-			}
++			for (int i = 0; i < sampleCount; i++) out[i] = pcm[i] * (1.0f / SHRT_MAX);
+ 		}
+-	}
+-	else
+-	{
+-		for (int smpl = 0; smpl < sampleCount; smpl++)
++		else
+ 		{
+-			for (int ch = 0; ch < channelCount; ch++, i++)
+-			{
+-				pcmOut[i] = (float)(channels[ch]->Pcm[smpl] / SHRT_MAX);
+-			}
++			for (int i = 0; i < sampleCount; i++) out[i * step] = pcm[i] * (1.0f / SHRT_MAX);
+ 		}
+ 	}
+ }
+diff --git a/C/src/huffCodes.c b/C/src/huffCodes.c
+index 64dfea8..b59179d 100644
+--- a/C/src/huffCodes.c
++++ b/C/src/huffCodes.c
+@@ -2,31 +2,6 @@
+ #include "utility.h"
+ #include <stdint.h>
+ 
+-int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned)
+-{
+-	const int code = PeekInt(br, huff->MaxBitSize);
+-	const unsigned char value = huff->Lookup[code];
+-	const int bits = huff->Bits[value];
+-	br->Position += bits;
+-	return isSigned ? SignExtend32(value, huff->ValueBits) : value;
+-}
+-
+-void DecodeHuffmanValues(int* spectrum, int index, int bandCount, const HuffmanCodebook* huff, const int* values)
+-{
+-	const int valueCount = bandCount >> huff->ValueCountPower;
+-	const int mask = (1 << huff->ValueBits) - 1;
+-
+-	for (int i = 0; i < valueCount; i++)
+-	{
+-		int value = values[i];
+-		for (int j = 0; j < huff->ValueCount; j++)
+-		{
+-			spectrum[index++] = SignExtend32(value & mask, huff->ValueBits);
+-			value >>= huff->ValueBits;
+-		}
+-	}
+-}
+-
+ void InitHuffmanCodebook(const HuffmanCodebook* codebook)
+ {
+ 	const int huffLength = codebook->Length;
+diff --git a/C/src/huffCodes.h b/C/src/huffCodes.h
+index 18f19ef..b8df43b 100644
+--- a/C/src/huffCodes.h
++++ b/C/src/huffCodes.h
+@@ -15,8 +15,15 @@ typedef struct
+ 	const int MaxBitSize;
+ } HuffmanCodebook;
+ 
+-int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned);
+-void DecodeHuffmanValues(int* spectrum, int index, int bandCount, const HuffmanCodebook* huff, const int* values);
++static inline int ReadHuffmanValue(const HuffmanCodebook* huff, BitReaderCxt* br, int isSigned)
++{
++	const int code = PeekInt(br, huff->MaxBitSize);
++	const int value = huff->Lookup[code];
++	br->Position += huff->Bits[value];
++	const int shift = 32 - huff->ValueBits;
++	return isSigned ? (int)((unsigned int)value << shift) >> shift : value;
++}
++
+ void InitHuffmanCodebook(const HuffmanCodebook* codebook);
+ 
+ extern HuffmanCodebook HuffmanScaleFactorsUnsigned[7];
+diff --git a/C/src/imdct.c b/C/src/imdct.c
+index 10bef24..579efb3 100644
+--- a/C/src/imdct.c
++++ b/C/src/imdct.c
+@@ -1,15 +1,145 @@
+ #include "imdct.h"
+ #include "tables.h"
+ 
+-static void Dct4(Mdct* mdct, double* input, double* output);
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#define USE_NEON 1
++#endif
+ 
+-void RunImdct(Mdct* mdct, double* input, double* output)
++static void Dct4(const Mdct* mdct, const float* input, float* output);
++
++#ifdef USE_NEON
++
++static inline float32x4_t Reversed(float32x4_t v)
++{
++	v = vrev64q_f32(v);
++	return vextq_f32(v, v, 2);
++}
++
++// (a, b) turned: re = a * cos + b * sin, im = a * sin - b * cos
++static inline float32x4x2_t Turned(float32x4_t a, float32x4_t b, float32x4_t sin, float32x4_t cos)
++{
++	float32x4x2_t r;
++	r.val[0] = vfmaq_f32(vmulq_f32(a, cos), b, sin);
++	r.val[1] = vfmsq_f32(vmulq_f32(a, sin), b, cos);
++	return r;
++}
++
++void RunImdct(Mdct* mdct, const float* input, float* output)
+ {
+ 	const int size = 1 << mdct->Bits;
+ 	const int half = size / 2;
+-	double dctOut[MAX_FRAME_SAMPLES];
+-	const double* window = ImdctWindow[mdct->Bits - 6];
+-	double* previous = mdct->ImdctPrevious;
++	float dct[MAX_FRAME_SAMPLES];
++	const float* window = ImdctWindow[mdct->Bits - 6];
++	float* previous = mdct->ImdctPrevious;
++
++	Dct4(mdct, input, dct);
++
++	for (int i = 0; i < half; i += 4)
++	{
++		const float32x4_t firstBefore = vld1q_f32(previous + i);
++		const float32x4_t secondBefore = vld1q_f32(previous + i + half);
++		const float32x4_t low = vld1q_f32(dct + i);
++		const float32x4_t high = vld1q_f32(dct + i + half);
++		const float32x4_t lowBack = Reversed(vld1q_f32(dct + half - 4 - i));
++		const float32x4_t highBack = Reversed(vld1q_f32(dct + size - 4 - i));
++		vst1q_f32(output + i, vfmaq_f32(firstBefore, vld1q_f32(window + i), high));
++		vst1q_f32(output + i + half, vnegq_f32(vfmaq_f32(secondBefore, vld1q_f32(window + i + half), highBack)));
++		vst1q_f32(previous + i, vnegq_f32(vmulq_f32(Reversed(vld1q_f32(window + size - 4 - i)), lowBack)));
++		vst1q_f32(previous + i + half, vmulq_f32(Reversed(vld1q_f32(window + half - 4 - i)), low));
++	}
++}
++
++static void Dct4(const Mdct* mdct, const float* input, float* output)
++{
++	const int bits = mdct->Bits;
++	const int size = 1 << bits;
++	const int half = size / 2;
++	const int* shuffle = ShuffleTables[bits];
++	const float* sinTable = SinTables[bits];
++	const float* cosTable = CosTables[bits];
++	float temp[MAX_FRAME_SAMPLES];
++
++	for (int i = 0; i < half; i += 4)
++	{
++		const float32x4_t a = vld2q_f32(input + i * 2).val[0];
++		const float32x4_t b = Reversed(vld2q_f32(input + size - 8 - i * 2).val[1]);
++		vst2q_f32(temp + i * 2, Turned(a, b, vld1q_f32(sinTable + i), vld1q_f32(cosTable + i)));
++	}
++
++	// Blocks of 8 and more pairs
++	const int stages = bits - 1;
++	for (int stage = 0; stage < stages - 2; stage++)
++	{
++		const int pairs = 1 << (stages - stage - 1); // in one half of a block
++		sinTable = SinTables[stages - stage - 1];
++		cosTable = CosTables[stages - stage - 1];
++
++		for (float* front = temp; front < temp + size; front += pairs * 4)
++		{
++			float* back = front + pairs * 2;
++			for (int i = 0; i < pairs; i += 4)
++			{
++				const float32x4x2_t f = vld2q_f32(front + i * 2);
++				const float32x4x2_t k = vld2q_f32(back + i * 2);
++				float32x4x2_t sum;
++				sum.val[0] = vaddq_f32(f.val[0], k.val[0]);
++				sum.val[1] = vaddq_f32(f.val[1], k.val[1]);
++				vst2q_f32(front + i * 2, sum);
++				vst2q_f32(back + i * 2, Turned(vsubq_f32(f.val[0], k.val[0]), vsubq_f32(f.val[1], k.val[1]),
++					vld1q_f32(sinTable + i), vld1q_f32(cosTable + i)));
++			}
++		}
++	}
++
++	// The last two at once: blocks of 4 pairs, then of 2
++	const float32x4_t sin2 = vcombine_f32(vld1_f32(SinTables[1]), vld1_f32(SinTables[1]));
++	const float32x4_t cos2 = vcombine_f32(vld1_f32(CosTables[1]), vld1_f32(CosTables[1]));
++	const float32x4_t sin1 = vdupq_n_f32(SinTables[0][0]);
++	const float32x4_t cos1 = vdupq_n_f32(CosTables[0][0]);
++	for (int i = 0; i < size; i += 16)
++	{
++		const float32x4x2_t p = vld2q_f32(temp + i);
++		const float32x4x2_t q = vld2q_f32(temp + i + 8);
++		const float32x4_t frontRe = vcombine_f32(vget_low_f32(p.val[0]), vget_low_f32(q.val[0]));
++		const float32x4_t frontIm = vcombine_f32(vget_low_f32(p.val[1]), vget_low_f32(q.val[1]));
++		const float32x4_t backRe = vcombine_f32(vget_high_f32(p.val[0]), vget_high_f32(q.val[0]));
++		const float32x4_t backIm = vcombine_f32(vget_high_f32(p.val[1]), vget_high_f32(q.val[1]));
++		const float32x4_t sumRe = vaddq_f32(frontRe, backRe);
++		const float32x4_t sumIm = vaddq_f32(frontIm, backIm);
++		const float32x4x2_t turned = Turned(vsubq_f32(frontRe, backRe), vsubq_f32(frontIm, backIm), sin2, cos2);
++		// sum: pairs 0 1 of both blocks, turned: pairs 2 3 of both
++		const float32x4_t evenRe = vuzp1q_f32(sumRe, turned.val[0]);
++		const float32x4_t oddRe = vuzp2q_f32(sumRe, turned.val[0]);
++		const float32x4_t evenIm = vuzp1q_f32(sumIm, turned.val[1]);
++		const float32x4_t oddIm = vuzp2q_f32(sumIm, turned.val[1]);
++		const float32x4_t lastRe = vaddq_f32(evenRe, oddRe);
++		const float32x4_t lastIm = vaddq_f32(evenIm, oddIm);
++		const float32x4x2_t last = Turned(vsubq_f32(evenRe, oddRe), vsubq_f32(evenIm, oddIm), sin1, cos1);
++		// lanes now: block 1 pairs 0-1, block 2 pairs 0-1, block 1 pairs 2-3, block 2 pairs 2-3
++		const float32x4_t s = vzip1q_f32(lastRe, lastIm), t = vzip1q_f32(last.val[0], last.val[1]);
++		const float32x4_t u = vzip2q_f32(lastRe, lastIm), v = vzip2q_f32(last.val[0], last.val[1]);
++		vst1q_f32(temp + i, vcombine_f32(vget_low_f32(s), vget_low_f32(t)));
++		vst1q_f32(temp + i + 4, vcombine_f32(vget_low_f32(u), vget_low_f32(v)));
++		vst1q_f32(temp + i + 8, vcombine_f32(vget_high_f32(s), vget_high_f32(t)));
++		vst1q_f32(temp + i + 12, vcombine_f32(vget_high_f32(u), vget_high_f32(v)));
++	}
++
++	for (int i = 0; i < size; i++)
++	{
++		output[i] = temp[shuffle[i]];
++	}
++}
++
++#else
++
++void RunImdct(Mdct* mdct, const float* input, float* output)
++{
++	const int size = 1 << mdct->Bits;
++	const int half = size / 2;
++	float dctOut[MAX_FRAME_SAMPLES];
++	const float* window = ImdctWindow[mdct->Bits - 6];
++	float* previous = mdct->ImdctPrevious;
+ 
+ 	Dct4(mdct, input, dctOut);
+ 
+@@ -22,14 +152,14 @@ void RunImdct(Mdct* mdct, double* input, double* output)
+ 	}
+ }
+ 
+-static void Dct4(Mdct* mdct, double* input, double* output)
++static void Dct4(const Mdct* mdct, const float* input, float* output)
+ {
+ 	int MdctBits = mdct->Bits;
+ 	int MdctSize = 1 << MdctBits;
+ 	const int* shuffleTable = ShuffleTables[MdctBits];
+-	const double* sinTable = SinTables[MdctBits];
+-	const double* cosTable = CosTables[MdctBits];
+-	double dctTemp[MAX_FRAME_SAMPLES];
++	const float* sinTable = SinTables[MdctBits];
++	const float* cosTable = CosTables[MdctBits];
++	float dctTemp[MAX_FRAME_SAMPLES];
+ 
+ 	int size = MdctSize;
+ 	int lastIndex = size - 1;
+@@ -38,10 +168,10 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 	for (int i = 0; i < halfSize; i++)
+ 	{
+ 		int i2 = i * 2;
+-		double a = input[i2];
+-		double b = input[lastIndex - i2];
+-		double sin = sinTable[i];
+-		double cos = cosTable[i];
++		float a = input[i2];
++		float b = input[lastIndex - i2];
++		float sin = sinTable[i];
++		float cos = cosTable[i];
+ 		dctTemp[i2] = a * cos + b * sin;
+ 		dctTemp[i2 + 1] = a * sin - b * cos;
+ 	}
+@@ -63,10 +193,10 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 			{
+ 				int frontPos = (block * blockSize + i) * 2;
+ 				int backPos = frontPos + blockSize;
+-				double a = dctTemp[frontPos] - dctTemp[backPos];
+-				double b = dctTemp[frontPos + 1] - dctTemp[backPos + 1];
+-				double sin = sinTable[i];
+-				double cos = cosTable[i];
++				float a = dctTemp[frontPos] - dctTemp[backPos];
++				float b = dctTemp[frontPos + 1] - dctTemp[backPos + 1];
++				float sin = sinTable[i];
++				float cos = cosTable[i];
+ 				dctTemp[frontPos] += dctTemp[backPos];
+ 				dctTemp[frontPos + 1] += dctTemp[backPos + 1];
+ 				dctTemp[backPos] = a * cos + b * sin;
+@@ -79,4 +209,6 @@ static void Dct4(Mdct* mdct, double* input, double* output)
+ 	{
+ 		output[i] = dctTemp[shuffleTable[i]];
+ 	}
+-}
+\ No newline at end of file
++}
++
++#endif
+diff --git a/C/src/imdct.h b/C/src/imdct.h
+index c34ea69..d2a2ea3 100644
+--- a/C/src/imdct.h
++++ b/C/src/imdct.h
+@@ -2,4 +2,4 @@
+ 
+ #include "structures.h"
+ 
+-void RunImdct(Mdct* mdct, double* input, double* output);
++void RunImdct(Mdct* mdct, const float* input, float* output);
+diff --git a/C/src/quantization.c b/C/src/quantization.c
+index 0775dce..8acf35c 100644
+--- a/C/src/quantization.c
++++ b/C/src/quantization.c
+@@ -23,14 +23,23 @@ static void DequantizeQuantUnit(Channel* channel, int band)
+ {
+ 	const int subBandIndex = QuantUnitToCoeffIndex[band];
+ 	const int subBandCount = QuantUnitToCoeffCount[band];
+-	const double stepSize = QuantizerStepSize[channel->Precisions[band]];
+-	const double stepSizeFine = QuantizerFineStepSize[channel->PrecisionsFine[band]];
++	const float stepSize = QuantizerStepSize[channel->Precisions[band]];
++	const float stepSizeFine = QuantizerFineStepSize[channel->PrecisionsFine[band]];
++	const int* restrict coarse = channel->QuantizedSpectra + subBandIndex;
++	const int* restrict fine = channel->QuantizedSpectraFine + subBandIndex;
++	float* restrict spectra = channel->Spectra + subBandIndex;
+ 
++	if (channel->PrecisionsFine[band] <= 0)
++	{
++		for (int sb = 0; sb < subBandCount; sb++)
++		{
++			spectra[sb] = coarse[sb] * stepSize;
++		}
++		return;
++	}
+ 	for (int sb = 0; sb < subBandCount; sb++)
+ 	{
+-		const double coarse = channel->QuantizedSpectra[subBandIndex + sb] * stepSize;
+-		const double fine = channel->QuantizedSpectraFine[subBandIndex + sb] * stepSizeFine;
+-		channel->Spectra[subBandIndex + sb] = coarse + fine;
++		spectra[sb] = coarse[sb] * stepSize + fine[sb] * stepSizeFine;
+ 	}
+ }
+ 
+@@ -45,13 +54,15 @@ void ScaleSpectrumBlock(Block* block)
+ static void ScaleSpectrumChannel(Channel* channel)
+ {
+ 	 const int quantUnitCount = channel->Block->QuantizationUnitCount;
+-	 double* spectra = channel->Spectra;
++	 float* restrict spectra = channel->Spectra;
+ 
+ 	 for (int i = 0; i < quantUnitCount; i++)
+ 	 {
+-		 for (int sb = QuantUnitToCoeffIndex[i]; sb < QuantUnitToCoeffIndex[i + 1]; sb++)
++		 const float scale = SpectrumScale[channel->ScaleFactors[i]];
++		 const int end = QuantUnitToCoeffIndex[i + 1];
++		 for (int sb = QuantUnitToCoeffIndex[i]; sb < end; sb++)
+ 		 {
+-			 spectra[sb] *= SpectrumScale[channel->ScaleFactors[i]];
++			 spectra[sb] *= scale;
+ 		 }
+ 	 }
+  }
+\ No newline at end of file
+diff --git a/C/src/structures.h b/C/src/structures.h
+index 67363cf..a195a9a 100644
+--- a/C/src/structures.h
++++ b/C/src/structures.h
+@@ -53,11 +53,7 @@ typedef struct {
+ typedef struct {
+ 	int Bits;
+ 	int Size;
+-	double Scale;
+-	double ImdctPrevious[MAX_FRAME_SAMPLES];
+-	double* Window;
+-	double* SinTable;
+-	double* CosTable;
++	float ImdctPrevious[MAX_FRAME_SAMPLES];
+ } Mdct;
+ 
+ typedef struct {
+@@ -68,8 +64,8 @@ typedef struct {
+ 
+ 	Mdct Mdct;
+ 
+-	double Pcm[MAX_FRAME_SAMPLES];
+-	double Spectra[MAX_FRAME_SAMPLES];
++	float Pcm[MAX_FRAME_SAMPLES];
++	float Spectra[MAX_FRAME_SAMPLES];
+ 
+ 	int CodedQuantUnits;
+ 	int ScaleFactorCodingMode;
+diff --git a/C/src/tables.c b/C/src/tables.c
+index 0becfa9..518ce88 100644
+--- a/C/src/tables.c
++++ b/C/src/tables.c
+@@ -1,9 +1,9 @@
+ #include "tables.h"
+ 
+-double MdctWindow[3][256];
+-double ImdctWindow[3][256];
+-double SinTables[9][256];
+-double CosTables[9][256];
++float MdctWindow[3][256];
++float ImdctWindow[3][256];
++float SinTables[9][256];
++float CosTables[9][256];
+ int ShuffleTables[9][256];
+ 
+ const ChannelConfig ChannelConfigs[6] =
+@@ -72,7 +72,7 @@ const unsigned char ScaleFactorWeights[8][32] = {
+ 	11, 12, 12, 12, 12, 13, 13, 15, 15, 15 }
+ };
+ 
+-const double SpectrumScale[32] =
++const float SpectrumScale[32] =
+ {
+ 	3.0517578125e-5, 6.1035156250e-5, 1.2207031250e-4, 2.4414062500e-4,
+ 	4.8828125000e-4, 9.7656250000e-4, 1.9531250000e-3, 3.9062500000e-3,
+@@ -84,13 +84,13 @@ const double SpectrumScale[32] =
+ 	8.1920000000e+3, 1.6384000000e+4, 3.2768000000e+4, 6.5536000000e+4
+ };
+ 
+-const double QuantizerInverseStepSize[16] =
++const float QuantizerInverseStepSize[16] =
+ {
+ 	0.5, 1.5, 3.5, 7.5, 15.5, 31.5, 63.5, 127.5,
+ 	255.5, 511.5, 1023.5, 2047.5, 4095.5, 8191.5, 16383.5, 32767.5
+ };
+ 
+-const double QuantizerStepSize[16] =
++const float QuantizerStepSize[16] =
+ {
+ 	2.0000000000000000e+0, 6.6666666666666663e-1, 2.8571428571428570e-1, 1.3333333333333333e-1,
+ 	6.4516129032258063e-2, 3.1746031746031744e-2, 1.5748031496062992e-2, 7.8431372549019607e-3,
+@@ -98,7 +98,7 @@ const double QuantizerStepSize[16] =
+ 	2.4417043096081065e-4, 1.2207776353537203e-4, 6.1037018951994385e-5, 3.0518043793392844e-5
+ };
+ 
+-const double QuantizerFineStepSize[16] =
++const float QuantizerFineStepSize[16] =
+ {
+ 	3.0518043793392844e-05, 1.0172681264464281e-05, 4.3597205419132631e-06, 2.0345362528928561e-06,
+ 	9.8445302559331759e-07, 4.8441339354591809e-07, 2.4029955742829012e-07, 1.1967860311134448e-07,
+diff --git a/C/src/tables.h b/C/src/tables.h
+index 6ba72a4..f3f3aa0 100644
+--- a/C/src/tables.h
++++ b/C/src/tables.h
+@@ -14,13 +14,13 @@ extern const int QuantUnitToCoeffIndex[31];
+ extern const unsigned char QuantUnitToCodebookIndex[30];
+ extern const int SampleRates[16];
+ extern const unsigned char ScaleFactorWeights[8][32];
+-extern const double SpectrumScale[32];
+-extern const double QuantizerInverseStepSize[16];
+-extern const double QuantizerStepSize[16];
+-extern const double QuantizerFineStepSize[16];
++extern const float SpectrumScale[32];
++extern const float QuantizerInverseStepSize[16];
++extern const float QuantizerStepSize[16];
++extern const float QuantizerFineStepSize[16];
+ 
+-extern double MdctWindow[3][256];
+-extern double ImdctWindow[3][256];
+-extern double SinTables[9][256];
+-extern double CosTables[9][256];
++extern float MdctWindow[3][256];
++extern float ImdctWindow[3][256];
++extern float SinTables[9][256];
++extern float CosTables[9][256];
+ extern int ShuffleTables[9][256];
+diff --git a/C/src/unpack.c b/C/src/unpack.c
+index 8b66e49..c118609 100644
+--- a/C/src/unpack.c
++++ b/C/src/unpack.c
+@@ -355,7 +355,8 @@ static void CalculateSpectrumCodebookIndex(Channel* channel)
+ 
+ static At9Status ReadSpectra(Channel* channel, BitReaderCxt* br)
+ {
+-	int values[16];
++	BitReaderCxt reader = *br; // a copy that no store can reach
++	int* spectra = channel->QuantizedSpectra;
+ 	memset(channel->QuantizedSpectra, 0, sizeof(channel->QuantizedSpectra));
+ 	const int maxHuffPrecision = MaxHuffPrecision[channel->Config->HighSampleRate];
+ 
+@@ -367,22 +368,28 @@ static At9Status ReadSpectra(Channel* channel, BitReaderCxt* br)
+ 		{
+ 			const HuffmanCodebook* huff = &HuffmanSpectrum[channel->CodebookSet[i]][precision][QuantUnitToCodebookIndex[i]];
+ 			const int groupCount = subbandCount >> huff->ValueCountPower;
++			const int valueBits = huff->ValueBits;
++			const int valueCount = huff->ValueCount;
+ 			for (int j = 0; j < groupCount; j++)
+ 			{
+-				values[j] = ReadHuffmanValue(huff, br, FALSE);
++				// The first of the values lies in the lowest bits.
++				unsigned int group = (unsigned int)ReadHuffmanValue(huff, &reader, FALSE);
++				for (int k = 0; k < valueCount; k++)
++				{
++					*spectra++ = (int)(group << (32 - valueBits)) >> (32 - valueBits);
++					group >>= valueBits;
++				}
+ 			}
+-
+-			DecodeHuffmanValues(channel->QuantizedSpectra, QuantUnitToCoeffIndex[i], subbandCount, huff, values);
+ 		}
+ 		else
+ 		{
+-			const int subbandIndex = QuantUnitToCoeffIndex[i];
+-			for (int j = subbandIndex; j < QuantUnitToCoeffIndex[i + 1]; j++)
++			for (int j = 0; j < subbandCount; j++)
+ 			{
+-				channel->QuantizedSpectra[j] = ReadSignedInt(br, precision);
++				*spectra++ = ReadSignedInt(&reader, precision);
+ 			}
+ 		}
+ 	}
++	br->Position = reader.Position;
+ 
+ 	return ERR_SUCCESS;
+ }
+@@ -390,6 +397,7 @@ static At9Status ReadSpectra(Channel* channel, BitReaderCxt* br)
+ static At9Status ReadSpectraFine(Channel* channel, BitReaderCxt* br)
+ {
+ 	memset(channel->QuantizedSpectraFine, 0, sizeof(channel->QuantizedSpectraFine));
++	BitReaderCxt reader = *br;
+ 
+ 	for (int i = 0; i < channel->CodedQuantUnits; i++)
+ 	{
+@@ -401,10 +409,11 @@ static At9Status ReadSpectraFine(Channel* channel, BitReaderCxt* br)
+ 
+ 			for (int j = startSubband; j < endSubband; j++)
+ 			{
+-				channel->QuantizedSpectraFine[j] = ReadSignedInt(br, overflowBits);
++				channel->QuantizedSpectraFine[j] = ReadSignedInt(&reader, overflowBits);
+ 			}
+ 		}
+ 	}
++	br->Position = reader.Position;
+ 	return ERR_SUCCESS;
+ }
+ 
+diff --git a/C/src/utility.c b/C/src/utility.c
+index 54b9e2a..c7c07ed 100644
+--- a/C/src/utility.c
++++ b/C/src/utility.c
+@@ -1,5 +1,4 @@
+ #include "utility.h"
+-#include <limits.h>
+ 
+ int Max(int a, int b) { return a > b ? a : b; }
+ int Min(int a, int b) { return a > b ? b : a; }
+@@ -19,18 +18,3 @@ int SignExtend32(int value, int bits)
+ 	const int shift = 8 * sizeof(int) - bits;
+ 	return (value << shift) >> shift;
+ }
+-
+-short Clamp16(int value)
+-{
+-	if (value > SHRT_MAX)
+-		return SHRT_MAX;
+-	if (value < SHRT_MIN)
+-		return SHRT_MIN;
+-	return (short)value;
+-}
+-
+-int Round(double x)
+-{
+-	x += 0.5;
+-	return (int)x - (x < (int)x);
+-}
+diff --git a/C/src/utility.h b/C/src/utility.h
+index 82aeabb..8db8041 100644
+--- a/C/src/utility.h
++++ b/C/src/utility.h
+@@ -11,5 +11,14 @@ int Max(int a, int b);
+ int Min(int a, int b);
+ unsigned int BitReverse32(unsigned int value, int bitCount);
+ int SignExtend32(int value, int bits);
+-short Clamp16(int value);
+-int Round(double x);
++
++static inline short Clamp16(int value)
++{
++	return (short)(value > 32767 ? 32767 : value < -32768 ? -32768 : value);
++}
++
++static inline int Round(float x)
++{
++	x += 0.5f;
++	return (int)x - (x < (float)(int)x);
++}

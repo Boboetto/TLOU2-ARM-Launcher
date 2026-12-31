@@ -170,6 +170,7 @@ proc_mem() {
     }' /proc/$pid/fdinfo/* 2>/dev/null
 }
 low=0; t0=$SECONDS; reason=""
+set +eu # a reading that fails must never end the guard while the game runs
 # There while somebody plays in a run that began as a test: it must not be ended by a time limit then.
 USER_PLAYS="${XDG_RUNTIME_DIR:-/tmp}/tlou2-user-plays"; rm -f "$USER_PLAYS"
 while kill -0 $LAUNCH 2>/dev/null; do
@@ -184,11 +185,16 @@ while kill -0 $LAUNCH 2>/dev/null; do
   if [ $crit = 1 ]; then reason="low memory (${F} MiB free, ${A} available, $(files_mb) of files)"; break; fi
   A=$(avail); F=$(free_mb); SW=$(free -m | awk '/Swap/{print $3}')
   SC=$(systemctl --user show -p MemoryCurrent --value "$UNIT.scope" 2>/dev/null); [[ "$SC" =~ ^[0-9]+$ ]] || SC=0
-  echo "$(date +%T) avail=$A free=$F files=$(files_mb) swap=$SW scope=$((SC / 1048576))M $(proc_mem)" >>"$MEMLOG"
-  # Getting tight: idle memory of the game itself goes to compressed swap in small steps, before the kernel has to hurry.
-  if [ "$A" -lt "${SQUEEZE_BELOW_MB:-900}" ] && ! kill -0 "${squeezing:-}" 2>/dev/null; then
+  PM="$(proc_mem || true)"; ANON="${PM#*anon=}"; ANON="${ANON%%M*}"; [[ "$ANON" =~ ^[0-9]+$ ]] || ANON=0
+  echo "$(date +%T) avail=$A free=$F files=$(files_mb) swap=$SW scope=$((SC / 1048576))M $PM" >>"$MEMLOG"
+  # Getting tight: idle memory of the game itself goes to compressed swap in small steps, before the kernel has to
+  # hurry. Earlier and in larger steps while much of it is still there: a level that loads takes 600 MB in 4 s.
+  step=0
+  if [ "$A" -lt "${SQUEEZE_BELOW_MB:-900}" ]; then step=64
+  elif [ "$A" -lt "${SQUEEZE_EARLY_MB:-1900}" ] && [ "$ANON" -gt 800 ]; then step=128; fi
+  if [ $step -gt 0 ] && ! kill -0 "${squeezing:-}" 2>/dev/null; then
     scope="$(systemctl --user show -p ControlGroup --value "$UNIT.scope" 2>/dev/null)"
-    [ -n "$scope" ] && { squeeze "/sys/fs/cgroup$scope" "${SQUEEZE_MB:-64}" & squeezing=$!; } || true
+    [ -n "$scope" ] && { squeeze "/sys/fs/cgroup$scope" $step & squeezing=$!; } || true
   fi
   if [ "$F" -lt $(($(least_free "$A") + 100)) ]; then low=$((low+1)); else low=0; fi
   if [ $low -ge 2 ]; then reason="low memory (${F} MiB free, ${A} available)"; break; fi

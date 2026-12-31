@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..793d26eb 100644
+index bb5e1418..48060345 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
@@ -17,15 +17,7 @@ index bb5e1418..793d26eb 100644
  add_subdirectory(externals)
  include_directories(src)
  
-@@ -301,6 +309,7 @@ set(AJM_LIB src/core/libraries/ajm/ajm.cpp
-             src/core/libraries/ajm/ajm_aac.h
-             src/core/libraries/ajm/ajm_at9.cpp
-             src/core/libraries/ajm/ajm_at9.h
-+            src/core/libraries/ajm/at9_imdct.c
-             src/core/libraries/ajm/ajm_batch.cpp
-             src/core/libraries/ajm/ajm_batch.h
-             src/core/libraries/ajm/ajm_context.cpp
-@@ -896,6 +905,7 @@ set(COMMON src/common/logging/classes.cpp
+@@ -896,6 +904,7 @@ set(COMMON src/common/logging/classes.cpp
             src/common/serdes.h
             src/common/sha1.h
             src/common/sx_lock.cpp
@@ -33,7 +25,7 @@ index bb5e1418..793d26eb 100644
             src/common/sx_lock.h
             src/common/signal_context.h
             src/common/signal_context.cpp
-@@ -904,7 +914,10 @@ set(COMMON src/common/logging/classes.cpp
+@@ -904,7 +913,10 @@ set(COMMON src/common/logging/classes.cpp
             src/common/small_vector.h
             src/common/slot_vector.cpp
             src/common/slot_vector.h
@@ -44,7 +36,7 @@ index bb5e1418..793d26eb 100644
             src/common/spin_lock.h
             src/common/stb.cpp
             src/common/stb.h
-@@ -1060,6 +1073,8 @@ set(CORE src/core/aerolib/stubs.cpp
+@@ -1060,6 +1072,8 @@ set(CORE src/core/aerolib/stubs.cpp
           ${COMPANION_LIBS}
           ${DEV_TOOLS}
           src/core/kernel/address_space.cpp
@@ -53,7 +45,7 @@ index bb5e1418..793d26eb 100644
           src/core/kernel/address_space.h
           src/core/kernel/blockpool.cpp
           src/core/kernel/blockpool.h
-@@ -1115,8 +1130,24 @@ if (ARCHITECTURE STREQUAL "x86_64")
+@@ -1115,8 +1129,24 @@ if (ARCHITECTURE STREQUAL "x86_64")
               ${FIBER_LIB})
  endif()
  
@@ -78,7 +70,7 @@ index bb5e1418..793d26eb 100644
                        src/shader_recompiler/recompiler.h
                        src/shader_recompiler/resource.h
                        src/shader_recompiler/info.h
-@@ -1125,6 +1156,14 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1125,6 +1155,14 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/specialization.h
                        src/shader_recompiler/backend/bindings.h
                        src/shader_recompiler/backend/spirv/emit_spirv.cpp
@@ -93,7 +85,7 @@ index bb5e1418..793d26eb 100644
                        src/shader_recompiler/backend/spirv/emit_spirv.h
                        src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
-@@ -1142,6 +1181,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1142,6 +1180,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/backend/spirv/emit_spirv_ordered_count.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
@@ -102,7 +94,7 @@ index bb5e1418..793d26eb 100644
                        src/shader_recompiler/backend/spirv/emit_spirv_select.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_shared_memory.cpp
                        src/shader_recompiler/backend/spirv/emit_spirv_special.cpp
-@@ -1188,6 +1229,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1188,6 +1228,7 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
                        src/shader_recompiler/ir/passes/lower_wave64_pass.cpp
                        src/shader_recompiler/ir/passes/phi_simplification_pass.cpp
                        src/shader_recompiler/ir/passes/readlane_elimination_pass.cpp
@@ -110,7 +102,7 @@ index bb5e1418..793d26eb 100644
                        src/shader_recompiler/ir/passes/resource_discover_pass.cpp
                        src/shader_recompiler/ir/passes/resource_pass.h
                        src/shader_recompiler/ir/passes/resource_patching_pass.cpp
-@@ -1236,6 +1278,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
+@@ -1236,6 +1277,11 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
  )
  
  set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
@@ -122,7 +114,7 @@ index bb5e1418..793d26eb 100644
                 src/video_core/amdgpu/liverpool.cpp
                 src/video_core/amdgpu/liverpool.h
                 src/video_core/amdgpu/pixel_format.cpp
-@@ -1269,6 +1316,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1269,6 +1315,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
@@ -133,7 +125,7 @@ index bb5e1418..793d26eb 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-@@ -1276,6 +1327,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1276,6 +1326,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_instance.h
                 src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_cache.h
@@ -142,7 +134,7 @@ index bb5e1418..793d26eb 100644
                 src/video_core/renderer_vulkan/vk_pipeline_common.cpp
                 src/video_core/renderer_vulkan/vk_pipeline_common.h
                 src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -1286,11 +1339,27 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1286,11 +1338,27 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_presenter.h
                 src/video_core/renderer_vulkan/vk_rasterizer.cpp
                 src/video_core/renderer_vulkan/vk_rasterizer.h
@@ -170,7 +162,7 @@ index bb5e1418..793d26eb 100644
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_semaphore.cpp
                 src/video_core/renderer_vulkan/vk_semaphore.h
-@@ -1302,6 +1371,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1302,6 +1370,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
                 src/video_core/renderer_vulkan/vk_swapchain.cpp
                 src/video_core/renderer_vulkan/vk_swapchain.h
@@ -179,7 +171,7 @@ index bb5e1418..793d26eb 100644
                 src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
                 src/video_core/renderer_vulkan/host_passes/fsr_pass.h
                 src/video_core/renderer_vulkan/host_passes/pp_pass.cpp
-@@ -1413,6 +1484,13 @@ endif()
+@@ -1413,6 +1483,13 @@ endif()
  
  if(NOT ENABLE_TESTS)
  
@@ -193,7 +185,7 @@ index bb5e1418..793d26eb 100644
  add_executable(shadps4
      ${AUDIO_CORE}
      ${IMGUI}
-@@ -1438,6 +1516,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
+@@ -1438,6 +1515,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
  target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
  target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
  target_link_libraries(shadps4 PRIVATE libprotobuf)
@@ -208,7 +200,7 @@ index bb5e1418..793d26eb 100644
  target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
  target_link_libraries(shadps4 PRIVATE zstd::libzstd)
  target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
-@@ -1557,6 +1643,27 @@ if (NOT MSVC)
+@@ -1557,6 +1642,27 @@ if (NOT MSVC)
      target_compile_options(shadps4 PRIVATE -Wno-invalid-offsetof)
  endif()
  
@@ -236,7 +228,7 @@ index bb5e1418..793d26eb 100644
  add_compile_definitions(BOOST_ASIO_STANDALONE)
  
  target_include_directories(shadps4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-@@ -1610,3 +1717,14 @@ else()
+@@ -1610,3 +1716,14 @@ else()
      enable_testing()
      add_subdirectory(tests)
  endif()
@@ -251,6 +243,20 @@ index bb5e1418..793d26eb 100644
 +       src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp)
 +  set_property(SOURCE ${LINE_TABLE_FILES} APPEND PROPERTY COMPILE_OPTIONS "-gline-tables-only")
 +endif()
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index cbe9219f..d9c14e21 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -45,6 +45,9 @@ endif()
+ file(GLOB LIBATRAC9_SOURCES LibAtrac9/C/src/*.c)
+ add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES})
+ target_include_directories(LibAtrac9 INTERFACE LibAtrac9/C/src)
++if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
++    target_compile_options(LibAtrac9 PRIVATE -O3 -ffp-contract=fast)
++endif()
+ 
+ # zlib
+ if (NOT TARGET ZLIB::ZLIB)
 diff --git a/src/common/assert.cpp b/src/common/assert.cpp
 index a2b941a8..faccb8b6 100644
 --- a/src/common/assert.cpp
@@ -3931,178 +3937,88 @@ index dfddf4dc..715229a4 100644
      const auto unmap_all = [&] {
          SelfUnloadImage(*image_params.memory, std::exchange(image_params.image_base, 0),
                          image_params.mapsize);
-diff --git a/src/core/libraries/ajm/at9_imdct.c b/src/core/libraries/ajm/at9_imdct.c
-new file mode 100644
-index 00000000..16ecdb30
---- /dev/null
-+++ b/src/core/libraries/ajm/at9_imdct.c
-@@ -0,0 +1,166 @@
-+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
-+// SPDX-License-Identifier: GPL-2.0-or-later
+diff --git a/src/core/libraries/ajm/ajm_at9.cpp b/src/core/libraries/ajm/ajm_at9.cpp
+index 2ab62742..70c8aaa3 100644
+--- a/src/core/libraries/ajm/ajm_at9.cpp
++++ b/src/core/libraries/ajm/ajm_at9.cpp
+@@ -1,6 +1,11 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
 +
-+// The transform of the ATRAC9 decoder in single precision and four values at a time. LibAtrac9's
-+// own goes through doubles one by one, and took nearly half of the time of the sound's thread.
-+// The linker prefers this definition to that of the library, which stays as it is.
-+
-+#if defined(__aarch64__)
-+
-+#include <arm_neon.h>
-+#include <stdatomic.h>
-+
-+#include "imdct.h"
-+#include "tables.h"
-+
-+#define MAX_BITS 8
-+
-+typedef struct {
-+    float sin[1 << MAX_BITS];
-+    float cos[1 << MAX_BITS];
-+} Trig;
-+
-+static _Alignas(16) Trig trigs[MAX_BITS + 1];
-+static _Alignas(16) float windows[3][1 << MAX_BITS];
-+/// Where the transform leaves each value: the real parts first, then the imaginary ones.
-+static unsigned short places[MAX_BITS + 1][1 << MAX_BITS];
-+static atomic_int is_ready[MAX_BITS + 1];
-+
-+/// Several threads may do this at once, they write the same.
-+static void Prepare(int bits) {
-+    for (int size = 0; size <= bits; ++size) {
-+        for (int i = 0; i < 1 << size; ++i) {
-+            trigs[size].sin[i] = (float)SinTables[size][i];
-+            trigs[size].cos[i] = (float)CosTables[size][i];
-+        }
-+    }
-+    const int half = 1 << (bits - 1);
-+    for (int i = 0; i < 1 << bits; ++i) {
-+        windows[bits - 6][i] = (float)ImdctWindow[bits - 6][i];
-+        const int place = ShuffleTables[bits][i];
-+        places[bits][i] = (unsigned short)(place / 2 + (place & 1) * half);
-+    }
-+    atomic_store_explicit(&is_ready[bits], 1, memory_order_release);
+ #include "ajm_result.h"
+ #include "common/assert.h"
+ #include "core/libraries/ajm/ajm_at9.h"
+@@ -54,6 +59,34 @@ struct RIFFHeader {
+ };
+ static_assert(sizeof(RIFFHeader) == 12);
+ 
++/// SHADPS4_SOUND_DUMP=<file> (test of the decoder): every frame that is decoded, up to 64 MiB, with its
++/// configuration and the number of its stream.
++static std::FILE* SoundDump() {
++    static std::FILE* const file = [] {
++        const char* path = std::getenv("SHADPS4_SOUND_DUMP");
++        return path ? std::fopen(path, "wb") : nullptr;
++    }();
++    return file;
 +}
 +
-+static inline float32x4_t Reverse(float32x4_t v) {
-+    v = vrev64q_f32(v);
-+    return vextq_f32(v, v, 2);
++static u32 NextDumpId() {
++    static std::atomic<u32> next{};
++    return next++;
 +}
 +
-+static inline float32x4_t Narrow(float64x2_t low, float64x2_t high) {
-+    return vcvt_high_f32_f64(vcvt_f32_f64(low), high);
++static void DumpFrame(const u8* config, u32 id, std::span<const u8> data) {
++    static std::mutex mutex;
++    static u64 written = 0;
++    std::scoped_lock lock{mutex};
++    const u32 head[2] = {id, static_cast<u32>(data.size())};
++    if ((written += data.size()) > 64ull << 20) {
++        return;
++    }
++    std::fwrite(config, 1, ORBIS_AT9_CONFIG_DATA_SIZE, SoundDump());
++    std::fwrite(head, 1, sizeof(head), SoundDump());
++    std::fwrite(data.data(), 1, data.size(), SoundDump());
 +}
 +
-+static inline void Butterfly(float32x4_t* re, float32x4_t* im, float32x4_t* back_re,
-+                             float32x4_t* back_im, float32x4_t sin, float32x4_t cos) {
-+    const float32x4_t a = vsubq_f32(*re, *back_re);
-+    const float32x4_t b = vsubq_f32(*im, *back_im);
-+    *re = vaddq_f32(*re, *back_re);
-+    *im = vaddq_f32(*im, *back_im);
-+    *back_re = vfmaq_f32(vmulq_f32(b, sin), a, cos);
-+    *back_im = vfmsq_f32(vmulq_f32(a, sin), b, cos);
-+}
-+
-+static void Dct4(int bits, const double* input, float* output) {
-+    _Alignas(16) float temp[1 << MAX_BITS];
-+    const int size = 1 << bits;
-+    const int half = size / 2;
-+    float* const re = temp;
-+    float* const im = temp + half;
-+
-+    for (int i = 0; i < half; i += 4) {
-+        const float64x2x2_t a0 = vld2q_f64(input + i * 2);
-+        const float64x2x2_t a1 = vld2q_f64(input + i * 2 + 4);
-+        // Every other value from the end: size - 1, size - 3, ...
-+        const float64x2x2_t b0 = vld2q_f64(input + size - i * 2 - 4);
-+        const float64x2x2_t b1 = vld2q_f64(input + size - i * 2 - 8);
-+        const float32x4_t a = Narrow(a0.val[0], a1.val[0]);
-+        const float32x4_t b = Reverse(Narrow(b1.val[1], b0.val[1]));
-+        const float32x4_t sin = vld1q_f32(trigs[bits].sin + i);
-+        const float32x4_t cos = vld1q_f32(trigs[bits].cos + i);
-+        vst1q_f32(re + i, vfmaq_f32(vmulq_f32(b, sin), a, cos));
-+        vst1q_f32(im + i, vfmsq_f32(vmulq_f32(a, sin), b, cos));
+ AjmAt9Decoder::AjmAt9Decoder(AjmFormatEncoding format, AjmAt9CodecFlags flags, u32)
+     : m_format(format), m_flags(flags), m_handle(Atrac9GetHandle()) {}
+ 
+@@ -69,6 +102,7 @@ void AjmAt9Decoder::Reset() {
+ 
+     m_num_frames = 0;
+     m_superframe_bytes_remain = m_codec_info.superframeSize;
++    m_dump_id = SoundDump() ? NextDumpId() : 0;
+ }
+ 
+ void AjmAt9Decoder::Initialize(const void* buffer, u32 buffer_size) {
+@@ -184,6 +218,10 @@ DecoderResult AjmAt9Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
+ 
+     int ret = 0;
+     int bytes_used = 0;
++    if (SoundDump()) {
++        DumpFrame(m_config_data, m_dump_id,
++                  in_buf.first(std::min<size_t>(in_buf.size(), m_superframe_bytes_remain)));
 +    }
-+
-+    for (int step_bits = bits - 2; step_bits >= 2; --step_bits) {
-+        const int step = 1 << step_bits;
-+        const Trig* const trig = &trigs[step_bits];
-+        for (int block = 0; block < half; block += step * 2) {
-+            for (int i = 0; i < step; i += 4) {
-+                float* const fr = re + block + i;
-+                float* const fi = im + block + i;
-+                float32x4_t r0 = vld1q_f32(fr), i0 = vld1q_f32(fi);
-+                float32x4_t r1 = vld1q_f32(fr + step), i1 = vld1q_f32(fi + step);
-+                Butterfly(&r0, &i0, &r1, &i1, vld1q_f32(trig->sin + i), vld1q_f32(trig->cos + i));
-+                vst1q_f32(fr, r0);
-+                vst1q_f32(fi, i0);
-+                vst1q_f32(fr + step, r1);
-+                vst1q_f32(fi + step, i1);
-+            }
-+        }
-+    }
-+
-+    // The last two steps, 2 and 1 values wide, within eight values.
-+    const float32x4_t sin2 = vcombine_f32(vld1_f32(trigs[1].sin), vld1_f32(trigs[1].sin));
-+    const float32x4_t cos2 = vcombine_f32(vld1_f32(trigs[1].cos), vld1_f32(trigs[1].cos));
-+    const float32x4_t sin1 = vdupq_n_f32(trigs[0].sin[0]);
-+    const float32x4_t cos1 = vdupq_n_f32(trigs[0].cos[0]);
-+#define PAIRS(op, x, y) vreinterpretq_f32_f64(op(vreinterpretq_f64_f32(x), vreinterpretq_f64_f32(y)))
-+    for (int i = 0; i < half; i += 8) {
-+        const float32x4_t ra = vld1q_f32(re + i), rb = vld1q_f32(re + i + 4);
-+        const float32x4_t ia = vld1q_f32(im + i), ib = vld1q_f32(im + i + 4);
-+        float32x4_t r0 = PAIRS(vzip1q_f64, ra, rb), r1 = PAIRS(vzip2q_f64, ra, rb);
-+        float32x4_t i0 = PAIRS(vzip1q_f64, ia, ib), i1 = PAIRS(vzip2q_f64, ia, ib);
-+        Butterfly(&r0, &i0, &r1, &i1, sin2, cos2);
-+        // Now r0 = 0 1 4 5 and r1 = 2 3 6 7
-+        float32x4_t rf = vtrn1q_f32(r0, r1), rs = vtrn2q_f32(r0, r1); // 0 2 4 6 and 1 3 5 7
-+        float32x4_t jf = vtrn1q_f32(i0, i1), js = vtrn2q_f32(i0, i1);
-+        Butterfly(&rf, &jf, &rs, &js, sin1, cos1);
-+        vst1q_f32(re + i, vzip1q_f32(rf, rs));
-+        vst1q_f32(re + i + 4, vzip2q_f32(rf, rs));
-+        vst1q_f32(im + i, vzip1q_f32(jf, js));
-+        vst1q_f32(im + i + 4, vzip2q_f32(jf, js));
-+    }
-+#undef PAIRS
-+
-+    const unsigned short* const place = places[bits];
-+    for (int i = 0; i < size; ++i) {
-+        output[i] = temp[place[i]];
-+    }
-+}
-+
-+void RunImdct(Mdct* mdct, double* input, double* output) {
-+    _Alignas(16) float dct[1 << MAX_BITS];
-+    const int bits = mdct->Bits;
-+    const int size = 1 << bits;
-+    const int half = size / 2;
-+    if (!atomic_load_explicit(&is_ready[bits], memory_order_acquire)) {
-+        Prepare(bits);
-+    }
-+    const float* const window = windows[bits - 6];
-+    // Nobody else reads it, and all bits zero mean the same in both sizes.
-+    float* const previous = (float*)mdct->ImdctPrevious;
-+
-+    Dct4(bits, input, dct);
-+
-+    for (int i = 0; i < half; i += 4) {
-+        const float32x4_t first = vld1q_f32(dct + i);
-+        const float32x4_t second = vld1q_f32(dct + i + half);
-+        const float32x4_t first_back = Reverse(vld1q_f32(dct + half - i - 4));
-+        const float32x4_t second_back = Reverse(vld1q_f32(dct + size - i - 4));
-+        const float32x4_t out0 = vfmaq_f32(vld1q_f32(previous + i), vld1q_f32(window + i), second);
-+        const float32x4_t out1 = vnegq_f32(vfmaq_f32(vld1q_f32(previous + i + half),
-+                                                     vld1q_f32(window + i + half), second_back));
-+        vst1q_f64(output + i, vcvt_f64_f32(vget_low_f32(out0)));
-+        vst1q_f64(output + i + 2, vcvt_high_f64_f32(out0));
-+        vst1q_f64(output + i + half, vcvt_f64_f32(vget_low_f32(out1)));
-+        vst1q_f64(output + i + half + 2, vcvt_high_f64_f32(out1));
-+        vst1q_f32(previous + i,
-+                  vnegq_f32(vmulq_f32(Reverse(vld1q_f32(window + size - i - 4)), first_back)));
-+        vst1q_f32(previous + i + half,
-+                  vmulq_f32(Reverse(vld1q_f32(window + half - i - 4)), first));
-+    }
-+}
-+
-+#endif
+     switch (m_format) {
+     case AjmFormatEncoding::S16:
+         ret = Atrac9Decode(m_handle, in_buf.data(), static_cast<int>(in_buf.size()),
+diff --git a/src/core/libraries/ajm/ajm_at9.h b/src/core/libraries/ajm/ajm_at9.h
+index 372f67a3..425106d7 100644
+--- a/src/core/libraries/ajm/ajm_at9.h
++++ b/src/core/libraries/ajm/ajm_at9.h
+@@ -57,6 +57,7 @@ private:
+ 
+     bool m_is_initialized{};
+     void* m_handle{};
++    u32 m_dump_id{}; ///< see SHADPS4_SOUND_DUMP
+     u8 m_config_data[ORBIS_AT9_CONFIG_DATA_SIZE]{};
+     u32 m_superframe_bytes_remain{};
+     u32 m_num_frames{};
 diff --git a/src/core/libraries/audio/audioout.cpp b/src/core/libraries/audio/audioout.cpp
 index 3777d78d..afcf958d 100644
 --- a/src/core/libraries/audio/audioout.cpp
