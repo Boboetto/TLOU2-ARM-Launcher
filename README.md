@@ -148,7 +148,7 @@ up. Before, it went on without it and lost that time for good (411 gaps in one t
 
 ### Shaders of the game on the CPU
 
-A few shaders of the game (cloth, hair) are single groups that keep a mobile GPU almost idle. They can
+A few shaders of the game (cloth, hair, ropes) are single groups that keep a mobile GPU almost idle. They can
 run on the CPU: `tools/dev/gcn/gdis.py` and `gcn2cpp.py` turn the machine code of your own copy
 (`SHADPS4_DUMP_GCN=<folder>`) into C++ for `src/video_core/cpu_shaders/generated/`. That code belongs
 to the game and is not part of this repository; without it everything stays on the GPU.
@@ -159,6 +159,13 @@ turns loops inside out that every lane leaves at its own time. `snap` runs calls
 `SHADPS4_CPU_SNAPSHOT=<folder>` outside of the game and compares them with the GPU's results: 1.7 to 2.7
 times as fast as one function per operation. The emulator uses the CPU for them only while the GPU has no
 time left; otherwise their calls and the signals behind them are held back and recorded together.
+
+### One call of a shader again and again
+
+`SHADPS4_CPU_SHADERS=check SHADPS4_CPU_CHECK_ONLY=<hash>` compares every call of one shader on the CPU and the GPU.
+With the saved call, `tools/dev/replay/` repeats just that one on the GPU, in a second and without the game, with other
+constants or changed SPIR-V. That is how the ropes in the open part of Seattle were found: the translator let the lanes
+of a loop that serves them one value at a time skip the instruction that counts who is left.
 
 ### Memory
 

@@ -444,6 +444,14 @@ def translate(a, size, op, rest):
         note('carry', d=vreg(ops[0]), src=[lanes_of(ops[2]), lanes_of(ops[3])], to=sreg(ops[1]), base=base)
         return set64(sreg(ops[1]), f'OpCarry(w, {vreg(ops[0])}, {vsrc(ops[2])}, {vsrc(ops[3])}, '
                      f'[](u32 x, u32 y) {{ return {e}; }}, [](u32 x, u32 y) {{ return {c}; }})')
+    if base == 'v_addc_u32':
+        ops = ops if len(ops) == 5 else [ops[0], 'vcc'] + ops[1:]
+        note('other', reads=[x for x in (lanes_of(ops[2])[0], lanes_of(ops[3])[0]) if x is not None], writes=[vreg(ops[0])])
+        return set64(sreg(ops[1]), f'AddCarry(w, {vreg(ops[0])}, {vsrc(ops[2])}, {vsrc(ops[3])}, {s64(ops[4])})')
+    if base == 'v_mad_u64_u32':
+        assert ops[4] == '0', ops[4]
+        note('other', reads=[x for x in (lanes_of(ops[2])[0], lanes_of(ops[3])[0]) if x is not None], writes=[vreg(ops[0]), vreg(ops[0]) + 1])
+        return set64(sreg(ops[1]), f'MulWide(w, {vreg(ops[0])}, {vsrc(ops[2])}, {vsrc(ops[3])})')
     if base == 'v_movreld_b32':
         note('to_indexed', d=vreg(ops[0]), src=[lanes_of(ops[1])])
         return f'Op1(w, ({vreg(ops[0])} + w.s[M0]) & 127, {vsrc(ops[1])}, [](u32 x) {{ return x; }});'

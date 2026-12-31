@@ -116,7 +116,7 @@ def disassemble(data):
                     ('VOP1', OPS['VOP1'].get(n - 384)) if n >= 384 else ('VOP3', OPS['VOP3'].get(n))
                 if op is None:
                     raise KeyError(f'VOP3 {n}')
-                b3 = op in ('v_add_i32', 'v_sub_i32', 'v_subrev_i32', 'v_addc_u32', 'v_subb_u32', 'v_subbrev_u32')
+                b3 = op in ('v_add_i32', 'v_sub_i32', 'v_subrev_i32', 'v_addc_u32', 'v_subb_u32', 'v_subbrev_u32', 'v_mad_u64_u32')
                 ab, neg = 0 if b3 else w >> 8 & 7, x >> 29
                 def s(k, two=False):
                     t = operand(x >> (9 * k) & 511, 2 if two else 1, lit)
@@ -128,7 +128,7 @@ def disassemble(data):
                 elif op == 'v_cndmask_b32':
                     t = f'{op} {d}, {s(0)}, {s(1)}, {s(2, True)}'
                 elif b3:
-                    t = f'{op} {d}, {sname(w >> 8 & 127, 2)}, {s(0)}, {s(1)}' + (f', {s(2, True)}' if op[5] == 'c' or 'subb' in op else '')
+                    t = f'{op} {d}, {sname(w >> 8 & 127, 2)}, {s(0)}, {s(1)}' + (f', {s(2, True)}' if op[5] == 'c' or 'subb' in op or 'mad' in op else '')
                 elif op in ('v_readlane_b32', 'v_readfirstlane_b32'):
                     t = f'{op} {sname(w & 255)}, {s(0)}' + (f', {s(1)}' if 'lane_b32' == op[-8:] and op == 'v_readlane_b32' else '')
                 elif kind == 'VOP1':
