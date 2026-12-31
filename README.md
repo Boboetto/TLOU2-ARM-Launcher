@@ -138,6 +138,8 @@ cores' time went into waiting.
 `tools/dev/liveab.py` compares two of them in turns in the same picture: two runs of the game differ more than most
 changes do. `SHADPS4_TIMELINE=<file>` writes a timeline of the last seconds when that file appears, and
 `SHADPS4_TRANSLATE_ALL=<programs>` translates a list of shader programs without the game.
+`SHADPS4_FILM_PIPE=<named pipe>` gives every frame of the game, at the size it was drawn, to whoever reads the pipe, with
+the clock time of each in `<pipe>.times`: a film shows the real speed, and the encoder of the chip costs the game little.
 
 ### Sound without gaps
 

@@ -33628,7 +33628,7 @@ index b8f5f9f1..acd94519 100644
      SetObjectName(device, handle, debug_name);
  }
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index 0a9b41fe..0a70f455 100644
+index 0a9b41fe..65d8a8af 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
 @@ -1,11 +1,14 @@
@@ -33655,12 +33655,13 @@ index 0a9b41fe..0a70f455 100644
  #include "video_core/buffer_cache/buffer.h"
  #include "video_core/renderdoc.h"
  #include "video_core/renderer_vulkan/vk_platform.h"
-@@ -30,18 +35,25 @@
+@@ -30,18 +35,28 @@
  #include <cctype>
  #include <chrono>
  #include <cmath>
 +#include <condition_variable>
  #include <csetjmp>
++#include <csignal>
  #include <cstring>
  #include <ctime>
 +#include <deque>
@@ -33676,12 +33677,14 @@ index 0a9b41fe..0a70f455 100644
 +#include <thread>
  #include <vector>
 +#ifdef __linux__
++#include <fcntl.h>
 +#include <sys/resource.h>
++#include <unistd.h>
 +#endif
  #include <imgui.h>
  #include <stb_image_write.h>
  #include <vk_mem_alloc.h>
-@@ -152,6 +164,36 @@ struct ScreenshotReadback {
+@@ -152,6 +167,36 @@ struct ScreenshotReadback {
            width{width_}, height{height_}, format{format_}, hdr_encoded{hdr_encoded_} {}
  };
  
@@ -33718,7 +33721,7 @@ index 0a9b41fe..0a70f455 100644
  static std::string SanitizeFilenameComponent(std::string value) {
      for (char& c : value) {
          const unsigned char uc = static_cast<unsigned char>(c);
-@@ -407,19 +449,22 @@ static bool WritePng(const std::filesystem::path& path, const std::span<const u8
+@@ -407,19 +452,22 @@ static bool WritePng(const std::filesystem::path& path, const std::span<const u8
          const auto* f = static_cast<Common::FS::IOFile*>(context);
          f->WriteRaw<u8>(data, size);
      };
@@ -33749,7 +33752,7 @@ index 0a9b41fe..0a70f455 100644
      const auto& primary_path = readback.paths.front();
      if (!WritePng(primary_path, rgba, readback.width, readback.height)) {
          LOG_ERROR(Render_Vulkan, "Failed saving screenshot to {}", primary_path.string());
-@@ -456,6 +501,48 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
+@@ -456,6 +504,48 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
      }
  }
  
@@ -33798,7 +33801,7 @@ index 0a9b41fe..0a70f455 100644
  Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
      : window{window_}, liverpool{liverpool_},
        instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
-@@ -480,6 +567,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+@@ -480,6 +570,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
  
      fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
      fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
@@ -33809,7 +33812,7 @@ index 0a9b41fe..0a70f455 100644
      fsr_settings.rcas_attenuation =
          static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
  
-@@ -530,8 +621,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+@@ -530,8 +624,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
      }
  
      const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -33819,7 +33822,7 @@ index 0a9b41fe..0a70f455 100644
          .imageType = vk::ImageType::e2D,
          .format = format,
          .extent = {width, height, 1},
-@@ -657,12 +748,299 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
+@@ -657,12 +751,366 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
      return {};
  }
  
@@ -34033,6 +34036,73 @@ index 0a9b41fe..0a70f455 100644
 +    before = std::move(picture);
 +}
 +
++/// SHADPS4_FILM_PIPE=<named pipe>: while somebody reads the pipe, every frame of the game goes into it
++/// as it is in memory (4 bytes a pixel, before it is enlarged). <pipe>.info says width, height and
++/// format, <pipe>.times gets the clock time of each frame in milliseconds.
++class FilmPipe {
++public:
++    static FilmPipe* Get() {
++        static const char* const path = std::getenv("SHADPS4_FILM_PIPE");
++        static FilmPipe pipe{path ? path : ""};
++        return path ? &pipe : nullptr;
++    }
++
++    /// Never waits: the renderer asks before every frame.
++    bool HasReader() {
++        const auto now = std::chrono::steady_clock::now();
++        if (fd < 0 && now >= next_try) {
++            next_try = now + std::chrono::milliseconds{250};
++            // Fails without a reader.
++            const int opened = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
++            if (opened >= 0) {
++                std::signal(SIGPIPE, SIG_IGN);
++                ::fcntl(opened, F_SETFL, 0);
++                ::fcntl(opened, F_SETPIPE_SZ, 1 << 20);
++                fd = opened;
++            }
++        }
++        return fd >= 0;
++    }
++
++    void Describe(u32 width, u32 height, vk::Format format) {
++        std::string text = fmt::format("{} {} {}\n", width, height, vk::to_string(format));
++        if (text != described) {
++            described = std::move(text);
++            std::ofstream{path + ".info"} << described;
++        }
++    }
++
++    /// Only the picture thread writes.
++    void Write(const ScreenshotReadback& picture) {
++        const u64 size = u64{picture.width} * picture.height * 4;
++        if (fd < 0 || picture.buffer.mapped_data.size() < size) {
++            return;
++        }
++        const auto now = std::chrono::system_clock::now().time_since_epoch();
++        for (u64 done = 0; done < size;) {
++            const auto n = ::write(fd, picture.buffer.mapped_data.data() + done, size - done);
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) { // The reader has gone
++                ::close(fd.exchange(-1));
++                return;
++            }
++            done += u64(n);
++        }
++        std::ofstream{path + ".times", std::ios::app}
++            << std::chrono::duration_cast<std::chrono::milliseconds>(now).count() << '\n';
++    }
++
++private:
++    explicit FilmPipe(std::string path_) : path{std::move(path_)} {}
++
++    std::string path;
++    std::string described;
++    std::chrono::steady_clock::time_point next_try{};
++    std::atomic<int> fd{-1};
++};
++
  Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                 VAddr cpu_address) {
      auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
@@ -34120,7 +34190,7 @@ index 0a9b41fe..0a70f455 100644
      Frame* frame = GetRenderFrame();
  
      const auto frame_subresources = vk::ImageSubresourceRange{
-@@ -693,25 +1071,68 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -693,25 +1141,73 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
  
      VideoCore::ImageViewInfo view_info{};
      view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
@@ -34172,7 +34242,12 @@ index 0a9b41fe..0a70f455 100644
  
      // Capture the guest output before any host-side scaling (FSR/PP) is applied.
 -    if (capture_game_only_count > 0) {
-+    if (capture_game_only_count > 0 || LightWatch() > 0) {
++    FilmPipe* const film = FilmPipe::Get();
++    if (film) {
++        film->Describe(image_size.width, image_size.height, shot_format);
++    }
++    const bool is_filmed = film && film->HasReader();
++    if (capture_game_only_count > 0 || LightWatch() > 0 || is_filmed) {
          const bool hdr_encoded =
              attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
 -        auto& readback = pending_screenshot.emplace(
@@ -34195,7 +34270,7 @@ index 0a9b41fe..0a70f455 100644
          const vk::BufferImageCopy copy_region = {
              .bufferOffset = 0,
              .bufferRowLength = 0,
-@@ -736,20 +1157,35 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -736,20 +1232,38 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
  
      image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                   fsr_settings, frame->is_hdr);
@@ -34220,11 +34295,14 @@ index 0a9b41fe..0a70f455 100644
 -            [deferred_screenshot = std::move(pending_screenshot)]() {
 -                SavePendingScreenshot(deferred_screenshot.value());
 +            [readback = ShareReadback(std::move(pending_screenshot.value())),
-+             frame_id = watched_frame]() mutable {
++             frame_id = watched_frame, is_filmed]() mutable {
 +                if (LightWatch() > 0 && VideoCore::PassLog::Folder()) {
 +                    WatchLight(readback, frame_id); // saves the log of this very frame
 +                }
-+                RunOnPictureThread([readback = std::move(readback), frame_id] {
++                RunOnPictureThread([readback = std::move(readback), frame_id, is_filmed] {
++                    if (is_filmed) {
++                        FilmPipe::Get()->Write(*readback);
++                    }
 +                    if (LightWatch() > 0 && !VideoCore::PassLog::Folder()) {
 +                        WatchLight(readback, frame_id);
 +                    }
@@ -34233,7 +34311,7 @@ index 0a9b41fe..0a70f455 100644
              });
      }
  
-@@ -835,6 +1271,18 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+@@ -835,6 +1349,18 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
  }
  
  void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
@@ -34252,7 +34330,7 @@ index 0a9b41fe..0a70f455 100644
      // Free the frame for reuse
      const auto free_frame = [&] {
          if (!is_reusing_frame) {
-@@ -1055,8 +1503,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+@@ -1055,8 +1581,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
  
      // Flush vulkan commands.
      if (pending_screenshot) {
@@ -34264,7 +34342,7 @@ index 0a9b41fe..0a70f455 100644
          });
      }
  
-@@ -1084,6 +1533,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+@@ -1084,6 +1611,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
  Frame* Presenter::GetRenderFrame() {
      // Wait for free presentation frames
      Frame* frame;
@@ -34275,7 +34353,7 @@ index 0a9b41fe..0a70f455 100644
      {
          std::unique_lock lock{free_mutex};
          free_cv.wait(lock, [this] { return !free_queue.empty(); });
-@@ -1102,6 +1555,9 @@ Frame* Presenter::GetRenderFrame() {
+@@ -1102,6 +1633,9 @@ Frame* Presenter::GetRenderFrame() {
          return result;
      };
  
@@ -34300,7 +34378,7 @@ index 946e5222..3f192a1f 100644
          image.usage.vo_surface = 1u;
          return image;
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..92226efa 100644
+index 1c8a5123..1d48739e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,29 +1,410 @@
