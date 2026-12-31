@@ -90,6 +90,9 @@ envs=(
   SHADPS4_GAME_HEIGHT="$height"
   # films and movements follow real time also after a hitch; background models a little lighter
   SHADPS4_MIN_FPS=3 SHADPS4_LOD_SCALE=1.5
+  # the shadow of the sun is drawn in 1024x1024 instead of 1536 or 2048: 4 to 12 % less work for the GPU
+  # in green places, hardly visible
+  SHADPS4_SUN_SHADOW=1024
   # one line every few seconds with speed and load, for session-report.py
   SHADPS4_FRAME_STATS=1
   # a paired keyboard in a bag once pressed keys in the menu; SHADPS4_IGNORE_KEYBOARD=0 lets keyboards play

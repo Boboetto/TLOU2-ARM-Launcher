@@ -111,6 +111,10 @@ A GPU that waits is lost time; these three took Ellie's room from 19.7 to 22 fps
 ### Shaders changed when they are loaded
 
 The shader cache keeps the plain translation; these changes are made when a shader goes to the driver:
+- `SHADPS4_SUN_SHADOW=<pixels>`: side of the shadow map of the sun (the game draws 1536 to 2048;
+  `tlou2-play` sets 1024).
+- `SHADPS4_EXPANDED_HTILE=0` switches off: a fill of depth metadata that says "all of the depth is
+  in memory" does not clear the depth (the sun shone through a roof for single frames).
 - `SHADPS4_LIGHT_REACH=0` switches off: pixel shaders that walk through all lights of the view test the
   reach of eight lights at a time first and visit only those that are left.
 - `SHADPS4_SIMPLE_CLAMPS=0` switches off: the median of a value and two constants becomes one clamp.
