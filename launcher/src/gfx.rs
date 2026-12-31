@@ -564,14 +564,20 @@ impl Gfx {
         self.verts.clear();
     }
 
+    /// The picture as it is, RGBA from the bottom up.
+    pub fn frame(&self) -> Vec<u8> {
+        let mut px = vec![0u8; self.size.0 as usize * self.size.1 as usize * 4];
+        unsafe {
+            let to = glow::PixelPackData::Slice(Some(&mut px));
+            self.gl.read_pixels(0, 0, self.size.0 as i32, self.size.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, to);
+        }
+        px
+    }
+
     /// Picture of the screen, for tests.
     pub fn screenshot(&self, path: &str) -> std::io::Result<()> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let mut px = vec![0u8; w * h * 4];
-        unsafe {
-            let to = glow::PixelPackData::Slice(Some(&mut px));
-            self.gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, to);
-        }
+        let px = self.frame();
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for row in px.chunks(w * 4).rev() {
             out.extend(row.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));

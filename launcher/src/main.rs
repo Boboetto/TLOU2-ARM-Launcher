@@ -1075,20 +1075,26 @@ impl App {
 struct Script {
     steps: std::collections::VecDeque<String>,
     until: Instant,
+    film: Option<std::fs::File>,
+    odd: bool,
+    rest: u32,
 }
 
 impl Script {
     fn new() -> Self {
         let s = std::env::var("TLOU2_LAUNCHER_SCRIPT").unwrap_or_default();
-        Self { steps: s.split(',').filter(|s| !s.is_empty()).map(String::from).collect(), until: Instant::now() }
+        Self { steps: s.split(',').filter(|s| !s.is_empty()).map(String::from).collect(), until: Instant::now(), film: None, odd: false, rest: 0 }
     }
 
     fn step(&mut self, gfx: &Gfx, pads: &mut Pads) -> Option<Input> {
-        if Instant::now() < self.until {
+        // In a film time goes by the pictures: reading them takes longer than a real picture may.
+        self.rest = self.rest.saturating_sub(1);
+        if Instant::now() < self.until || self.rest > 0 {
             return None;
         }
         let s = self.steps.pop_front()?;
         match s.split_once(':').unwrap_or((&s, "")) {
+            ("wait", ms) if self.film.is_some() => self.rest = ms.parse::<u32>().unwrap_or(0) * 60 / 1000,
             ("wait", ms) => self.until = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0)),
             ("shot", path) => {
                 if let Err(e) = gfx.screenshot(path) {
@@ -1099,6 +1105,11 @@ impl Script {
                 let (x, y) = at.split_once('x')?;
                 return Some(Input::Tap(x.parse().ok()?, y.parse().ok()?));
             }
+            // Every second picture from here on goes into this file or pipe (see `Gfx::frame`).
+            ("film", path) => match std::fs::OpenOptions::new().write(true).open(path) {
+                Ok(f) => self.film = Some(f),
+                Err(e) => eprintln!("{path}: {e}"),
+            },
             // As if the window of the game had appeared.
             ("blur", _) => pads.focus_lost = Some(Instant::now()),
             ("up", _) => return Some(Input::Nav(Dir::Up)),
@@ -1144,7 +1155,7 @@ fn show(app: &mut App, script: &mut Script, first: Option<Sound>) -> Result<bool
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
-        let dt = (now - last).as_secs_f32().min(0.1);
+        let dt = if script.film.is_some() { 1.0 / 60.0 } else { (now - last).as_secs_f32().min(0.1) };
         last = now;
         let (w, h) = window.pixels();
         gfx.resize(w, h);
@@ -1180,6 +1191,10 @@ fn show(app: &mut App, script: &mut Script, first: Option<Sound>) -> Result<bool
         gfx.background(&s)?;
         app.draw(&mut gfx);
         gfx.flush();
+        script.odd = !script.odd;
+        if script.odd && script.film.as_mut().is_some_and(|f| std::io::Write::write_all(f, &gfx.frame()).is_err()) {
+            script.film = None;
+        }
         window.swap();
         // The preparation needs the processor more than the rain does.
         let fps = if app.screen == Screen::Prepare { 30 } else { 60 };
