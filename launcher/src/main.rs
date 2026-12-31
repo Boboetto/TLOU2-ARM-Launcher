@@ -30,7 +30,7 @@ const EMBER: Color = [0.89, 0.36, 0.20, 1.0];
 const X: f32 = 130.0;
 const ROWS: f32 = 8.0;
 /// Lines of the settings.
-const SETTINGS: usize = 6;
+const SETTINGS: usize = 7;
 
 fn alpha(c: Color, a: f32) -> Color {
     [c[0], c[1], c[2], c[3] * a.clamp(0.0, 1.0)]
@@ -376,8 +376,9 @@ impl App {
             0 => s.language = config::LANGUAGES[step(at(config::LANGUAGES.iter().position(|l| l.0 == s.language)), config::LANGUAGES.len())].0.into(),
             1 => s.height = config::HEIGHTS[step(at(config::HEIGHTS.iter().position(|v| *v == s.height)), config::HEIGHTS.len())],
             2 => s.lights = config::LIGHTS[step(at(config::LIGHTS.iter().position(|v| *v == s.lights)), 2)].into(),
-            3 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
-            4 => self.state.sound = !self.state.sound,
+            3 => s.between = if s.between == "on" { "off" } else { "on" }.into(),
+            4 => s.power = config::POWER[step(at(config::POWER.iter().position(|v| *v == s.power)), 3)].into(),
+            5 => self.state.sound = !self.state.sound,
             _ => return Some(self.steam(!self.in_steam)),
         }
         self.save();
@@ -1001,12 +1002,21 @@ impl App {
             o => o,
         };
         let lights = if s.lights == "light" { self.tr("Leggere", "Light") } else { self.tr("Piene", "Full") };
+        let between = if s.between == "on" { self.tr("Accese", "Drawn") } else { self.tr("Spente", "None") };
         let sound = if self.state.sound { self.tr("Accesi", "On") } else { self.tr("Spenti", "Off") };
         let steam = if self.in_steam { self.tr("Aggiunto", "Added") } else { self.tr("Aggiungi", "Add") };
         let rows: [(&str, String, &str); SETTINGS] = [
             (self.tr("Lingua", "Language"), lang.to_string(), self.tr("La lingua del gioco e di questi menu.", "Language of the game and of these menus.")),
             (self.tr("Altezza della scena", "Scene height"), format!("{}p", s.height), self.tr("Quante righe disegna il gioco. Sotto 1080 l'immagine viene ingrandita e resa più nitida.", "How many lines the game draws. Below 1080 the picture is enlarged and sharpened.")),
             (self.tr("Luci e ombre", "Lights and shadows"), lights.to_string(), self.tr("Leggere: meno ombre e riflessi, e il gioco va un po' più veloce.", "Light: fewer shadows and reflections, and the game runs a little faster.")),
+            (
+                self.tr("Immagini intermedie", "Pictures in between"),
+                between.to_string(),
+                self.tr(
+                    "Tra due immagini del gioco ne viene calcolata una in più: il movimento è più fluido, ma i comandi rispondono un po' dopo e ai bordi può vedersi qualche sbavatura.",
+                    "One more picture is worked out between two of the game: motion is smoother, but the controls answer a little later and edges may smear.",
+                ),
+            ),
             (self.tr("Profilo energia", "Power profile"), power.to_string(), self.tr("Vale solo durante il gioco. Alla chiusura torna quello di prima.", "Only while playing. The previous one comes back afterwards.")),
             (self.tr("Suoni del launcher", "Launcher sounds"), sound.to_string(), self.tr("Le corde e la pioggia di questi menu.", "The strings and the rain of these menus.")),
             ("Steam", steam.to_string(), self.tr("Per trovarlo anche in modalità gioco.", "To find it in game mode too.")),

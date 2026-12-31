@@ -49,6 +49,8 @@ pub struct Settings {
     pub language: String,
     pub height: i64,
     pub lights: String,
+    /// "on" draws a picture between every two of the game.
+    pub between: String,
     pub fps: i64,
     pub power: String,
     pub game_dir: String,
@@ -67,6 +69,7 @@ impl Settings {
             language: text("language", lang),
             height: num("height", &HEIGHTS, 720),
             lights: text("lights", "full"),
+            between: text("between", "off"),
             fps: num("fps", &FPS, 30),
             power: text("power", "balanced"),
             game_dir: text("game_dir", ""),
@@ -75,7 +78,7 @@ impl Settings {
     }
 
     pub fn save(&mut self, p: &Path) -> std::io::Result<()> {
-        let new = json!({"language": self.language, "height": self.height, "lights": self.lights, "fps": self.fps,
+        let new = json!({"language": self.language, "height": self.height, "lights": self.lights, "between": self.between, "fps": self.fps,
             "power": self.power, "game_dir": self.game_dir});
         if let Value::Object(m) = new {
             self.all.extend(m);
