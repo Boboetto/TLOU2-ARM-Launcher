@@ -126,6 +126,16 @@ The shader cache keeps the plain translation; these changes are made when a shad
 - Walks through tables of addresses that need a result of the GPU are put off until it is there, instead of being
   done twice. `SHADPS4_DEFER_WORDS=0` and `SHADPS4_EXPECT_WORDS=0` switch it off.
 
+### A picture between every two of the game
+
+Heavy places are bound by the work of the processor, while the GPU has some 14 ms to spare in each frame. With
+`SHADPS4_BETWEEN=1` (off by default; "Pictures in between" in the launcher) it works out one more picture halfway between
+two of the game, from the motion vectors and the depth that the game's own temporal filter reads. The picture of the game
+is then shown half a frame later. These are calculated pictures: the game itself does not run faster, and the controls
+answer a little later. In open Seattle 15.9 pictures a second become 15.4 real ones and as many calculated ones.
+Where the camera jumps nothing is worked out. `between=0` in the live settings switches it off in the running game;
+`SHADPS4_BETWEEN_SHOTS=<folder>` keeps examples with every automatic screenshot.
+
 ### Locks and rests
 
 Spin locks and mutexes of the system libraries sleep in the kernel after a short rest, and small system calls of the

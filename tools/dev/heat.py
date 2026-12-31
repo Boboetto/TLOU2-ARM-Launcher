@@ -24,11 +24,11 @@ for z in glob.glob('/sys/class/thermal/thermal_zone*'):
     zones.append((t,kind,f))
 class Cluster:
     def __init__(s,name):
-        s.p='/sys/devices/system/cpu/cpufreq/'+name; s.name=name; s.f=sorted(int(x) for x in rd(s.p+'/scaling_available_frequencies').split()); s.at=None; s.next=0; s.sum=0; s.n=0; s.learned=None; s.when=0
+        s.p='/sys/devices/system/cpu/cpufreq/'+name; s.name=name; s.f=sorted(int(x) for x in rd(s.p+'/scaling_available_frequencies').split()); s.at=None; s.next=0; s.sum=0; s.n=0; s.learned=None; s.when=0; s.cap=s.capped=9**9
     def begin(s): s.top=int(rd(s.p+'/scaling_max_freq')); s.top=max([x for x in s.f if x<=s.top]); s.low=max([x for x in s.f if x<=s.top*0.6]+[s.f[0]]); s.at=s.top; s.learned=s.learned or s.top; s.put(min(s.at,s.learned)) if s.learned<s.top else None
     def put(s,x):
-        if x!=s.at:
-            s.at=x
+        if x!=s.at or s.cap!=s.capped:
+            s.at=x; s.capped=s.cap; x=min(x,s.cap)
             with open(s.p+'/scaling_max_freq','w') as f: f.write(str(x))
     def learn(s,steps,now):
         i=s.f.index(min(s.at,s.learned)); s.learned=max(s.f[max(0,i-steps)],s.low); s.when=now; s.put(min(s.at,s.learned))
@@ -78,6 +78,12 @@ try:
             profile(want); now_p=want; out('%.1f %s: %s'%(h[0],h[1],want))
             if want=='balanced': time.sleep(0.1); [c.begin() for c in C.values()]
         if now_p=='balanced':
+            # Lower limits for a comparison: lines "policy3 1171200" in work/s/heat.cap
+            try: caps=dict((a.split()[0],int(a.split()[1])) for a in open('work/s/heat.cap'))
+            except (OSError,IndexError,ValueError): caps={}
+            for n,c in C.items():
+                c.cap=caps.get(n,9**9)
+                if c.cap!=c.capped: c.put(c.at)
             hot=M['policy7']>=TARGET+1 and C['policy7'].at==C['policy7'].low # not its own doing: its neighbours
             for n,c in C.items(): c.step(max(M[n],TARGET) if hot and n=='policy3' else M[n],now)
         time.sleep(0.05)

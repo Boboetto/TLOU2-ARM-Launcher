@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bb5e1418..2e6f7e64 100644
+index bb5e1418..793d26eb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -292,6 +292,14 @@ if (ENABLE_SYSTEM_LIBRARIES)
@@ -170,7 +170,16 @@ index bb5e1418..2e6f7e64 100644
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_semaphore.cpp
                 src/video_core/renderer_vulkan/vk_semaphore.h
-@@ -1413,6 +1482,13 @@ endif()
+@@ -1302,6 +1371,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+                src/video_core/renderer_vulkan/vk_staging_buffer_pool.h
+                src/video_core/renderer_vulkan/vk_swapchain.cpp
+                src/video_core/renderer_vulkan/vk_swapchain.h
++               src/video_core/renderer_vulkan/host_passes/between_pass.cpp
++               src/video_core/renderer_vulkan/host_passes/between_pass.h
+                src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
+                src/video_core/renderer_vulkan/host_passes/fsr_pass.h
+                src/video_core/renderer_vulkan/host_passes/pp_pass.cpp
+@@ -1413,6 +1484,13 @@ endif()
  
  if(NOT ENABLE_TESTS)
  
@@ -184,7 +193,7 @@ index bb5e1418..2e6f7e64 100644
  add_executable(shadps4
      ${AUDIO_CORE}
      ${IMGUI}
-@@ -1438,6 +1514,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
+@@ -1438,6 +1516,14 @@ target_link_libraries(shadps4 PRIVATE Boost::headers GPUOpen::VulkanMemoryAlloca
  target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohmann_json::nlohmann_json miniz::miniz fdk-aac CLI11::CLI11 OpenAL::OpenAL Cpp_Httplib miniupnpc::miniupnpc)
  target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
  target_link_libraries(shadps4 PRIVATE libprotobuf)
@@ -199,7 +208,7 @@ index bb5e1418..2e6f7e64 100644
  target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
  target_link_libraries(shadps4 PRIVATE zstd::libzstd)
  target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
-@@ -1557,6 +1641,27 @@ if (NOT MSVC)
+@@ -1557,6 +1643,27 @@ if (NOT MSVC)
      target_compile_options(shadps4 PRIVATE -Wno-invalid-offsetof)
  endif()
  
@@ -227,7 +236,7 @@ index bb5e1418..2e6f7e64 100644
  add_compile_definitions(BOOST_ASIO_STANDALONE)
  
  target_include_directories(shadps4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-@@ -1610,3 +1715,14 @@ else()
+@@ -1610,3 +1717,14 @@ else()
      enable_testing()
      add_subdirectory(tests)
  endif()
@@ -7326,10 +7335,10 @@ index 10d01714..66f34783 100644
  s32 PS4_SYSV_ABI
  sceVideoCoreAcquireDecoderResource(const OrbisVideoCoreAcquireDecoderResourceParam* param,
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
-index 4e6ccae5..8bef1042 100644
+index 4e6ccae5..e16bee5f 100644
 --- a/src/core/libraries/videoout/driver.cpp
 +++ b/src/core/libraries/videoout/driver.cpp
-@@ -233,12 +233,46 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
+@@ -233,12 +233,59 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
      return 0;
  }
  
@@ -7370,13 +7379,27 @@ index 4e6ccae5..8bef1042 100644
      presenter->SetHDR(req.port->is_hdr);
  
      // Present the frame.
+-    presenter->Present(req.frame);
 +    Vulkan::FrameStats::Event("present", req.index);
-     presenter->Present(req.frame);
++    ShowHeld();
++    const auto now = std::chrono::steady_clock::now();
++    const std::chrono::nanoseconds time = now - std::exchange(last_picture, now);
++    if (time < std::chrono::milliseconds{150}) {
++        usual_time = usual_time.count() ? (usual_time * 3 + time) / 4 : time;
++    }
++    if (auto* const between = std::exchange(req.frame->between, nullptr)) {
++        presenter->Present(between, false, false);
++        held = req.frame;
++        held_until = now + std::min<std::chrono::nanoseconds>(usual_time / 2,
++                                                              std::chrono::milliseconds{50});
++    } else {
++        presenter->Present(req.frame);
++    }
 +    Vulkan::FrameStats::Event("presented", req.index);
  
      // Update flip status.
      auto* port = req.port;
-@@ -246,6 +280,10 @@ void VideoOutDriver::Flip(const Request& req) {
+@@ -246,6 +293,10 @@ void VideoOutDriver::Flip(const Request& req) {
          std::unique_lock lock{port->port_mutex};
          auto& flip_status = port->flip_status;
          flip_status.count++;
@@ -7387,7 +7410,36 @@ index 4e6ccae5..8bef1042 100644
          flip_status.process_time = Core::GetGuestProcessTime();
          flip_status.tsc = Core::ReadGuestTsc();
          flip_status.flip_arg = req.flip_arg;
-@@ -326,14 +364,39 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
+@@ -277,6 +328,28 @@ void VideoOutDriver::Flip(const Request& req) {
+     port->prev_index = req.index;
+ }
+ 
++void VideoOutDriver::ShowHeld() {
++    auto* const frame = std::exchange(held, nullptr);
++    if (!frame) {
++        return;
++    }
++    // How well the pictures of the game stand in the middle of those drawn between them.
++    static u32 shown = 0, too_soon = 0;
++    static std::chrono::nanoseconds late{};
++    const auto over = std::chrono::steady_clock::now() - held_until;
++    too_soon += over < std::chrono::nanoseconds{};
++    late += std::max<std::chrono::nanoseconds>(over, {});
++    if (++shown == 600) {
++        LOG_INFO(Lib_VideoOut,
++                 "[between] pictures of the game every {:.1f} ms; {} of {} had to be shown before "
++                 "half of that, the others {:.2f} ms late",
++                 usual_time.count() / 1e6, too_soon, shown, late.count() / 1e6 / shown);
++        shown = too_soon = 0;
++        late = {};
++    }
++    presenter->Present(frame);
++}
++
+ void VideoOutDriver::DrawBlankFrame() {
+     const auto empty_frame = presenter->PrepareBlankFrame(true);
+     presenter->Present(empty_frame, false, false);
+@@ -326,14 +399,39 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
          frame = presenter->PrepareFrame(group, buffer.address_left);
      }
  
@@ -7435,7 +7487,7 @@ index 4e6ccae5..8bef1042 100644
  }
  
  void VideoOutDriver::PresentThread(std::stop_token token) {
-@@ -355,8 +418,40 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+@@ -355,8 +453,47 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
          return {};
      };
  
@@ -7449,15 +7501,22 @@ index 4e6ccae5..8bef1042 100644
 +        std::unique_lock lock{mutex};
 +        while (!token.stop_requested()) {
 +            const auto now = Clock::now();
++            if (held && now >= held_until) {
++                lock.unlock();
++                ShowHeld();
++                lock.lock();
++                continue;
++            }
 +            if (now >= deadline) {
 +                return;
 +            }
++            const auto until = held ? std::min(held_until, deadline) : deadline;
 +            if (requests.empty()) {
-+                request_cv.wait_until(lock, deadline);
++                request_cv.wait_until(lock, until);
 +                continue;
 +            }
 +            if (const auto due = flip_due(); now < due) {
-+                request_cv.wait_until(lock, std::min(due, deadline));
++                request_cv.wait_until(lock, std::min(due, until));
 +                continue;
 +            }
 +            const auto request = requests.front();
@@ -7476,7 +7535,7 @@ index 4e6ccae5..8bef1042 100644
  
          if (DebugState.IsGuestThreadsPaused()) {
              DrawLastFrame();
-@@ -366,17 +461,22 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+@@ -366,17 +503,22 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
  
          // Check if it's time to take a request.
          auto& vblank_status = main_port.vblank_status;
@@ -7501,7 +7560,7 @@ index 4e6ccae5..8bef1042 100644
                  Flip(request);
                  FRAME_END;
              }
-@@ -401,11 +501,16 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
+@@ -401,11 +543,16 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
  
              // Update vblank status
              vblank_status.count++;
@@ -7519,13 +7578,35 @@ index 4e6ccae5..8bef1042 100644
      }
  }
 diff --git a/src/core/libraries/videoout/driver.h b/src/core/libraries/videoout/driver.h
-index ca2b6456..2ba97d66 100644
+index ca2b6456..ad0d9939 100644
 --- a/src/core/libraries/videoout/driver.h
 +++ b/src/core/libraries/videoout/driver.h
-@@ -115,6 +115,7 @@ private:
+@@ -7,6 +7,7 @@
+ #include "common/polyfill_thread.h"
+ #include "core/libraries/videoout/video_out.h"
+ 
++#include <chrono>
+ #include <condition_variable>
+ #include <mutex>
+ #include <queue>
+@@ -106,6 +107,8 @@ private:
+     };
+ 
+     void Flip(const Request& req);
++    /// Shows the picture of the game that waits behind the one drawn between it and the last.
++    void ShowHeld();
+     void DrawBlankFrame(); // Video port out not open
+     void DrawLastFrame();  // Used when there is no flip request
+     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
+@@ -115,6 +118,12 @@ private:
      VideoOutPort main_port{};
      std::jthread present_thread;
      std::queue<Request> requests;
++    // Of the thread that shows the pictures:
++    Vulkan::Frame* held{};
++    std::chrono::steady_clock::time_point held_until{};
++    std::chrono::steady_clock::time_point last_picture{};
++    std::chrono::nanoseconds usual_time{}; ///< between two pictures of the game
 +    std::condition_variable request_cv; ///< with mutex: a request was added
  };
  
@@ -26371,10 +26452,15 @@ index 00000000..2861d7ae
 +
 +} // namespace Gcn
 diff --git a/src/video_core/host_shaders/CMakeLists.txt b/src/video_core/host_shaders/CMakeLists.txt
-index 1f4d3bc4..fe12e060 100644
+index 1f4d3bc4..06d403a8 100644
 --- a/src/video_core/host_shaders/CMakeLists.txt
 +++ b/src/video_core/host_shaders/CMakeLists.txt
-@@ -44,8 +44,17 @@ add_host_shader(ms_image_blit.frag ms_image_blit_msaa_frag SRC_MSAA=1)
+@@ -41,11 +41,22 @@ endfunction()
+ add_host_shader(color_to_ms_depth.frag color_to_ms_depth_frag)
+ add_host_shader(ms_image_blit.frag ms_image_blit_frag)
+ add_host_shader(ms_image_blit.frag ms_image_blit_msaa_frag SRC_MSAA=1)
++add_host_shader(between.frag between_frag)
++add_host_shader(between.vert between_vert)
  add_host_shader(fault_buffer_process.comp fault_buffer_process_comp)
  add_host_shader(fs_tri.vert fs_tri_vert)
  add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
@@ -26392,6 +26478,170 @@ index 1f4d3bc4..fe12e060 100644
  
  foreach(BPP IN ITEMS 8 16 32 64 96 128)
      add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
+diff --git a/src/video_core/host_shaders/between.frag b/src/video_core/host_shaders/between.frag
+new file mode 100644
+index 00000000..2889c445
+--- /dev/null
++++ b/src/video_core/host_shaders/between.frag
+@@ -0,0 +1,113 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// A picture between two pictures of the game, from what the game knows itself: how far each pixel has moved since the
++// picture before (its temporal filter needs that: place before = place now + motion, as shares of the screen) and how far
++// away it is. The colours are those of the newer picture, moved back by a part of the way; only where something hides
++// them there, those of the older one.
++#version 450
++
++layout (location = 0) in vec2 uv;
++layout (location = 1) flat in uint is_cut;
++layout (location = 0) out vec4 between;
++layout (location = 1) out vec4 kept; ///< the newer picture as it is, for the next time
++
++layout (binding = 0) uniform sampler2D now;
++layout (binding = 1) uniform sampler2D before;
++layout (binding = 2) uniform sampler2D motion;
++layout (binding = 3) uniform sampler2D depth;
++
++layout (push_constant) uniform settings {
++    vec2 size;
++    float share; ///< how far back from the newer picture, 0 to 1
++    uint is_known;
++};
++
++vec2 Motion(vec2 at) {
++    return textureLod(motion, at, 0.0).xy;
++}
++
++float Depth(vec2 at) {
++    return textureLod(depth, at, 0.0).x;
++}
++
++bool is_found = false;
++float nearest = 2.0;
++vec2 found = vec2(0.0);
++vec2 found_move = vec2(0.0);
++
++bool IsInside(vec2 at) {
++    return all(greaterThanEqual(at, vec2(0.0))) && all(lessThanEqual(at, vec2(1.0)));
++}
++
++// Is there something in the newer picture that moves about like this and passes here on its way?
++void Try(vec2 move) {
++    vec2 at = uv - share * move;
++    move = Motion(at);
++    at = uv - share * move;
++    move = Motion(at);
++    const vec2 miss = (at + share * move - uv) * size;
++    if (dot(miss, miss) < 1.0) {
++        const float d = Depth(at);
++        if (d < nearest) {
++            nearest = d;
++            found = at;
++            found_move = move;
++            is_found = true;
++        }
++    }
++}
++
++// Text and symbols lie on the picture and do not move with what is behind them: the same in both.
++bool IsStill(vec2 at) {
++    const ivec2 texel = ivec2(at * size);
++    const vec3 change = abs(texelFetch(now, texel, 0).rgb - texelFetch(before, texel, 0).rgb);
++    return max(change.r, max(change.g, change.b)) < 0.006;
++}
++
++void main() {
++    kept = texelFetch(now, ivec2(gl_FragCoord.xy), 0);
++    between = kept;
++    if (is_known == 0u || is_cut != 0u) {
++        return;
++    }
++    if (IsStill(uv)) {
++        return;
++    }
++    const vec2 own = Motion(uv);
++    // Whatever could pass here: the nearest and the farthest surface round about.
++    const vec2 Round[12] = vec2[](vec2(5.0, 2.0), vec2(-2.0, 5.0), vec2(-5.0, -2.0), vec2(2.0, -5.0),
++                                  vec2(14.0, -6.0), vec2(6.0, 14.0), vec2(-14.0, 6.0), vec2(-6.0, -14.0),
++                                  vec2(28.0, 12.0), vec2(-12.0, 28.0), vec2(-28.0, -12.0), vec2(12.0, -28.0));
++    float near_depth = Depth(uv), far_depth = near_depth;
++    vec2 near_at = uv, far_at = uv;
++    for (int i = 0; i < 12; ++i) {
++        const vec2 at = uv + Round[i] / size;
++        const float d = Depth(at);
++        if (d < near_depth) {
++            near_depth = d;
++            near_at = at;
++        }
++        if (d > far_depth) {
++            far_depth = d;
++            far_at = at;
++        }
++    }
++    const vec2 far_move = Motion(far_at);
++    Try(own);
++    Try(Motion(near_at));
++    Try(far_move);
++    if (is_found) {
++        // What has just left the screen, or lies behind a text now, is only in the older picture.
++        const vec2 old = found + found_move;
++        const vec2 way = found_move * size;
++        const bool is_there = IsInside(found) && !(dot(way, way) > 1.0 && IsStill(found));
++        between = is_there || !IsInside(old) ? textureLod(now, found, 0.0) : textureLod(before, old, 0.0);
++        return;
++    }
++    // Something behind that is only seen in one of the two.
++    const vec2 at = uv - share * far_move;
++    const vec2 old = uv + (1.0 - share) * far_move;
++    const bool is_free = IsInside(at) && Depth(at) >= mix(near_depth, far_depth, 0.5);
++    between = is_free || !IsInside(old) ? textureLod(now, at, 0.0) : textureLod(before, old, 0.0);
++}
+diff --git a/src/video_core/host_shaders/between.vert b/src/video_core/host_shaders/between.vert
+new file mode 100644
+index 00000000..94232558
+--- /dev/null
++++ b/src/video_core/host_shaders/between.vert
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// One triangle over the whole picture. It also looks whether the camera has jumped: then there is nothing between the two
++// pictures that could be worked out.
++#version 450
++
++layout (location = 0) out vec2 uv;
++layout (location = 1) flat out uint is_cut;
++
++layout (binding = 0) uniform sampler2D now;
++layout (binding = 1) uniform sampler2D before;
++layout (binding = 2) uniform sampler2D motion;
++
++float Light(sampler2D from, vec2 at) {
++    const vec3 colour = textureLod(from, at, 0.0).rgb;
++    return colour.r + colour.g + colour.b;
++}
++
++void main() {
++    const vec2 pos = vec2(float((gl_VertexIndex & 1u) << 2u), float((gl_VertexIndex & 2u) << 1u));
++    gl_Position = vec4(pos - vec2(1.0, 1.0), 0.0, 1.0);
++    uv = pos * 0.5;
++
++    // In pictures that follow each other up to a fifth of the light differs, in others about half.
++    float change = 0.0, light = 0.0;
++    for (int y = 0; y < 8; ++y) {
++        for (int x = 0; x < 12; ++x) {
++            const vec2 at = (vec2(x, y) + 0.5) / vec2(12.0, 8.0);
++            const float is_now = Light(now, at);
++            const float same_place = Light(before, at);
++            const float moved = Light(before, at + textureLod(motion, at, 0.0).xy);
++            const float was = abs(is_now - same_place) < abs(is_now - moved) ? same_place : moved;
++            change += abs(is_now - was);
++            light += max(is_now, was);
++        }
++    }
++    is_cut = change > 0.28 * light + 0.2 ? 1u : 0u;
++}
 diff --git a/src/video_core/host_shaders/fault_buffer_process.comp b/src/video_core/host_shaders/fault_buffer_process.comp
 index 1a5f982d..cffae1c2 100644
 --- a/src/video_core/host_shaders/fault_buffer_process.comp
@@ -27422,6 +27672,378 @@ index 00000000..e54fa689
 +};
 +
 +} // namespace VideoCore
+diff --git a/src/video_core/renderer_vulkan/host_passes/between_pass.cpp b/src/video_core/renderer_vulkan/host_passes/between_pass.cpp
+new file mode 100644
+index 00000000..eb2097ec
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/host_passes/between_pass.cpp
+@@ -0,0 +1,290 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "video_core/renderer_vulkan/host_passes/between_pass.h"
++
++#include <boost/container/static_vector.hpp>
++
++#include "common/assert.h"
++#include "video_core/host_shaders/between_frag.h"
++#include "video_core/host_shaders/between_vert.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
++
++namespace Vulkan::HostPasses {
++
++namespace {
++struct Constants {
++    std::array<float, 2> size;
++    float share;
++    u32 is_known;
++};
++} // namespace
++
++void BetweenPass::Create(vk::Device device_, VmaAllocator allocator_) {
++    device = device_;
++    allocator = allocator_;
++    std::array<vk::DescriptorSetLayoutBinding, 4> bindings;
++    for (u32 i = 0; i < bindings.size(); ++i) {
++        bindings[i] = {
++            .binding = i,
++            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++            .descriptorCount = 1,
++            .stageFlags =
++                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
++        };
++    }
++    desc_set_layout = Check<"create between descriptor set layout">(
++        device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo{
++            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++            .bindingCount = static_cast<u32>(bindings.size()),
++            .pBindings = bindings.data(),
++        }));
++    const vk::PushConstantRange push_constants{
++        .stageFlags = vk::ShaderStageFlagBits::eFragment,
++        .offset = 0,
++        .size = sizeof(Constants),
++    };
++    pipeline_layout = Check<"create between pipeline layout">(
++        device.createPipelineLayoutUnique(vk::PipelineLayoutCreateInfo{
++            .setLayoutCount = 1U,
++            .pSetLayouts = &*desc_set_layout,
++            .pushConstantRangeCount = 1,
++            .pPushConstantRanges = &push_constants,
++        }));
++    vk::SamplerCreateInfo sampler_ci{
++        .magFilter = vk::Filter::eLinear,
++        .minFilter = vk::Filter::eLinear,
++        .mipmapMode = vk::SamplerMipmapMode::eNearest,
++        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
++        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
++    };
++    linear = Check<"create between sampler">(device.createSamplerUnique(sampler_ci));
++    sampler_ci.magFilter = sampler_ci.minFilter = vk::Filter::eNearest;
++    nearest = Check<"create between sampler">(device.createSamplerUnique(sampler_ci));
++}
++
++void BetweenPass::CreatePipeline(vk::Format format) {
++    if (pipeline) {
++        old_pipelines.emplace_back(num_renders, std::move(pipeline));
++    }
++    const auto vs_module = CompileSPV(BETWEEN_VERT, device);
++    const auto fs_module = CompileSPV(BETWEEN_FRAG, device);
++    ASSERT(vs_module && fs_module);
++    const std::array stages{
++        vk::PipelineShaderStageCreateInfo{
++            .stage = vk::ShaderStageFlagBits::eVertex,
++            .module = vs_module,
++            .pName = "main",
++        },
++        vk::PipelineShaderStageCreateInfo{
++            .stage = vk::ShaderStageFlagBits::eFragment,
++            .module = fs_module,
++            .pName = "main",
++        },
++    };
++    const std::array formats{format, format};
++    const vk::PipelineRenderingCreateInfo rendering_ci{
++        .colorAttachmentCount = formats.size(),
++        .pColorAttachmentFormats = formats.data(),
++    };
++    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
++    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++        .topology = vk::PrimitiveTopology::eTriangleList,
++    };
++    const vk::PipelineViewportStateCreateInfo viewport{
++        .viewportCount = 1,
++        .scissorCount = 1,
++    };
++    const vk::PipelineRasterizationStateCreateInfo raster{
++        .polygonMode = vk::PolygonMode::eFill,
++        .cullMode = vk::CullModeFlagBits::eNone,
++        .lineWidth = 1.0f,
++    };
++    const vk::PipelineMultisampleStateCreateInfo multisampling{
++        .rasterizationSamples = vk::SampleCountFlagBits::e1,
++    };
++    const vk::PipelineColorBlendAttachmentState written{
++        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
++                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
++    };
++    const std::array attachments{written, written};
++    const vk::PipelineColorBlendStateCreateInfo blending{
++        .attachmentCount = attachments.size(),
++        .pAttachments = attachments.data(),
++    };
++    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
++    const vk::PipelineDynamicStateCreateInfo dynamic{
++        .dynamicStateCount = dynamic_states.size(),
++        .pDynamicStates = dynamic_states.data(),
++    };
++    pipeline = Check<"create between pipeline">(device.createGraphicsPipelineUnique(
++        {}, vk::GraphicsPipelineCreateInfo{
++                .pNext = &rendering_ci,
++                .stageCount = stages.size(),
++                .pStages = stages.data(),
++                .pVertexInputState = &vertex_input,
++                .pInputAssemblyState = &input_assembly,
++                .pViewportState = &viewport,
++                .pRasterizationState = &raster,
++                .pMultisampleState = &multisampling,
++                .pColorBlendState = &blending,
++                .pDynamicState = &dynamic,
++                .layout = *pipeline_layout,
++            }));
++    SetObjectName(device, *pipeline, "between");
++    device.destroyShaderModule(vs_module);
++    device.destroyShaderModule(fs_module);
++}
++
++void BetweenPass::CreateTargets(vk::Format format, vk::Extent2D size) {
++    for (auto& target : targets) {
++        if (target.view) {
++            old_targets.push_back({num_renders, std::move(target)});
++        }
++        target.image = VideoCore::UniqueImage{device, allocator};
++        target.image.Create(vk::ImageCreateInfo{
++            .imageType = vk::ImageType::e2D,
++            .format = format,
++            .extent = {size.width, size.height, 1},
++            .mipLevels = 1,
++            .arrayLayers = 1,
++            .samples = vk::SampleCountFlagBits::e1,
++            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment |
++                     vk::ImageUsageFlagBits::eTransferSrc,
++        });
++        SetObjectName(device, static_cast<vk::Image>(target.image), "Between");
++        target.view =
++            Check<"create between image view">(device.createImageViewUnique(vk::ImageViewCreateInfo{
++                .image = target.image,
++                .viewType = vk::ImageViewType::e2D,
++                .format = format,
++                .subresourceRange{
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1,
++                },
++            }));
++    }
++    is_kept = false;
++}
++
++vk::ImageView BetweenPass::Render(vk::CommandBuffer cmdbuf, const Views& views, vk::Format format,
++                                  vk::Extent2D size, float share) {
++    ++num_renders;
++    while (!old_targets.empty() && num_renders - old_targets.front().render > 16) {
++        old_targets.pop_front();
++    }
++    while (!old_pipelines.empty() && num_renders - old_pipelines.front().first > 16) {
++        old_pipelines.pop_front();
++    }
++    if (format != cur_format) {
++        CreatePipeline(format);
++    }
++    if (format != cur_format || size != cur_size) {
++        CreateTargets(format, size);
++        cur_format = format;
++        cur_size = size;
++    }
++    const bool is_known = is_kept && views.motion && views.depth;
++    auto& before = targets[last];
++    auto& kept = targets[last ^ 1];
++    auto& between = targets[2];
++    last ^= 1;
++
++    const auto barrier = [&](vk::Image image, bool to_read, bool is_new) {
++        return vk::ImageMemoryBarrier2{
++            .srcStageMask = to_read ? vk::PipelineStageFlagBits2::eColorAttachmentOutput
++                                    : vk::PipelineStageFlagBits2::eVertexShader |
++                                          vk::PipelineStageFlagBits2::eFragmentShader |
++                                          vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = to_read && !is_new ? vk::AccessFlagBits2::eColorAttachmentWrite
++                                                : vk::AccessFlagBits2::eNone,
++            .dstStageMask = to_read ? vk::PipelineStageFlagBits2::eVertexShader |
++                                          vk::PipelineStageFlagBits2::eFragmentShader |
++                                          vk::PipelineStageFlagBits2::eComputeShader
++                                    : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++            .dstAccessMask = to_read ? vk::AccessFlagBits2::eShaderRead
++                                     : vk::AccessFlagBits2::eColorAttachmentWrite,
++            .oldLayout = to_read && !is_new ? vk::ImageLayout::eColorAttachmentOptimal
++                                            : vk::ImageLayout::eUndefined,
++            .newLayout = to_read ? vk::ImageLayout::eShaderReadOnlyOptimal
++                                 : vk::ImageLayout::eColorAttachmentOptimal,
++            .image = image,
++            .subresourceRange{
++                .aspectMask = vk::ImageAspectFlagBits::eColor,
++                .levelCount = 1,
++                .layerCount = 1,
++            },
++        };
++    };
++    boost::container::static_vector<vk::ImageMemoryBarrier2, 3> first{
++        barrier(kept.image, false, true), barrier(between.image, false, true)};
++    if (!is_kept) {
++        first.push_back(barrier(before.image, true, true)); // never drawn, but bound
++    }
++    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++        .imageMemoryBarrierCount = static_cast<u32>(first.size()),
++        .pImageMemoryBarriers = first.data(),
++    });
++
++    const auto read_only = vk::ImageLayout::eShaderReadOnlyOptimal;
++    const std::array<vk::DescriptorImageInfo, 4> infos{{
++        {*linear, views.now, read_only},
++        {*linear, *before.view, read_only},
++        {*nearest, is_known ? views.motion : views.now, is_known ? views.motion_layout : read_only},
++        {*nearest, is_known ? views.depth : views.now, is_known ? views.depth_layout : read_only},
++    }};
++    std::array<vk::WriteDescriptorSet, 4> writes;
++    for (u32 i = 0; i < writes.size(); ++i) {
++        writes[i] = {
++            .dstBinding = i,
++            .descriptorCount = 1,
++            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
++            .pImageInfo = &infos[i],
++        };
++    }
++    const auto attachment = [](vk::ImageView view) {
++        return vk::RenderingAttachmentInfo{
++            .imageView = view,
++            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
++            .loadOp = vk::AttachmentLoadOp::eDontCare,
++            .storeOp = vk::AttachmentStoreOp::eStore,
++        };
++    };
++    const std::array attachments{attachment(*between.view), attachment(*kept.view)};
++    const Constants constants{
++        .size = {static_cast<float>(size.width), static_cast<float>(size.height)},
++        .share = share,
++        .is_known = is_known ? 1u : 0u,
++    };
++    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
++    cmdbuf.setViewport(0, vk::Viewport{
++                              .width = constants.size[0],
++                              .height = constants.size[1],
++                              .minDepth = 0.0f,
++                              .maxDepth = 1.0f,
++                          });
++    cmdbuf.setScissor(0, vk::Rect2D{.extent = size});
++    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, writes);
++    cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants),
++                         &constants);
++    cmdbuf.beginRendering(vk::RenderingInfo{
++        .renderArea{.extent = size},
++        .layerCount = 1,
++        .colorAttachmentCount = attachments.size(),
++        .pColorAttachments = attachments.data(),
++    });
++    cmdbuf.draw(3, 1, 0, 0);
++    cmdbuf.endRendering();
++
++    const std::array after{barrier(kept.image, true, false), barrier(between.image, true, false)};
++    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++        .imageMemoryBarrierCount = after.size(),
++        .pImageMemoryBarriers = after.data(),
++    });
++    is_kept = true;
++    return is_known ? *between.view : vk::ImageView{};
++}
++
++} // namespace Vulkan::HostPasses
+diff --git a/src/video_core/renderer_vulkan/host_passes/between_pass.h b/src/video_core/renderer_vulkan/host_passes/between_pass.h
+new file mode 100644
+index 00000000..b116c3a1
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/host_passes/between_pass.h
+@@ -0,0 +1,70 @@
++//  SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++//  SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <deque>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++#include "video_core/texture_cache/image.h"
++
++namespace Vulkan::HostPasses {
++
++/// Draws a picture between two of the game (see between.frag). It keeps the last one for that.
++class BetweenPass {
++public:
++    struct Views {
++        vk::ImageView now;
++        vk::ImageView motion;
++        vk::ImageView depth;
++        vk::ImageLayout motion_layout{};
++        vk::ImageLayout depth_layout{};
++    };
++
++    void Create(vk::Device device, VmaAllocator allocator);
++
++    /// Null when there is nothing to draw it from; the picture is kept for the next time anyway.
++    vk::ImageView Render(vk::CommandBuffer cmdbuf, const Views& views, vk::Format format,
++                         vk::Extent2D size, float share);
++    /// The next picture has nothing to do with the last one.
++    void Forget() {
++        is_kept = false;
++    }
++
++    /// For tests: 0 the picture before the last one, 1 the one between, 2 the last one.
++    vk::Image Picture(u32 which) const {
++        return targets[which == 1 ? 2 : which == 0 ? last ^ 1 : last].image;
++    }
++
++private:
++    struct Target {
++        VideoCore::UniqueImage image;
++        vk::UniqueImageView view;
++    };
++    struct OldTarget {
++        u64 render{};
++        Target target;
++    };
++
++    void CreateTargets(vk::Format format, vk::Extent2D size);
++    void CreatePipeline(vk::Format format);
++
++    vk::Device device{};
++    VmaAllocator allocator{};
++    vk::UniqueDescriptorSetLayout desc_set_layout{};
++    vk::UniquePipelineLayout pipeline_layout{};
++    vk::UniquePipeline pipeline{};
++    vk::UniqueSampler linear{};
++    vk::UniqueSampler nearest{};
++    vk::Format cur_format{};
++    vk::Extent2D cur_size{};
++    std::array<Target, 3> targets; ///< the last picture and the one now by turns, the one between
++    u32 last{};
++    bool is_kept{};
++    u64 num_renders{};
++    std::deque<OldTarget> old_targets;
++    std::deque<std::pair<u64, vk::UniquePipeline>> old_pipelines;
++};
++
++} // namespace Vulkan::HostPasses
 diff --git a/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp b/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
 index 4dd46cf9..7ba5ddc8 100644
 --- a/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
@@ -27748,6 +28370,38 @@ index 6f9260f3..fcc21e57 100644
  constexpr vk::Format SurfaceFormat(AmdGpu::DataFormat data_format,
                                     AmdGpu::NumberFormat num_format) noexcept {
      vk::Format result = surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
+diff --git a/src/video_core/renderer_vulkan/motion_note.h b/src/video_core/renderer_vulkan/motion_note.h
+new file mode 100644
+index 00000000..93bf9d4c
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/motion_note.h
+@@ -0,0 +1,26 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "common/types.h"
++#include "video_core/texture_cache/image_view.h"
++#include "video_core/texture_cache/types.h"
++
++namespace Vulkan {
++
++/// What the temporal filter of the game read last: how far each pixel has moved since the picture
++/// before, and how far away it is. For the picture between two pictures. Only the thread that
++/// draws uses it.
++struct MotionNote {
++    struct Source {
++        VideoCore::ImageId image_id{};
++        VAddr address{};
++        VideoCore::ImageViewInfo view{};
++    };
++    Source motion, depth;
++    bool is_new{}; ///< since the last picture
++};
++inline MotionNote g_motion_note;
++
++} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_command_thread.cpp b/src/video_core/renderer_vulkan/vk_command_thread.cpp
 new file mode 100644
 index 00000000..3957e282
@@ -33760,7 +34414,7 @@ index b8f5f9f1..acd94519 100644
      SetObjectName(device, handle, debug_name);
  }
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index 0a9b41fe..65d8a8af 100644
+index 0a9b41fe..0f63b91f 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
 @@ -1,11 +1,14 @@
@@ -33778,7 +34432,7 @@ index 0a9b41fe..65d8a8af 100644
  #include "core/debug_state.h"
  #include "core/devtools/layer.h"
  #include "core/emulator_settings.h"
-@@ -17,6 +20,8 @@
+@@ -17,9 +20,12 @@
  #include "imgui/renderer/imgui_impl_vulkan.h"
  #include "imgui/shadnet_notifications_layer.h"
  #include "sdl_window.h"
@@ -33787,7 +34441,11 @@ index 0a9b41fe..65d8a8af 100644
  #include "video_core/buffer_cache/buffer.h"
  #include "video_core/renderdoc.h"
  #include "video_core/renderer_vulkan/vk_platform.h"
-@@ -30,18 +35,28 @@
++#include "video_core/renderer_vulkan/motion_note.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/texture_cache/image.h"
+@@ -30,24 +36,36 @@
  #include <cctype>
  #include <chrono>
  #include <cmath>
@@ -33816,7 +34474,15 @@ index 0a9b41fe..65d8a8af 100644
  #include <imgui.h>
  #include <stb_image_write.h>
  #include <vk_mem_alloc.h>
-@@ -152,6 +167,36 @@ struct ScreenshotReadback {
+ 
+ namespace Vulkan {
+ 
++static bool MayDrawBetween();
++
+ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
+     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
+     return static_cast<bool>(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitDst);
+@@ -152,6 +170,36 @@ struct ScreenshotReadback {
            width{width_}, height{height_}, format{format_}, hdr_encoded{hdr_encoded_} {}
  };
  
@@ -33853,7 +34519,7 @@ index 0a9b41fe..65d8a8af 100644
  static std::string SanitizeFilenameComponent(std::string value) {
      for (char& c : value) {
          const unsigned char uc = static_cast<unsigned char>(c);
-@@ -407,19 +452,22 @@ static bool WritePng(const std::filesystem::path& path, const std::span<const u8
+@@ -407,19 +455,22 @@ static bool WritePng(const std::filesystem::path& path, const std::span<const u8
          const auto* f = static_cast<Common::FS::IOFile*>(context);
          f->WriteRaw<u8>(data, size);
      };
@@ -33884,7 +34550,7 @@ index 0a9b41fe..65d8a8af 100644
      const auto& primary_path = readback.paths.front();
      if (!WritePng(primary_path, rgba, readback.width, readback.height)) {
          LOG_ERROR(Render_Vulkan, "Failed saving screenshot to {}", primary_path.string());
-@@ -456,6 +504,48 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
+@@ -456,6 +507,48 @@ static void SavePendingScreenshot(const ScreenshotReadback& readback) {
      }
  }
  
@@ -33933,7 +34599,17 @@ index 0a9b41fe..65d8a8af 100644
  Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_)
      : window{window_}, liverpool{liverpool_},
        instance{window, EmulatorSettings.GetGpuId(), EmulatorSettings.IsVkValidationEnabled(),
-@@ -480,6 +570,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+@@ -464,7 +557,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+       swapchain{instance, window}, runtime{instance, draw_scheduler},
+       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
+       texture_cache{rasterizer->GetTextureCache()} {
+-    const u32 num_images = swapchain.GetImageCount();
++    // Each picture of the game may have one before it that waits to be shown (DrawBetween).
++    const u32 num_images = swapchain.GetImageCount() + (MayDrawBetween() ? 3 : 0);
+     const vk::Device device = instance.GetDevice();
+ 
+     // Create presentation frames.
+@@ -480,10 +574,17 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
  
      fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
      fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
@@ -33944,7 +34620,15 @@ index 0a9b41fe..65d8a8af 100644
      fsr_settings.rcas_attenuation =
          static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
  
-@@ -530,8 +624,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
+-    fsr_pass.Create(device, instance.GetAllocator(), num_images);
++    if (MayDrawBetween()) {
++        between_pass.Create(device, instance.GetAllocator());
++    }
++    fsr_pass.Create(device, instance.GetAllocator(), swapchain.GetImageCount());
+     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
+ 
+     ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+@@ -530,8 +631,8 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
      }
  
      const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -33954,7 +34638,7 @@ index 0a9b41fe..65d8a8af 100644
          .imageType = vk::ImageType::e2D,
          .format = format,
          .extent = {width, height, 1},
-@@ -657,12 +751,366 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
+@@ -657,13 +758,474 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
      return {};
  }
  
@@ -34235,6 +34919,106 @@ index 0a9b41fe..65d8a8af 100644
 +    std::atomic<int> fd{-1};
 +};
 +
++/// SHADPS4_BETWEEN=1: a picture drawn between every two of the game (see between.frag), which are
++/// then shown half their time later. 0: never, which saves the memory for it; "between" (see
++/// LiveValue) switches it in a running game.
++static bool MayDrawBetween() {
++    static const bool is_on = [] {
++        const char* env = std::getenv("SHADPS4_BETWEEN");
++        return env && std::atoi(env) != 0;
++    }();
++    return is_on;
++}
++
++vk::ImageView Presenter::DrawBetween(vk::ImageView now, vk::Format format, vk::Extent2D size) {
++    MotionNote note = std::exchange(g_motion_note, {});
++    HostPasses::BetweenPass::Views views{.now = now};
++    static u32 drawn = 0, not_noted = 0, gone = 0;
++    if (!note.is_new || !note.motion.image_id || !note.depth.image_id) {
++        ++not_noted;
++    } else if (!texture_cache.IsImageAt(note.motion.image_id, note.motion.address) ||
++               !texture_cache.IsImageAt(note.depth.image_id, note.depth.address)) {
++        ++gone;
++    } else {
++        const auto prepare = [&](const MotionNote::Source& source, vk::ImageLayout& layout) {
++            auto& image = texture_cache.GetImage(source.image_id);
++            const bool is_depth = image.info.props.is_depth;
++            runtime.Transit(&image,
++                            is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
++                                     : vk::ImageLayout::eShaderReadOnlyOptimal,
++                            vk::PipelineStageFlagBits2::eAllCommands,
++                            is_depth ? vk::AccessFlagBits2::eShaderRead |
++                                           vk::AccessFlagBits2::eDepthStencilAttachmentRead
++                                     : vk::AccessFlags2{vk::AccessFlagBits2::eShaderRead},
++                            source.view.range);
++            layout = image.backing->state.layout;
++            return *image.FindView(source.view).image_view;
++        };
++        views.motion = prepare(note.motion, views.motion_layout);
++        views.depth = prepare(note.depth, views.depth_layout);
++        ++drawn;
++    }
++    if (drawn + not_noted + gone == 600) {
++        LOG_INFO(Render_Vulkan, "[between] {} drawn, {} without motion, {} whose motion was gone",
++                 drawn, not_noted, gone);
++        drawn = not_noted = gone = 0;
++    }
++    runtime.FlushBarriers();
++    return between_pass.Render(draw_scheduler.CommandBuffer(), views, format, size, 0.5f);
++}
++
++/// SHADPS4_BETWEEN_SHOTS=<folder> (test): with every automatic picture the one before (-0), the one
++/// between (-1) and the one now (-2). In a film (SHADPS4_FILM_PIPE) each one between comes before the
++/// one now.
++void Presenter::SaveBetween(vk::Extent2D size, vk::Format format, u64 number, bool is_filmed) {
++    static const char* const folder = std::getenv("SHADPS4_BETWEEN_SHOTS");
++    if (!folder) {
++        return;
++    }
++    const auto cmdbuf = draw_scheduler.CommandBuffer();
++    for (u32 i = is_filmed ? 1 : 0; i < (is_filmed ? 2 : 3); ++i) {
++        const vk::Image image = between_pass.Picture(i);
++        const auto to = [&](vk::ImageLayout from, vk::ImageLayout to) {
++            const vk::ImageMemoryBarrier2 barrier{
++                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
++                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++                .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
++                .oldLayout = from,
++                .newLayout = to,
++                .image = image,
++                .subresourceRange{
++                    .aspectMask = vk::ImageAspectFlagBits::eColor,
++                    .levelCount = 1,
++                    .layerCount = 1,
++                },
++            };
++            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++                .imageMemoryBarrierCount = 1,
++                .pImageMemoryBarriers = &barrier,
++            });
++        };
++        auto readback = std::make_shared<ScreenshotReadback>(
++            instance, ScreenshotKind::GameOnly,
++            std::vector<std::filesystem::path>{std::filesystem::path{folder} /
++                                               fmt::format("{:06}-{}.png", number, i)},
++            size.width, size.height, format, false);
++        to(vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal);
++        CopyImageToReadback(cmdbuf, image, vk::ImageLayout::eTransferSrcOptimal, *readback);
++        to(vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
++        draw_scheduler.DeferPriorityOperation([readback = std::move(readback),
++                                               is_filmed]() mutable {
++            RunOnPictureThread([readback = std::move(readback), is_filmed] {
++                if (is_filmed) {
++                    FilmPipe::Get()->Write(*readback);
++                } else {
++                    SavePendingScreenshot(*readback);
++                }
++            });
++        });
++    }
++}
++
  Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                 VAddr cpu_address) {
      auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
@@ -34320,9 +35104,54 @@ index 0a9b41fe..65d8a8af 100644
 +    }
 +
      Frame* frame = GetRenderFrame();
++    static const Common::LiveValue wants_between{"between", 1};
++    const bool draws_between = MayDrawBetween() && wants_between.Get() != 0 && !frame->is_hdr;
++    if (!draws_between && MayDrawBetween()) {
++        between_pass.Forget();
++    }
++    // Taken now: waiting for one may send off what is recorded.
++    Frame* between = draws_between && g_motion_note.is_new ? GetRenderFrame() : nullptr;
  
      const auto frame_subresources = vk::ImageSubresourceRange{
-@@ -693,25 +1141,73 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+         .aspectMask = vk::ImageAspectFlagBits::eColor,
+@@ -673,45 +1235,95 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+         .layerCount = VK_REMAINING_ARRAY_LAYERS,
+     };
+ 
+-    const auto pre_barrier = vk::ImageMemoryBarrier2{
+-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+-        .oldLayout = vk::ImageLayout::eUndefined,
+-        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+-        .image = frame->image,
+-        .subresourceRange{frame_subresources},
+-    };
+-
+     draw_scheduler.EndRendering();
+     const auto cmdbuf = draw_scheduler.CommandBuffer();
+-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+-        .imageMemoryBarrierCount = 1,
+-        .pImageMemoryBarriers = &pre_barrier,
+-    });
++    const auto make_ready = [&](Frame* target) {
++        const auto pre_barrier = vk::ImageMemoryBarrier2{
++            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
++            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
++            .image = target->image,
++            .subresourceRange{frame_subresources},
++        };
++        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++            .imageMemoryBarrierCount = 1,
++            .pImageMemoryBarriers = &pre_barrier,
++        });
++    };
++    make_ready(frame);
  
      VideoCore::ImageViewInfo view_info{};
      view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
@@ -34402,8 +35231,30 @@ index 0a9b41fe..65d8a8af 100644
          const vk::BufferImageCopy copy_region = {
              .bufferOffset = 0,
              .bufferRowLength = 0,
-@@ -736,20 +1232,38 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+@@ -731,31 +1343,77 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     // Continue with host-side passes that draw the displayed (scaled) frame.
  
+     runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+-                    vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
++                    draws_between ? vk::PipelineStageFlagBits2::eVertexShader |
++                                        vk::PipelineStageFlagBits2::eFragmentShader
++                                  : vk::PipelineStageFlags2{
++                                        vk::PipelineStageFlagBits2::eFragmentShader},
++                    vk::AccessFlagBits2::eShaderRead);
+     runtime.FlushBarriers();
+ 
++    vk::ImageView between_view{};
++    if (draws_between) {
++        between_view = DrawBetween(image_view, view_info.format, image_size);
++        if (between_view && (capture_game_only_count > 0 || is_filmed)) {
++            SaveBetween(image_size, view_info.format, watched_frame, is_filmed);
++        }
++    }
++    if (between && !between_view) {
++        std::scoped_lock lock{free_mutex};
++        free_queue.push(std::exchange(between, nullptr));
++    }
++
      image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                   fsr_settings, frame->is_hdr);
 +    pp_settings.only_sharpen = fsr_settings.only_enlarge;
@@ -34417,6 +35268,13 @@ index 0a9b41fe..65d8a8af 100644
      pp_settings.srgb_input =
          attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
      pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
++    frame->between = between;
++    if (between) {
++        make_ready(between);
++        between_view = fsr_pass.Render(cmdbuf, between_view, image_size,
++                                       {between->width, between->height}, fsr_settings, false);
++        pp_pass.Render(cmdbuf, between_view, image_size, *between, pp_settings);
++    }
 +    draw_scheduler.ForgetPipelines();
  
      DebugState.game_resolution = {image_size.width, image_size.height};
@@ -34443,7 +35301,18 @@ index 0a9b41fe..65d8a8af 100644
              });
      }
  
-@@ -835,6 +1349,18 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+     // Flush frame creation commands.
+     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
+     frame->ready_tick = draw_scheduler.CurrentTick();
++    if (between) {
++        between->ready_semaphore = frame->ready_semaphore;
++        between->ready_tick = frame->ready_tick;
++        between->between = nullptr;
++    }
+     SubmitInfo info{};
+     draw_scheduler.Flush(info);
+     return frame;
+@@ -835,6 +1493,18 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
  }
  
  void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
@@ -34462,7 +35331,7 @@ index 0a9b41fe..65d8a8af 100644
      // Free the frame for reuse
      const auto free_frame = [&] {
          if (!is_reusing_frame) {
-@@ -1055,8 +1581,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+@@ -1055,8 +1725,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
  
      // Flush vulkan commands.
      if (pending_screenshot) {
@@ -34474,7 +35343,7 @@ index 0a9b41fe..65d8a8af 100644
          });
      }
  
-@@ -1084,6 +1611,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+@@ -1084,6 +1755,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
  Frame* Presenter::GetRenderFrame() {
      // Wait for free presentation frames
      Frame* frame;
@@ -34485,7 +35354,7 @@ index 0a9b41fe..65d8a8af 100644
      {
          std::unique_lock lock{free_mutex};
          free_cv.wait(lock, [this] { return !free_queue.empty(); });
-@@ -1102,6 +1633,9 @@ Frame* Presenter::GetRenderFrame() {
+@@ -1102,6 +1777,9 @@ Frame* Presenter::GetRenderFrame() {
          return result;
      };
  
@@ -34496,10 +35365,26 @@ index 0a9b41fe..65d8a8af 100644
      while (wait() != vk::Result::eSuccess) {
          ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.h b/src/video_core/renderer_vulkan/vk_presenter.h
-index 946e5222..3f192a1f 100644
+index 946e5222..41022827 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.h
 +++ b/src/video_core/renderer_vulkan/vk_presenter.h
-@@ -85,7 +85,8 @@ public:
+@@ -7,6 +7,7 @@
+ 
+ #include "core/libraries/videoout/buffer.h"
+ #include "imgui/imgui_texture.h"
++#include "video_core/renderer_vulkan/host_passes/between_pass.h"
+ #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
+ #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -35,6 +36,7 @@ struct Frame {
+     vk::Semaphore ready_semaphore;
+     u64 ready_tick;
+     bool is_hdr{false};
++    Frame* between{}; ///< to be shown before this one
+     u8 id{};
+ 
+     ImTextureID imgui_texture;
+@@ -85,7 +87,8 @@ public:
          const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
          vo_buffers_addr.emplace_back(cpu_address);
          auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
@@ -34509,11 +35394,28 @@ index 946e5222..3f192a1f 100644
          auto& image = texture_cache.GetImage(image_id);
          image.usage.vo_surface = 1u;
          return image;
+@@ -103,6 +106,8 @@ public:
+ 
+ private:
+     Frame* GetRenderFrame();
++    vk::ImageView DrawBetween(vk::ImageView now, vk::Format format, vk::Extent2D size);
++    void SaveBetween(vk::Extent2D size, vk::Format format, u64 number, bool is_filmed);
+ 
+     void RecreateFrame(Frame* frame, u32 width, u32 height);
+ 
+@@ -115,6 +120,7 @@ private:
+ 
+     Frontend::WindowSDL& window;
+     Instance instance;
++    HostPasses::BetweenPass between_pass;
+     HostPasses::FsrPass fsr_pass;
+     HostPasses::FsrPass::Settings fsr_settings{};
+     HostPasses::PostProcessingPass::Settings pp_settings{};
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 1c8a5123..13d5e618 100644
+index 1c8a5123..f6b28e1d 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -1,29 +1,410 @@
+@@ -1,29 +1,411 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
@@ -34550,6 +35452,7 @@ index 1c8a5123..13d5e618 100644
  #include "video_core/buffer_cache/buffer.h"
  #include "video_core/buffer_cache/buffer_cache.h"
 +#include "video_core/cpu_shaders/cpu_shaders.h"
++#include "video_core/renderer_vulkan/motion_note.h"
 +#include "video_core/renderer_vulkan/vk_command_thread.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 +#include "video_core/renderer_vulkan/vk_dispatch_capture.h"
@@ -34924,7 +35827,7 @@ index 1c8a5123..13d5e618 100644
  static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
      // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
      // is encountered and implemented in the recompiler.
-@@ -35,13 +416,96 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
+@@ -35,13 +417,96 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
      return push_data;
  }
  
@@ -35022,7 +35925,7 @@ index 1c8a5123..13d5e618 100644
        host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
        guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
        submit_draw_interval{EmulatorSettings.GetSubmitDrawInterval()} {
-@@ -49,17 +513,120 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+@@ -49,17 +514,120 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
          liverpool->BindRasterizer(this);
      }
      memory->SetRasterizer(this);
@@ -35144,7 +36047,7 @@ index 1c8a5123..13d5e618 100644
      if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
          // Clears the render target if FCE is launched before any draws
          EliminateFastClear();
-@@ -109,7 +676,7 @@ bool Rasterizer::FilterDraw() {
+@@ -109,7 +677,7 @@ bool Rasterizer::FilterDraw() {
  void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
@@ -35153,7 +36056,7 @@ index 1c8a5123..13d5e618 100644
      if (regs.color_control.degamma_enable) {
          LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
      }
-@@ -125,17 +692,19 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+@@ -125,17 +693,19 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
              image_id = {};
              continue;
          }
@@ -35175,7 +36078,7 @@ index 1c8a5123..13d5e618 100644
          auto& [image_id, desc] = db_desc;
          std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
                            htile_address, hint);
-@@ -163,11 +732,11 @@ static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader
+@@ -163,11 +733,11 @@ static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader
  }
  
  void Rasterizer::EliminateFastClear() {
@@ -35189,7 +36092,7 @@ index 1c8a5123..13d5e618 100644
      const auto image_id = texture_cache.FindImage(desc);
      const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
      if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
-@@ -185,254 +754,2912 @@ void Rasterizer::EliminateFastClear() {
+@@ -185,254 +755,2939 @@ void Rasterizer::EliminateFastClear() {
      ScopeMarkerEnd();
  }
  
@@ -36389,6 +37292,30 @@ index 1c8a5123..13d5e618 100644
 +
 +static bool CpuHasTime();
 +
++/// The temporal filter of TLOU Part II. Its table holds the motion at word 72 and the depth at 40.
++constexpr u64 TemporalFilter = 0xd2f219cdb205bedf;
++
++void Rasterizer::NoteMotion(const Shader::Info& cs, const AmdGpu::ComputeProgram& program) {
++    const VAddr table = (program.user_data[0] | u64(program.user_data[1]) << 32) & 0xffffffffffff;
++    if (!IsMapped(table, 80 * sizeof(u32))) {
++        return;
++    }
++    const auto find = [&](u32 word) -> MotionNote::Source {
++        AmdGpu::Image sharp;
++        std::memcpy(&sharp, std::bit_cast<const u32*>(table) + word, sizeof(sharp));
++        for (u32 i = 0; i < std::min<size_t>(cs.images.size(), image_bindings.size()); ++i) {
++            const auto& [image_id, desc] = image_bindings[i];
++            if (image_id && desc.info.guest_address == sharp.Address() &&
++                desc.type == VideoCore::TextureCache::BindingType::Texture) {
++                return {image_id, texture_cache.GetImage(image_id).info.guest_address,
++                        desc.view_info};
++            }
++        }
++        return {};
++    };
++    g_motion_note = {.motion = find(72), .depth = find(40), .is_new = true};
++}
++
 +void Rasterizer::RecordDispatch(const u8* prepared) {
 +    RENDERER_TRACE;
 +    const auto& cs_program = liverpool->DrawCsRegs();
@@ -36439,6 +37366,9 @@ index 1c8a5123..13d5e618 100644
 +    texture_cache.binds_own = false;
 +    if (!bound) {
 +        return;
++    }
++    if (cs.pgm_hash == TemporalFilter) {
++        NoteMotion(cs, cs_program);
 +    }
 +    if (cpu_filled && !wrote_before) {
 +        // The CPU already holds the result; walks need not wait for this dispatch.
@@ -38264,7 +39194,7 @@ index 1c8a5123..13d5e618 100644
  
      set_write_index = 0;
      set_writes.clear();
-@@ -443,9 +3670,30 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -443,9 +3698,30 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      bool uses_dma = false;
      u32 num_images = 0;
  
@@ -38296,7 +39226,7 @@ index 1c8a5123..13d5e618 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -459,15 +3707,45 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -459,15 +3735,45 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      BindTextures(num_images);
  
      if (uses_dma) {
@@ -38343,7 +39273,7 @@ index 1c8a5123..13d5e618 100644
      VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
      VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
      VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-@@ -525,10 +3803,17 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+@@ -525,10 +3831,17 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
      }
  
      // Map buffers for merged ranges
@@ -38362,7 +39292,7 @@ index 1c8a5123..13d5e618 100644
          bound_buffers.emplace_back(range.buffer, range.offset, size,
                                     vk::AccessFlagBits2::eVertexAttributeRead);
      }
-@@ -569,7 +3854,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+@@ -569,7 +3882,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
  }
  
  void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
@@ -38371,7 +39301,7 @@ index 1c8a5123..13d5e618 100644
  
      // Figure out index type and size.
      const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
-@@ -587,8 +3872,11 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -587,8 +3900,11 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
      vk::Buffer index_buffer{};
      u64 buffer_offset{};
      if (index_buffer_size != 0) {
@@ -38384,7 +39314,7 @@ index 1c8a5123..13d5e618 100644
          bound_buffers.emplace_back(buffer, offset, index_buffer_size,
                                     vk::AccessFlagBits2::eIndexRead);
          index_buffer = buffer->Handle();
-@@ -596,7 +3884,7 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -596,7 +3912,7 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
      } else if (!instance.IsMaintenance6Supported()) {
          const auto* null_buffer = buffer_cache.GetNullIndexBuffer();
          index_buffer_size = static_cast<u32>(null_buffer->SizeBytes());
@@ -38393,7 +39323,7 @@ index 1c8a5123..13d5e618 100644
          bound_buffers.emplace_back(null_buffer, 0, index_buffer_size,
                                     vk::AccessFlagBits2::eIndexRead);
          index_buffer = null_buffer->Handle();
-@@ -610,7 +3898,175 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+@@ -610,7 +3926,175 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
      }
  }
  
@@ -38569,7 +39499,7 @@ index 1c8a5123..13d5e618 100644
      for (auto& image_id : bound_images) {
          auto& image = texture_cache.GetImage(image_id);
          if (image.binding.is_target || image.binding.is_storage) {
-@@ -621,11 +4077,117 @@ void Rasterizer::ResetBindings(bool is_compute) {
+@@ -621,11 +4105,117 @@ void Rasterizer::ResetBindings(bool is_compute) {
      for (const auto [buffer, offset, size, src_access] : bound_buffers) {
          const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                            : vk::PipelineStageFlagBits2::eAllGraphics;
@@ -38688,7 +39618,7 @@ index 1c8a5123..13d5e618 100644
  }
  
  bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
-@@ -639,13 +4201,59 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+@@ -639,13 +4229,59 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
      // will need its full emulation anyways.
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
  
@@ -38748,7 +39678,7 @@ index 1c8a5123..13d5e618 100644
  
      // Metadata surfaces are tiled and thus need address calculation to be written properly.
      // If a shader wants to encode HTILE, for example, from a depth image it will have to compute
-@@ -655,23 +4263,150 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
+@@ -655,23 +4291,150 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
          // Assume if a shader writes metadata without address calculation, it is a clear shader.
          for (const auto& desc : info.buffers) {
              const VAddr address = desc.GetSharp(info).base_address;
@@ -38901,7 +39831,7 @@ index 1c8a5123..13d5e618 100644
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
      if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
          !info.images.empty()) {
-@@ -728,7 +4463,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+@@ -728,7 +4491,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
      }
  
      // Ensure shader only has 2 bound buffers
@@ -38910,7 +39840,7 @@ index 1c8a5123..13d5e618 100644
      const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
      if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
          !info.images.empty()) {
-@@ -785,11 +4520,49 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+@@ -785,11 +4548,49 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
      return true;
  }
  
@@ -38960,7 +39890,7 @@ index 1c8a5123..13d5e618 100644
          const auto src_access =
              vk::AccessFlagBits2::eShaderRead |
              (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
-@@ -798,24 +4571,27 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -798,24 +4599,27 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  const auto* gds_buf = buffer_cache.GetGdsBuffer();
                  buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
                  needs_barrier |=
@@ -38992,7 +39922,7 @@ index 1c8a5123..13d5e618 100644
                          planes[i * 4 + 0] = std::bit_cast<float>(plane.data_x);
                          planes[i * 4 + 1] = std::bit_cast<float>(plane.data_y);
                          planes[i * 4 + 2] = std::bit_cast<float>(plane.data_z);
-@@ -828,12 +4604,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -828,12 +4632,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                  const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
                  buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
@@ -39013,7 +39943,7 @@ index 1c8a5123..13d5e618 100644
                  const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
                  const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
                  std::memset(data, 0, lds_size);
-@@ -851,38 +4634,141 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -851,38 +4662,141 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
              }
          } else {
              const auto vsharp = desc.GetSharp(stage);
@@ -39164,7 +40094,7 @@ index 1c8a5123..13d5e618 100644
              }
          }
  
-@@ -891,12 +4777,127 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -891,12 +4805,127 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
          set_write.dstBinding = binding.unified++;
          set_write.dstArrayElement = 0;
          set_write.descriptorCount = 1;
@@ -39293,7 +40223,7 @@ index 1c8a5123..13d5e618 100644
  void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                                   u32& num_images) {
      auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
-@@ -920,6 +4921,72 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -920,6 +4949,72 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
  
      for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
          const auto& image_desc = stage.images[image_idx];
@@ -39366,7 +40296,7 @@ index 1c8a5123..13d5e618 100644
          const auto tsharp = image_desc.GetSharp(stage);
          const auto data_fmt = tsharp.GetDataFmt();
          const auto num_fmt = tsharp.GetNumberFmt();
-@@ -929,13 +4996,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -929,13 +5024,51 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
              continue;
          }
  
@@ -39421,7 +40351,7 @@ index 1c8a5123..13d5e618 100644
              image_bindings[num_images++].image_id = {};
              write_image_descriptor(image_idx, 1, image_desc.is_written);
              continue;
-@@ -947,6 +5052,10 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -947,6 +5080,10 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
          for (auto i = 0; i < num_bindings; i++) {
              auto& [image_id, desc] = image_bindings[num_images++];
              std::construct_at(&desc, tsharp, image_desc);
@@ -39432,7 +40362,7 @@ index 1c8a5123..13d5e618 100644
  
              if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
                  ASSERT(num_bindings == 1);
-@@ -957,13 +5066,19 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -957,13 +5094,19 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
                  desc.view_info.range.extent.levels = 1;
              }
  
@@ -39452,7 +40382,7 @@ index 1c8a5123..13d5e618 100644
              }
              if (desc.IsSubrectTexture(image->info)) {
                  continue;
-@@ -982,7 +5097,7 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -982,7 +5125,7 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
      for (const auto& sampler : stage.samplers) {
          auto ssharp = sampler.GetSharp(stage);
          if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
@@ -39461,7 +40391,7 @@ index 1c8a5123..13d5e618 100644
              LOG_WARNING(Render_Vulkan,
                          "Rejecting invalid S# max_aniso={}, filter_mode={}, mip_filter={}, "
                          "border_color_type={}, border_color_base={:#x}",
-@@ -990,11 +5105,11 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+@@ -990,11 +5133,11 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
                          static_cast<u32>(ssharp.filter_mode.Value()),
                          static_cast<u32>(ssharp.mip_filter.Value()),
                          static_cast<u32>(ssharp.border_color_type.Value()),
@@ -39475,7 +40405,7 @@ index 1c8a5123..13d5e618 100644
          image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
          auto& set_write = set_writes[set_write_index++];
          set_write.dstSet = VK_NULL_HANDLE;
-@@ -1027,6 +5142,8 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1027,6 +5170,8 @@ void Rasterizer::BindTextures(u32 num_images) {
              continue;
          }
          auto& image = texture_cache.GetImage(image_id);
@@ -39484,7 +40414,7 @@ index 1c8a5123..13d5e618 100644
          if (desc.IsSubrectTexture(image.info)) {
              texture_cache.UpdateImage(image_id);
              runtime.RefreshSubrect(image, desc.info);
-@@ -1075,7 +5192,12 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1075,7 +5220,12 @@ void Rasterizer::BindTextures(u32 num_images) {
                          desc.view_info.range);
                  }
              } else {
@@ -39498,7 +40428,7 @@ index 1c8a5123..13d5e618 100644
                      needs_barrier |= runtime.Transit(
                          &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
                          vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-@@ -1086,7 +5208,10 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1086,7 +5236,10 @@ void Rasterizer::BindTextures(u32 num_images) {
                                                  : vk::ImageLayout::eShaderReadOnlyOptimal;
                      needs_barrier |= runtime.Transit(
                          &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
@@ -39510,7 +40440,7 @@ index 1c8a5123..13d5e618 100644
                  }
              }
              image.usage.storage |= is_storage;
-@@ -1107,9 +5232,18 @@ void Rasterizer::BindTextures(u32 num_images) {
+@@ -1107,9 +5260,18 @@ void Rasterizer::BindTextures(u32 num_images) {
      }
  }
  
@@ -39530,7 +40460,7 @@ index 1c8a5123..13d5e618 100644
      const auto& key = pipeline->GetGraphicsKey();
      RenderState state;
      state.width = instance.GetMaxFramebufferWidth();
-@@ -1129,15 +5263,47 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1129,15 +5291,47 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
              image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
              image = &texture_cache.GetImage(image_id);
          }
@@ -39579,7 +40509,7 @@ index 1c8a5123..13d5e618 100644
  
          if (image->binding.is_bound) {
              ASSERT_MSG(!image->binding.force_general,
-@@ -1182,7 +5348,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1182,7 +5376,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          has_attachment = true;
          auto& desc = db_desc.desc;
          const auto htile_address = regs.depth_htile_data_base.GetAddress();
@@ -39592,7 +40522,7 @@ index 1c8a5123..13d5e618 100644
          auto& image = texture_cache.GetImage(image_id);
  
          const auto slice = image_view.info.range.base.layer;
-@@ -1191,6 +5361,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1191,6 +5389,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
               regs.depth_control.depth_write_enable) ||
              texture_cache.IsMetaCleared(htile_address, slice);
          const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
@@ -39605,7 +40535,7 @@ index 1c8a5123..13d5e618 100644
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && image.IsRegistered());
  
-@@ -1203,17 +5379,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1203,17 +5407,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                                                    : vk::ImageLayout::eDepthAttachmentOptimal
                                  : stencil_write
                                      ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
@@ -39641,7 +40571,7 @@ index 1c8a5123..13d5e618 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          auto& attachment = state.depth_stencil_attachment;
-@@ -1249,44 +5432,99 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1249,44 +5460,99 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
      }
  
@@ -39754,7 +40684,7 @@ index 1c8a5123..13d5e618 100644
  
      ScopeMarkerBegin(fmt::format(
          "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
-@@ -1298,14 +5536,80 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1298,14 +5564,80 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
      ScopeMarkerEnd();
  }
  
@@ -39836,7 +40766,7 @@ index 1c8a5123..13d5e618 100644
              return;
          }
      }
-@@ -1317,14 +5621,73 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1317,14 +5649,73 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                                           VideoCore::ObtainBufferFlags::IsWritten);
      }();
      runtime.FillBuffer(buffer, offset, num_bytes, value);
@@ -39911,7 +40841,7 @@ index 1c8a5123..13d5e618 100644
              return;
          }
      }
-@@ -1351,6 +5714,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
+@@ -1351,6 +5742,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
          .size = num_bytes,
      };
      runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
@@ -39921,7 +40851,7 @@ index 1c8a5123..13d5e618 100644
  }
  
  u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
-@@ -1395,18 +5761,42 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
+@@ -1395,18 +5789,42 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
  }
  
  u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
@@ -39968,7 +40898,7 @@ index 1c8a5123..13d5e618 100644
      }
  }
  
-@@ -1416,10 +5806,14 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+@@ -1416,10 +5834,14 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
  
  void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
      buffer_cache.InvalidateMemory(addr, size);
@@ -39984,7 +40914,7 @@ index 1c8a5123..13d5e618 100644
      }
  }
  
-@@ -1434,8 +5828,15 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
+@@ -1434,8 +5856,15 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
      dynamic_state.Commit(instance, scheduler.CommandBuffer());
  }
  
@@ -40001,7 +40931,7 @@ index 1c8a5123..13d5e618 100644
  
      const AmdGpu::Scissor scsr = regs.GetCombinedScissor();
  
-@@ -1536,13 +5937,39 @@ void Rasterizer::UpdateViewportScissorState() const {
+@@ -1536,13 +5965,39 @@ void Rasterizer::UpdateViewportScissorState() const {
          scissors.push_back(empty_scissor);
      }
  
@@ -40042,7 +40972,7 @@ index 1c8a5123..13d5e618 100644
      auto& dynamic_state = scheduler.GetDynamicState();
  
      const auto depth_test_enabled =
-@@ -1564,8 +5991,38 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1564,8 +6019,38 @@ void Rasterizer::UpdateDepthStencilState() const {
      dynamic_state.SetDepthBiasEnabled(depth_bias_enabled);
      if (depth_bias_enabled) {
          const bool front = regs.polygon_control.enable_polygon_offset_front;
@@ -40082,7 +41012,7 @@ index 1c8a5123..13d5e618 100644
              regs.poly_offset.depth_bias,
              (front ? regs.poly_offset.front_scale : regs.poly_offset.back_scale) / 16.f);
      }
-@@ -1574,19 +6031,18 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1574,19 +6059,18 @@ void Rasterizer::UpdateDepthStencilState() const {
          regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
      dynamic_state.SetStencilTestEnabled(stencil_test_enabled);
      if (stencil_test_enabled) {
@@ -40104,7 +41034,7 @@ index 1c8a5123..13d5e618 100644
  
          const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
          const auto front = regs.stencil_ref_front;
-@@ -1607,18 +6063,74 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1607,18 +6091,74 @@ void Rasterizer::UpdateDepthStencilState() const {
              regs.depth_control.backface_enable
                  ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                  : front_op;
@@ -40190,7 +41120,7 @@ index 1c8a5123..13d5e618 100644
          dynamic_state.SetStencilWriteMasks(!stencil_clear ? front.stencil_write_mask : 0U,
                                             !stencil_clear ? back.stencil_write_mask : 0U);
          dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
-@@ -1626,7 +6138,7 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1626,7 +6166,7 @@ void Rasterizer::UpdateDepthStencilState() const {
  }
  
  void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
@@ -40199,7 +41129,7 @@ index 1c8a5123..13d5e618 100644
      auto& dynamic_state = scheduler.GetDynamicState();
  
      const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
-@@ -1663,13 +6175,13 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+@@ -1663,13 +6203,13 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
  }
  
  void Rasterizer::UpdateRasterizationState() const {
@@ -40216,7 +41146,7 @@ index 1c8a5123..13d5e618 100644
      dynamic_state.SetBlendConstants(regs.blend_constants);
      dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index 1cbb7420..a2651d9a 100644
+index 1cbb7420..f228a8ea 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
 @@ -3,11 +3,27 @@
@@ -40431,7 +41361,7 @@ index 1cbb7420..a2651d9a 100644
  
      void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                       Shader::PushData& push_data);
-@@ -127,34 +259,149 @@ private:
+@@ -127,34 +259,150 @@ private:
      void BindTextures(u32 num_images);
      bool BindResources(const Pipeline* pipeline);
  
@@ -40503,6 +41433,7 @@ index 1cbb7420..a2651d9a 100644
 +                  const AmdGpu::ComputeProgram& program, std::optional<CpuShaderCheck>& check);
 +    void FinishCpuShaders();
 +    void SubmitAfterCpuShaders();
++    void NoteMotion(const Shader::Info& cs, const AmdGpu::ComputeProgram& program);
 +    void CompareCpuShader(const CpuShaderCheck& check);
 +    void RecordDispatchIndirect(VAddr address, u32 offset, u32 size, const u8* prepared);
 +    u64 decoded_flips{};   ///< the frames of the thread that reads the commands
@@ -40582,7 +41513,7 @@ index 1cbb7420..a2651d9a 100644
      u64 last_submit_tick{};
      u32 draws_since_submit{};
  
-@@ -162,7 +409,7 @@ private:
+@@ -162,7 +410,7 @@ private:
          VideoCore::ImageId image_id;
          VideoCore::TextureCache::ImageDesc desc;
      };
@@ -40591,7 +41522,7 @@ index 1cbb7420..a2651d9a 100644
  
      struct StageImageWrites {
          u32 first_image_binding;
-@@ -174,7 +421,7 @@ private:
+@@ -174,7 +422,7 @@ private:
      std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      ImageBinding db_desc;
  
@@ -40600,7 +41531,7 @@ index 1cbb7420..a2651d9a 100644
      boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
  
      struct BoundBuffer {
-@@ -185,6 +432,23 @@ private:
+@@ -185,6 +433,23 @@ private:
      };
      std::vector<BoundBuffer> bound_buffers;
      std::vector<VideoCore::ImageId> bound_images;
@@ -40624,7 +41555,7 @@ index 1cbb7420..a2651d9a 100644
  
      u32 set_write_index{};
      Pipeline::DescriptorWrites set_writes;
-@@ -192,6 +456,7 @@ private:
+@@ -192,6 +457,7 @@ private:
  
      bool attachment_feedback_loop{};
      bool needs_barrier{};
