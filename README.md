@@ -7,8 +7,6 @@ running ArmadaOS (Fedora 44, immutable/bootc).
 > **This repository contains no game data, no keys and no copyrighted Sony/Naughty Dog files.**
 > You need a PKG or game folder dumped from a console and game you own.
 
-🇮🇹 [Versione italiana più sotto](#italiano)
-
 ## How it works
 
 PS4 games are x86-64 programs. [shadPS4](https://github.com/shadps4-emu/shadPS4) runs them on
@@ -114,26 +112,9 @@ This project is free and made in my spare time. If it helped you, a donation kee
 
 A ⭐ or a bug report with logs helps too. Thank you! 💜
 
-🇮🇹 Ti è stato utile? Puoi supportarmi su [paypal.me/jebbasta](https://paypal.me/jebbasta).
-
 ## Legal
 
 Licensed under GPL-2.0-or-later (patches derive from shadPS4). This project does not provide,
 link to, or help obtain games, firmware or keys. Use only games you legally own and dumped yourself.
 *The Last of Us* is a trademark of Sony Interactive Entertainment; this project is not affiliated
 with or endorsed by Sony Interactive Entertainment or Naughty Dog.
-
----
-
-## Italiano
-
-Launcher e toolchain per giocare la **tua** copia PS4 di *The Last of Us Parte II* su handheld
-Linux ARM64 (Retroid Pocket 6, ArmadaOS). **Il repository non contiene dati di gioco né chiavi**:
-serve un PKG o una cartella estratta dalla tua console e dal tuo gioco.
-
-shadPS4 viene compilato per x86-64 ed eseguito tramite FEX-Emu (che traduce x86→ARM e mantiene
-una cache del codice tradotto); la GPU usa Vulkan su Mesa Turnip con cache di shader e pipeline
-preparate prima dell'avvio. Resta un'emulazione: la traduzione anticipata elimina scatti e
-attese, non il costo di base.
-
-Stato attuale e istruzioni di build: vedi le sezioni in inglese sopra.
