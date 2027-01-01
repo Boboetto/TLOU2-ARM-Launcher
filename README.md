@@ -7,8 +7,6 @@ running ArmadaOS (Fedora 44, immutable/bootc).
 > **This repository contains no game data, no keys and no copyrighted Sony/Naughty Dog files.**
 > You need a PKG or game folder dumped from a console and game you own.
 
-🇮🇹 [Versione italiana più sotto](#italiano)
-
 ## How it works
 
 The game's x86-64 code is **recompiled ahead of time** into native ARM64 code. The system it expects
@@ -198,8 +196,6 @@ This project is free and made in my spare time. If it helped you, a donation kee
 
 A ⭐ or a bug report with logs helps too. Thank you! 💜
 
-🇮🇹 Ti è stato utile? Puoi supportarmi su [paypal.me/jebbasta](https://paypal.me/jebbasta).
-
 ## Credits
 
 Built on [shadPS4](https://github.com/shadps4-emu/shadPS4), [FEX](https://github.com/FEX-Emu/FEX) and
@@ -211,19 +207,3 @@ Licensed under GPL-2.0-or-later (patches derive from shadPS4). This project does
 link to, or help obtain games, firmware or keys. Use only games you legally own and dumped yourself.
 *The Last of Us* is a trademark of Sony Interactive Entertainment; this project is not affiliated
 with or endorsed by Sony Interactive Entertainment or Naughty Dog.
-
----
-
-## Italiano
-
-Port per handheld Linux ARM64 (Retroid Pocket 6, ArmadaOS) della **tua** copia PS4 di *The Last of
-Us Parte II*. **Il repository non contiene dati di gioco né chiavi**: serve un PKG o una cartella
-estratta dalla tua console e dal tuo gioco.
-
-Il codice del gioco viene ricompilato in anticipo in codice ARM64 nativo, sul tuo computer e dalla
-tua copia. Il resto (librerie di sistema, grafica) è shadPS4 compilato per ARM64, con Vulkan su Mesa
-Turnip.
-
-A che punto siamo: menu, introduzione e prime scene giocabili funzionano e si vedono bene, ma le scene
-pesanti girano a 19-29 fps. I capitoli successivi si caricano: li stiamo controllando uno a uno. L'obiettivo è 30 fps stabili. Istruzioni e dettagli nelle sezioni in
-inglese qui sopra.
